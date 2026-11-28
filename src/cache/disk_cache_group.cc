@@ -726,13 +726,23 @@ size_t DiskCacheGroup::HomeIndex(const std::string& name) const {
 }
 
 size_t DiskCacheGroup::RouteIndex(const BlockKey& key) const {
-  if (disks_.size() == 1) return DiskUsable(0) ? 0 : kInvalidDisk;
+  if (disks_.size() == 1)
+    return ring_write_failed_[0] ? kInvalidDisk : 0;
   const std::string name = key.Filename();
   const size_t home = HomeIndex(name);
   if (home == kInvalidDisk || DiskUsable(home)) return home;
-  // The key's disk has failed for good. Below DFKV_DEGRADED_MIN_DISKS, or
-  // with the failure not on record, the key stays there (and fails).
-  if (!Healthy() || !FailureOnRecord(home)) return home;
+  // A store that failed itself retains its historical error semantics: if
+  // below DFKV_DEGRADED_MIN_DISKS, or with the failure not on record, it
+  // stays there and returns that store's I/O error. A disk excluded only
+  // because its ring record would not publish must never use that bypass:
+  // its engine is still writable, so it takes no request without a valid
+  // takeover target.
+  const bool publication_failed = ring_write_failed_[home];
+  if (publication_failed) {
+    if (!Healthy() || !FailureOnRecord(home)) return kInvalidDisk;
+  } else if (!Healthy() || !FailureOnRecord(home)) {
+    return home;
+  }
   // Its keys go to the healthy disks by highest random weight: each failed
   // disk's keys spread evenly, a healthy disk's keys never move, and a key
   // moves again only if the disk it moved to fails too.
@@ -1341,7 +1351,7 @@ void DiskCacheGroup::RecordQuotaRejectionLocked(uint64_t tenant_hash) {
 Status DiskCacheGroup::Cache(const BlockKey& key, const void* data, size_t len) {
   if (len == 0 || data == nullptr) return Status::kInvalid;
   StoreEngine* d = Route(key);
-  if (d == nullptr) return Status::kInvalid;
+  if (d == nullptr) return Status::kIOError;
   // A tenant without a limit has no admission state to protect, so its
   // writes must not serialize on a stripe held across storage I/O.
   if (!TenantLimited(key.tenant_hash)) return d->Cache(key, data, len);
@@ -1361,7 +1371,7 @@ Status DiskCacheGroup::Cache(const BlockKey& key, const void* data, size_t len) 
 
 Status DiskCacheGroup::Remove(const BlockKey& key) {
   StoreEngine* d = Route(key);
-  if (d == nullptr) return Status::kInvalid;
+  if (d == nullptr) return Status::kIOError;
   if (!TenantLimited(key.tenant_hash)) return d->Remove(key);
   std::lock_guard<std::mutex> tenant_lock(
       tenant_stripes_[TenantStripe(key.tenant_hash)]);
