@@ -664,33 +664,47 @@ def _validate_prefix(record, errors):
             errors.append("retain_attempt_native_items_mismatch")
 
 
-def validate_replay_trace(paths):
-    """Fail closed unless every record belongs to one complete generation chain."""
+def _validate_replay_trace(paths):
+    """Return validation, ordered records and exact per-input read identities."""
     records = []
     errors = []
-    for path in paths:
+    input_files = []
+    for candidate in paths:
+        path = os.fspath(candidate)
         previous_sequence = None
+        digest = hashlib.sha256()
+        byte_count = 0
+        read_complete = True
         try:
             with open(path, "rb") as stream:
                 for line_number, line in enumerate(stream, 1):
+                    byte_count += len(line)
+                    digest.update(line)
                     if not line.endswith(b"\n"):
-                        errors.append(f"partial_line:{os.fspath(path)}:{line_number}")
+                        errors.append(f"partial_line:{path}:{line_number}")
                     try:
                         record = json.loads(
                             line, parse_constant=_reject_constant,
                             parse_float=_parse_float,
                             object_pairs_hook=_object_without_duplicate_keys)
                     except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
-                        errors.append(f"invalid_json:{os.fspath(path)}:{line_number}")
+                        errors.append(f"invalid_json:{path}:{line_number}")
                         continue
                     records.append(record)
                     if isinstance(record, dict) and _is_uint(record.get("sequence")):
                         sequence = record["sequence"]
                         if previous_sequence is not None and sequence <= previous_sequence:
-                            errors.append(f"file_sequence_not_increasing:{os.fspath(path)}")
+                            errors.append(f"file_sequence_not_increasing:{path}")
                         previous_sequence = sequence
         except OSError:
-            errors.append(f"io_error:{os.fspath(path)}")
+            read_complete = False
+            errors.append(f"io_error:{path}")
+        input_files.append({
+            "path": path,
+            "byte_count": byte_count,
+            "sha256": digest.hexdigest() if read_complete else None,
+            "read_complete": read_complete,
+        })
 
     by_sequence = {}
     capture_ids = set()
@@ -839,7 +853,7 @@ def validate_replay_trace(paths):
             if (not _is_uint(final.get("dropped_record_count")) or
                     final.get("dropped_record_count") != dropped):
                 errors.append("end_dropped_record_count_mismatch")
-    return {
+    report = {
         "complete_for_replay": not errors,
         "errors": sorted(set(errors)),
         "capture_id": next(iter(capture_ids)) if len(capture_ids) == 1 else None,
@@ -849,3 +863,116 @@ def validate_replay_trace(paths):
         "rotation_count": len(rotations),
         "drop_count": sum(record.get("record_type") == "drop" for record in ordered),
     }
+    return report, ordered, input_files
+
+
+def validate_replay_trace(paths):
+    """Fail closed unless every record belongs to one complete generation chain."""
+    return _validate_replay_trace(paths)[0]
+
+
+_COMPARISON_EXCLUDED_FIELDS = {
+    "capture_id", "capture_start_epoch_ns", "capture_start_monotonic_ns",
+    "capture_end_epoch_ns", "capture_end_monotonic_ns", "wall_start_ns",
+    "wall_end_ns", "monotonic_start_ns", "monotonic_end_ns",
+}
+
+
+def _comparison_projection(record):
+    return {key: value for key, value in record.items()
+            if key not in _COMPARISON_EXCLUDED_FIELDS}
+
+
+def _evaluate_replay_trace(paths):
+    validation, records, input_files = _validate_replay_trace(paths)
+    result = {
+        "validation": validation,
+        "input_files": input_files,
+        "evaluation_state": "invalid" if validation["errors"] else "validated",
+        "reason": "validation_failed" if validation["errors"] else None,
+    }
+    if not validation["complete_for_replay"]:
+        if validation["errors"] == ["initial_inventory_unknown"]:
+            result.update(evaluation_state="unknown", reason="initial_inventory_unknown")
+        return result, []
+
+    events = []
+    encoded_projections = []
+    capture_id = validation["capture_id"]
+    for record in records:
+        projection = _comparison_projection(record)
+        encoded = json.dumps(projection, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=True, allow_nan=False).encode("ascii")
+        encoded_projections.append(encoded)
+        events.append({
+            "event_id": (f"{capture_id}/g{record['generation']}"
+                         f"/s{record['sequence']}"),
+            "capture_id": capture_id,
+            "generation": record["generation"],
+            "sequence": record["sequence"],
+            "record_type": record["record_type"],
+            "projection_sha256": hashlib.sha256(encoded).hexdigest(),
+        })
+    result.update(
+        source={"capture_id": capture_id, "schema_version": SCHEMA_VERSION},
+        events=events,
+        # Hashes are stable locators only. The comparator below compares the
+        # complete canonical JSON bytes so bool/number and signed-zero values
+        # cannot collapse through Python's type-coercing object equality.
+        projection_sha256=hashlib.sha256(
+            b"[" + b",".join(encoded_projections) + b"]").hexdigest(),
+    )
+    return result, encoded_projections
+
+
+def compare_replay_traces(reference_paths, candidate_paths):
+    """Compare only two finite, independently validated observation streams.
+
+    Capture identity and measured timestamps are metadata, not compared cache
+    behavior. Generation, sequence, complete ordered items and result/payload
+    descriptors remain in the comparison. No parent/chain, ownership, eviction,
+    or production hit-rate conclusion is inferred from these observations.
+    Missing, malformed, mixed-capture and unknown-inventory inputs yield no
+    equality verdict instead of comparing partial data.
+    """
+    reference = _evaluate_replay_trace(reference_paths)
+    candidate = _evaluate_replay_trace(candidate_paths)
+    result = {
+        "comparison_scope": (
+            "finite_validated_observations_without_capture_identity_or_timestamps"),
+        "comparison_state": "not_established",
+        "semantic_equal": None,
+        "difference_count": None,
+        "first_difference": None,
+        "reference": reference[0],
+        "candidate": candidate[0],
+    }
+    if reference[0]["evaluation_state"] != "validated" or \
+            candidate[0]["evaluation_state"] != "validated":
+        return result
+
+    reference_events = reference[0]["events"]
+    candidate_events = candidate[0]["events"]
+    difference_count = 0
+    first_difference = None
+    for index, pair in enumerate(itertools.zip_longest(
+            reference[1], candidate[1], fillvalue=None)):
+        left, right = pair
+        if left == right:
+            continue
+        difference_count += 1
+        if first_difference is None:
+            first_difference = {
+                "alignment_index": index,
+                "reference": (reference_events[index]
+                              if index < len(reference_events) else None),
+                "candidate": (candidate_events[index]
+                              if index < len(candidate_events) else None),
+            }
+    result.update(
+        comparison_state="compared",
+        semantic_equal=difference_count == 0,
+        difference_count=difference_count,
+        first_difference=first_difference,
+    )
+    return result
