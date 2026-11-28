@@ -1086,4 +1086,23 @@ TEST_F(DiskRingIdentityTest, CodecRejectsMalformedAndUnsafeRecords) {
   EXPECT_TRUE(ReadDiskRingRecord(DiskCacheGroup::CanonicalDiskId(dirs[0])).valid);
 }
 
+TEST_F(DiskRingIdentityTest, SingleDiskPublicationFailureIsAnIOError) {
+  const auto dirs = Dirs(1);
+  DiskCacheGroup::Options options;
+  options.cache_dirs = dirs;
+  options.capacity_bytes = 32ull << 20;
+  options.engine = "file";
+  options.ring_record_write_for_test = [](size_t, const DiskRingRecord&) {
+    return false;
+  };
+  DiskCacheGroup group(std::move(options));
+  ASSERT_FALSE(group.Healthy());
+  const BlockKey key{71, 0};
+  const std::string value(4096, 'x');
+  EXPECT_EQ(group.Cache(key, value.data(), value.size()), Status::kIOError);
+  EXPECT_EQ(group.Remove(key), Status::kIOError);
+  EXPECT_EQ(group.Count(), 0u);
+  EXPECT_TRUE(group.DiskFailedFor(key));
+}
+
 }  // namespace

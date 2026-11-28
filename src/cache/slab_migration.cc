@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "cache/log_store.h"
+#include "cache/disk_ring_record.h"
 #include "cache/lse_format.h"
 #include "cache/slab_allocator.h"
 #include "common/block_key_hash.h"
@@ -215,6 +216,26 @@ bool ListNames(int directory_fd, std::vector<std::string>* names, std::string* e
   ::closedir(raw);
   if (saved != 0) return Fail(error, ErrnoText("readdir source directory", saved));
   std::sort(names->begin(), names->end());
+  return true;
+}
+
+bool ExpectedSourceRoot(const std::string& dir,
+                        std::vector<std::string>* expected, std::string* error) {
+  expected->clear();
+  const DiskRingRecord ring = ReadDiskRingRecord(dir);
+  if (ring.present && !ring.valid)
+    return Fail(error, "source ring record is missing valid schema/integrity: " + ring.error);
+  if (ring.present) expected->push_back(kDiskRingRecordName);
+  const std::string temp = (fs::path(dir) / kDiskRingTempName).string();
+  struct stat st {};
+  if (::lstat(temp.c_str(), &st) == 0) {
+    if (!S_ISREG(st.st_mode))
+      return Fail(error, "source temporary ring record is not a regular file");
+    expected->push_back(kDiskRingTempName);
+  } else if (errno != ENOENT) {
+    return Fail(error, ErrnoText("inspect source temporary ring record", errno));
+  }
+  expected->insert(expected->end(), {"extents", "slab_meta", "slab_state", "slots.tbl"});
   return true;
 }
 
@@ -532,6 +553,7 @@ struct SlabSnapshot::Impl {
   HeldFile meta;
   HeldFile state;
   HeldFile table;
+  std::optional<HeldFile> ring;
   std::vector<HeldFile> extents;
   std::vector<FileManifest> initial;
   std::vector<SourceEntry> entries;
@@ -543,7 +565,10 @@ struct SlabSnapshot::Impl {
   ~Impl() = default;  // every descriptor remains O_RDONLY for its lifetime.
 
   bool VerifyUnchanged(std::string* error) const {
-    std::vector<std::string> expected_root{"extents", "slab_meta", "slab_state", "slots.tbl"};
+    if (ReadDiskRingRecord(dir).valid != ring.has_value())
+      return Fail(error, "source ring record presence changed during migration");
+    std::vector<std::string> expected_root;
+    if (!ExpectedSourceRoot(dir, &expected_root, error)) return false;
     std::vector<std::string> actual_root;
     if (!ListNames(root_fd.get(), &actual_root, error)) return false;
     if (actual_root != expected_root) {
@@ -562,6 +587,7 @@ struct SlabSnapshot::Impl {
       return Fail(error, "source extent inventory changed; found: " + found);
     }
     std::vector<std::pair<int, const HeldFile*>> checks;
+    if (ring) checks.push_back({root_fd.get(), &*ring});
     checks.push_back({root_fd.get(), &meta});
     checks.push_back({root_fd.get(), &state});
     checks.push_back({root_fd.get(), &table});
@@ -630,10 +656,19 @@ std::unique_ptr<SlabSnapshot> SlabSnapshot::Open(const std::string& dir, std::st
   }
   std::vector<std::string> names;
   if (!ListNames(impl->root_fd.get(), &names, error)) return nullptr;
-  const std::vector<std::string> expected{"extents", "slab_meta", "slab_state", "slots.tbl"};
+  std::vector<std::string> expected;
+  if (!ExpectedSourceRoot(dir, &expected, error)) return nullptr;
   if (names != expected) {
     Fail(error, "source is not a complete, initialized STL3-only root; missing/foreign/history files are rejected");
     return nullptr;
+  }
+  if (ReadDiskRingRecord(dir).valid) {
+    impl->ring.emplace();
+    if (!OpenReadonly(impl->root_fd.get(), kDiskRingRecordName,
+                      std::numeric_limits<uint64_t>::max(), &*impl->ring, error))
+      return nullptr;
+    if (!HashHeld(&*impl->ring, error)) return nullptr;
+    impl->initial.push_back(impl->ring->initial);
   }
   impl->extents_fd = ScopedFd(::openat(impl->root_fd.get(), "extents",
                                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -1077,6 +1112,15 @@ MigrationResult MigrateToLse(const SlabSnapshot& source, const std::string& dest
     result.records = std::move(audited);
     if (!verifier->Close()) return fail_stage("candidate LSE verifier did not close cleanly");
   }  // verifier is destroyed, its lock and descriptors released before publish.
+  if (std::any_of(result.source_before.begin(), result.source_before.end(),
+                  [](const FileManifest& file) {
+                    return file.path == kDiskRingRecordName;
+                  })) {
+    const DiskRingRecord ring = ReadDiskRingRecord(source.dir());
+    if (!ring.valid) return fail_stage("source ring record no longer validates before publish");
+    if (!WriteDiskRingRecord(stage.string(), ring, &result.error))
+      return fail_stage("cannot preserve source ring record in destination: " + result.error);
+  }
   if (!source.VerifyUnchanged(&result.error)) return fail_stage(result.error);
   result.source_after = result.source_before;
   result.source_unchanged = true;
