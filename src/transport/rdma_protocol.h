@@ -54,6 +54,11 @@ constexpr uint8_t kV2ProbeCapSessionFd = 1u << 5;
 // deep; asking an older server (responder depth 1) for more would end the
 // QP with a protocol error.
 constexpr uint8_t kV2ProbeCapReadDepth = 1u << 6;
+// Bit 7 advertises the optional FPR3 same-slot previous-release/current-
+// prepare protocol. It is intentionally absent from EncodeV2ProbeReply's
+// legacy default: callers may add it only through an explicit local gate and
+// the later negotiated transport implementation.
+constexpr uint8_t kV2ProbeCapFusedPullRelease = 1u << 7;
 constexpr uint8_t kV2ReadDepth = 16;
 
 inline bool IsV2Probe(const char frame[kDevNameBytes]) {
@@ -107,6 +112,11 @@ inline bool V2ProbeSupportsSessionFd(const char in[kV2ProbeReplyBytes]) {
 }
 inline bool V2ProbeSupportsReadDepth(const char in[kV2ProbeReplyBytes]) {
   return (ParseV2ProbeCapabilities(in) & kV2ProbeCapReadDepth) != 0;
+}
+inline bool V2ProbeSupportsFusedPullRelease(
+    const char in[kV2ProbeReplyBytes]) {
+  return (ParseV2ProbeCapabilities(in) &
+          kV2ProbeCapFusedPullRelease) != 0;
 }
 
 inline bool V2ProbeSupportsDynamicPull(
@@ -298,6 +308,167 @@ inline bool DecodeDynamicPullReady(const char in[kDynamicPullReadyBytes],
   return true;
 }
 
+// FPR3: negotiated same-slot previous RELEASE plus current PREPARE response.
+// The outer kOk acknowledges only a well-formed compound reply; the current
+// lookup result is prepare_status/value_len, never the previous release result.
+enum class FusedPullReleaseResult : uint8_t {
+  kAccepted = 1,
+  kRejected = 2,
+};
+enum class FusedPullPrepareKind : uint8_t {
+  kNotExecuted = 0,
+  kStatusOnly = 1,
+  kReady = 2,
+};
+
+struct FusedPullPrepareResponse {
+  FusedPullReleaseResult release_result = FusedPullReleaseResult::kAccepted;
+  FusedPullPrepareKind prepare_kind = FusedPullPrepareKind::kNotExecuted;
+  uint32_t previous_slot = 0;
+  uint64_t previous_generation = 0;
+  Status prepare_status = Status::kOk;
+  uint64_t value_len = 0;  // current lookup only; zero when kind is kNotExecuted
+  DynamicPullReady ready{};  // present exactly for kind kReady
+};
+
+// Numeric magic uses the inherited native-endian PutU32/GetU32 codec, not a
+// network-byte-order conversion. Its little-endian byte spelling is "FPR3";
+// this is not a promise of ASCII byte order on big-endian hosts.
+constexpr uint32_t kFusedPullPrepareMagic = 0x33525046u;
+constexpr size_t kFusedPullPrepareBodyBytes = 32;
+constexpr size_t kFusedPullPrepareBodyMaxBytes =
+    kFusedPullPrepareBodyBytes + kDynamicPullReadyBytes;
+constexpr size_t kFusedPullPrepareResponseBytes =
+    kRespPrefix + kFusedPullPrepareBodyBytes;
+constexpr size_t kFusedPullPrepareReadyResponseBytes =
+    kRespPrefix + kFusedPullPrepareBodyMaxBytes;
+constexpr size_t kFusedPullPrepareResponseMaxBytes =
+    kFusedPullPrepareReadyResponseBytes;
+static_assert(kFusedPullPrepareBodyBytes == 32 &&
+                  kFusedPullPrepareBodyMaxBytes == 80 &&
+                  kFusedPullPrepareResponseBytes == 50 &&
+                  kFusedPullPrepareReadyResponseBytes == 98,
+              "FPR3 fixed wire sizes must remain exact");
+
+// Returns 0 for an invalid combination. Successful output is exactly 50 or 98
+// bytes; reserved bytes, including all masked kind-0 fields, are encoded zero.
+inline size_t EncodeFusedPullPrepareResponse(
+    const FusedPullPrepareResponse& value,
+    char out[kFusedPullPrepareResponseMaxBytes]) {
+  if (out == nullptr || value.previous_generation == 0) return 0;
+  const uint8_t release = static_cast<uint8_t>(value.release_result);
+  const uint8_t kind = static_cast<uint8_t>(value.prepare_kind);
+  const uint8_t status = static_cast<uint8_t>(value.prepare_status);
+  size_t bytes = 0;
+  if (kind == static_cast<uint8_t>(FusedPullPrepareKind::kNotExecuted)) {
+    if (release != static_cast<uint8_t>(FusedPullReleaseResult::kRejected) ||
+        status != static_cast<uint8_t>(Status::kOk) || value.value_len != 0)
+      return 0;
+    bytes = kFusedPullPrepareResponseBytes;
+  } else if (kind == static_cast<uint8_t>(FusedPullPrepareKind::kStatusOnly)) {
+    if (release != static_cast<uint8_t>(FusedPullReleaseResult::kAccepted) ||
+        status == static_cast<uint8_t>(Status::kOk) ||
+        status > static_cast<uint8_t>(Status::kInvalid))
+      return 0;
+    bytes = kFusedPullPrepareResponseBytes;
+  } else if (kind == static_cast<uint8_t>(FusedPullPrepareKind::kReady)) {
+    const DynamicPullReady& ready = value.ready;
+    if (release != static_cast<uint8_t>(FusedPullReleaseResult::kAccepted) ||
+        status != static_cast<uint8_t>(Status::kOk) ||
+        ready.slot_index != value.previous_slot ||
+        ready.slot_generation == 0 || ready.address == 0 || ready.rkey == 0 ||
+        ready.data_len > ready.value_len ||
+        ready.data_len > std::numeric_limits<uint64_t>::max() - ready.address ||
+        value.value_len != ready.value_len)
+      return 0;
+    bytes = kFusedPullPrepareReadyResponseBytes;
+  } else {
+    return 0;
+  }
+
+  std::memset(out, 0, bytes);
+  EncodeRespVersion(out, kNativeProtoRdmaV2, Status::kOk,
+                    bytes - kRespPrefix, value.value_len);
+  char* body = out + kRespPrefix;
+  net::PutU32(body, kFusedPullPrepareMagic);
+  body[4] = static_cast<char>(release);
+  body[5] = static_cast<char>(kind);
+  net::PutU32(body + 8, value.previous_slot);
+  net::PutU64(body + 16, value.previous_generation);
+  body[24] = static_cast<char>(status);
+  if (kind == static_cast<uint8_t>(FusedPullPrepareKind::kReady))
+    EncodeDynamicPullReady(value.ready, body + kFusedPullPrepareBodyBytes);
+  return bytes;
+}
+
+// Decodes a complete response, including its 18-byte prefix. expected is the
+// already-decoded PPR2 control. No fallback to DPR2 or a business status is
+// attempted: any shape, identity, reserved, or combination mismatch fails.
+inline bool DecodeFusedPullPrepareResponse(
+    const char* in, size_t bytes, const PullPrepareControl& expected,
+    FusedPullPrepareResponse* value) {
+  if (in == nullptr || value == nullptr || expected.release_generation == 0 ||
+      bytes < kFusedPullPrepareResponseBytes)
+    return false;
+  Status outer_status = Status::kInvalid;
+  uint64_t body_bytes = 0;
+  uint64_t outer_value_len = 0;
+  if (!DecodeRespVersion(in, kNativeProtoRdmaV2, &outer_status, &body_bytes,
+                         kFusedPullPrepareBodyMaxBytes, &outer_value_len) ||
+      outer_status != Status::kOk || bytes != kRespPrefix + body_bytes ||
+      (body_bytes != kFusedPullPrepareBodyBytes &&
+       body_bytes != kFusedPullPrepareBodyMaxBytes))
+    return false;
+
+  const char* body = in + kRespPrefix;
+  if (net::GetU32(body) != kFusedPullPrepareMagic || body[6] != 0 ||
+      body[7] != 0 || net::GetU32(body + 12) != 0)
+    return false;
+  for (size_t i = 25; i < kFusedPullPrepareBodyBytes; ++i) {
+    if (body[i] != 0) return false;
+  }
+  const uint8_t release = static_cast<uint8_t>(body[4]);
+  const uint8_t kind = static_cast<uint8_t>(body[5]);
+  const uint8_t status = static_cast<uint8_t>(body[24]);
+  if ((release != static_cast<uint8_t>(FusedPullReleaseResult::kAccepted) &&
+       release != static_cast<uint8_t>(FusedPullReleaseResult::kRejected)) ||
+      kind > static_cast<uint8_t>(FusedPullPrepareKind::kReady) ||
+      status > static_cast<uint8_t>(Status::kInvalid) ||
+      net::GetU32(body + 8) != expected.slot_index ||
+      net::GetU64(body + 16) != expected.release_generation)
+    return false;
+
+  FusedPullPrepareResponse parsed;
+  parsed.release_result = static_cast<FusedPullReleaseResult>(release);
+  parsed.prepare_kind = static_cast<FusedPullPrepareKind>(kind);
+  parsed.previous_slot = expected.slot_index;
+  parsed.previous_generation = expected.release_generation;
+  parsed.prepare_status = static_cast<Status>(status);
+  parsed.value_len = outer_value_len;
+  if (kind == static_cast<uint8_t>(FusedPullPrepareKind::kNotExecuted)) {
+    // Rejected releases execute no lookup. Both masked fields must be zero on
+    // the wire, then remain business-meaningless; never loosely ignored.
+    if (release != static_cast<uint8_t>(FusedPullReleaseResult::kRejected) ||
+        body_bytes != kFusedPullPrepareBodyBytes || status != 0 ||
+        outer_value_len != 0)
+      return false;
+  } else if (kind == static_cast<uint8_t>(FusedPullPrepareKind::kStatusOnly)) {
+    if (release != static_cast<uint8_t>(FusedPullReleaseResult::kAccepted) ||
+        body_bytes != kFusedPullPrepareBodyBytes || status == 0)
+      return false;
+  } else {
+    if (release != static_cast<uint8_t>(FusedPullReleaseResult::kAccepted) ||
+        body_bytes != kFusedPullPrepareBodyMaxBytes || status != 0 ||
+        !DecodeDynamicPullReady(body + kFusedPullPrepareBodyBytes,
+                                &parsed.ready) ||
+        parsed.ready.slot_index != expected.slot_index ||
+        parsed.ready.value_len != outer_value_len)
+      return false;
+  }
+  *value = parsed;
+  return true;
+}
+
 // Per-op staging lease for the in-flight leased-PUT datapath. The server
 // leases exactly one receive-pool range sized for the whole object; the client
 // WRITEs the object into [write_base, write_base+lease_bytes) exactly like an
@@ -367,6 +538,38 @@ constexpr uint8_t kV2ReadinessSessionFd = 1u << 1;
 // Likewise for a client that asked (kDevFrameRequestReadDepth): the
 // server's QP accepts kV2ReadDepth READs in flight.
 constexpr uint8_t kV2ReadinessReadDepth = 1u << 2;
+// Reserved for the third and final fused-pull-release acknowledgement. This is
+// deliberately not added to EncodeV2DynamicOnlyReadiness's default output.
+constexpr uint8_t kV2ReadinessFusedPullRelease = 1u << 3;
+
+// Pure three-phase negotiation helpers. They compose with, rather than mutate,
+// existing capability masks. Production wiring belongs to later server/client
+// PRs, so an enabled helper result here is not itself a live capability grant.
+inline uint64_t V2FusedPullReleaseRequest(
+    bool local_enabled, const char probe_reply[kV2ProbeReplyBytes]) {
+  return local_enabled && V2ProbeSupportsFusedPullRelease(probe_reply)
+             ? kDevFrameRequestFusedPullRelease
+             : 0;
+}
+
+inline uint8_t V2FusedPullReleaseReadiness(
+    bool local_enabled, const char request_frame[kDevNameBytes]) {
+  return local_enabled && DevFrameRequestsFusedPullRelease(request_frame)
+             ? kV2ReadinessFusedPullRelease
+             : 0;
+}
+
+// readiness_flags must already have passed the existing readiness shape check
+// for every other requested feature. Fused is usable only when the local gate,
+// advertised probe capability, actual request, and explicit ack are all set.
+inline bool V2FusedPullReleaseNegotiated(
+    bool local_enabled, const char probe_reply[kV2ProbeReplyBytes],
+    const char request_frame[kDevNameBytes], uint8_t readiness_flags) {
+  return local_enabled && V2ProbeSupportsFusedPullRelease(probe_reply) &&
+         DevFrameRequestsFusedPullRelease(request_frame) &&
+         (readiness_flags & 1u) != 0 &&
+         (readiness_flags & kV2ReadinessFusedPullRelease) != 0;
+}
 
 inline size_t EncodeV2DynamicOnlyReadiness(
     const RecvSegmentInfo& info, char out[kV2DynamicOnlyReadinessBytes],

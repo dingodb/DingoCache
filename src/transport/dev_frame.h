@@ -40,11 +40,16 @@ constexpr uint64_t kDevFrameRequestSessionFd = uint64_t{1} << 58;
 // its READ depth only on that answer. Set only for a server whose probe
 // advertised kV2ProbeCapReadDepth, for the same reason as bit 58.
 constexpr uint64_t kDevFrameRequestReadDepth = uint64_t{1} << 57;
+// Bit 56 is reserved for an explicitly negotiated same-slot previous RELEASE
+// plus current PREPARE. It is a capability bit, never part of max_block_bytes.
+// PR-A exposes only the pure codec/negotiation helpers; no production caller
+// sets this bit yet.
+constexpr uint64_t kDevFrameRequestFusedPullRelease = uint64_t{1} << 56;
 constexpr uint64_t kDevFrameMaxBlockMask =
     ~(kDevFrameRequestWriterRetirement | kDevFrameRequestPullRead |
       kDevFrameRequestLeasedPut | kDevFrameRequestDynamicPull |
       kDevFrameRequestDynamicOnly | kDevFrameRequestSessionFd |
-      kDevFrameRequestReadDepth);
+      kDevFrameRequestReadDepth | kDevFrameRequestFusedPullRelease);
 
 // Room a device name must leave in the fixed 32-byte frame: NUL terminator +
 // "DCP2" u32 + max_block_bytes u64 + protocol u8. A name at most this long
@@ -138,6 +143,10 @@ inline bool DevFrameRequestsSessionFd(const char in[kDevNameBytes]) {
 }
 inline bool DevFrameRequestsReadDepth(const char in[kDevNameBytes]) {
   return (ParseDevFrameCaps(in) & kDevFrameRequestReadDepth) != 0;
+}
+inline bool DevFrameRequestsFusedPullRelease(
+    const char in[kDevNameBytes]) {
+  return (ParseDevFrameCaps(in) & kDevFrameRequestFusedPullRelease) != 0;
 }
 
 inline uint8_t ParseDevFrameProtocol(const char in[kDevNameBytes]) {
