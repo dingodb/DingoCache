@@ -20,6 +20,7 @@ add_compile_options(-Wall -Wextra)
 option(DFKV_BUILD_TESTS "Build dfkv tests" ON)
 option(DFKV_STATIC_LIBSTDCXX "Statically link libstdc++/libgcc for portable artifacts" ON)
 option(DFKV_WITH_RDMA "Build the RDMA transport (needs libibverbs)" OFF)
+option(DFKV_BUILD_CYCLESTORE "Build the opt-in CycleStore coverage index" OFF)
 # Additive, env-gated io_uring async-GET disk-read path in the RDMA server. When
 # ON, links liburing and compiles the DFKV_WITH_URING code; the path is still
 # inert unless the server is started with DFKV_SERVER_URING=1. When OFF (default)
@@ -66,6 +67,7 @@ endif()
 
 # --- portable core library (everything in src/ except *_main.cc + gated rdma) ---
 file(GLOB_RECURSE DFKV_SRCS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc)
+list(FILTER DFKV_SRCS EXCLUDE REGEX "/src/cyclestore/")
 list(FILTER DFKV_SRCS EXCLUDE REGEX "_main\\.cc$")
 if(NOT DFKV_WITH_RDMA)
   list(REMOVE_ITEM DFKV_SRCS
@@ -559,3 +561,9 @@ set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_RPM_PACKAGE_LICENSE "Apache-2.0")
 include(CPack)
+
+# Kept outside dfkv_core/libdfkv and disabled by default. When tests are enabled,
+# this is after the repository's pinned GTest initialization above.
+if(DFKV_BUILD_CYCLESTORE)
+  add_subdirectory(src/cyclestore)
+endif()
