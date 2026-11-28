@@ -79,7 +79,8 @@ PathEvidenceRecord PathFromProto(const v1::PathEvidence& source) {
   return destination;
 }
 
-void TokenToProto(const LookupToken& source, v1::LookupResponse* response) {
+void TokenToProto(const LookupToken& source, TtlClass requested_ttl,
+                  v1::LookupResponse* response) {
   const Bytes canonical = EncodeLookupToken(source);
   response->mutable_token()->set_canonical_payload(canonical.data(), canonical.size());
   response->mutable_token()->set_token_auth("");
@@ -94,6 +95,12 @@ void TokenToProto(const LookupToken& source, v1::LookupResponse* response) {
   token->set_read_root_generation(source.read_root_generation);
   token->set_read_root_expire_at_ms(source.read_root_expire_at_ms);
   token->set_read_root_locked_ttl(TtlToProto(source.read_root_locked_ttl));
+  const auto* requested_ttl_field =
+      token->GetDescriptor()->FindFieldByName("requested_ttl");
+  if (requested_ttl_field != nullptr) {
+    token->GetReflection()->SetEnumValue(token, requested_ttl_field,
+                                         static_cast<int>(requested_ttl));
+  }
   token->set_intent(static_cast<v1::LookupIntent>(static_cast<std::uint8_t>(source.intent)));
   if (source.has_expected_tip) {
     NodeRefToProto(source.expected_tip, token->mutable_expected_tip());
@@ -159,35 +166,41 @@ CommitCommand CommitCommandFromProto(const v1::CommitRequest& request,
   return command;
 }
 
-v1::LookupResponse LookupResponseFromFsm(const LookupResult& result) {
+v1::LookupResponse LookupResponseFromFsm(const LookupResult& result,
+                                          TtlClass requested_ttl) {
   v1::LookupResponse response;
   response.set_result(static_cast<v1::CycleResult>(static_cast<std::uint32_t>(result.result)));
-  if (result.has_token) TokenToProto(result.token, &response);
+  if (result.has_token) TokenToProto(result.token, requested_ttl, &response);
   response.set_shadow_only(true);
   response.set_no_replication(false);
   return response;
 }
 
-v1::CommitResponse CommitResponseFromFsm(const CommitResult& result) {
+v1::CommitResponse CommitResponseFromFsm(const CommitResult& result,
+                                          bool has_final_receipt) {
   v1::CommitResponse response;
-  response.mutable_receipt()->set_outcome(static_cast<v1::CycleResult>(static_cast<std::uint32_t>(result.result)));
-  const CommitReceiptRecord& receipt = result.receipt;
-  response.mutable_receipt()->set_logical_commit_applied(receipt.logical_commit_applied);
-  response.mutable_receipt()->set_billing_eligible_for_new_cycle(
-      receipt.billing_eligible_for_new_cycle);
-  response.mutable_receipt()->set_root_generation(receipt.root_generation);
-  response.mutable_receipt()->set_observed_current_generation(
-      receipt.observed_current_generation);
-  response.mutable_receipt()->set_accepted_at_ms(receipt.accepted_at_ms);
-  response.mutable_receipt()->set_apply_index(receipt.apply_index);
-  response.mutable_receipt()->set_locked_ttl(TtlToProto(receipt.locked_ttl));
-  response.mutable_receipt()->set_lease_id(RawBytes(receipt.lease_id));
-  response.mutable_receipt()->set_lease_expire_at_ms(receipt.lease_expire_at_ms);
-  response.mutable_receipt()->set_new_node_count(receipt.new_node_count);
-  response.mutable_receipt()->set_path_digest(RawBytes(receipt.path_digest));
-  response.mutable_receipt()->set_receipt_digest(RawBytes(receipt.receipt_digest));
-  response.set_transport_error(v1::RESULT_UNSPECIFIED);
-  response.set_receipt_replayed(result.receipt_replayed);
+  response.set_transport_error(has_final_receipt ? v1::RESULT_UNSPECIFIED
+                                                 : v1::UNAVAILABLE);
+  if (has_final_receipt) {
+    v1::CommitReceipt* output = response.mutable_receipt();
+    output->set_outcome(static_cast<v1::CycleResult>(
+        static_cast<std::uint32_t>(result.result)));
+    const CommitReceiptRecord& receipt = result.receipt;
+    output->set_logical_commit_applied(receipt.logical_commit_applied);
+    output->set_billing_eligible_for_new_cycle(
+        receipt.billing_eligible_for_new_cycle);
+    output->set_root_generation(receipt.root_generation);
+    output->set_observed_current_generation(receipt.observed_current_generation);
+    output->set_accepted_at_ms(receipt.accepted_at_ms);
+    output->set_apply_index(receipt.apply_index);
+    output->set_locked_ttl(TtlToProto(receipt.locked_ttl));
+    output->set_lease_id(RawBytes(receipt.lease_id));
+    output->set_lease_expire_at_ms(receipt.lease_expire_at_ms);
+    output->set_new_node_count(receipt.new_node_count);
+    output->set_path_digest(RawBytes(receipt.path_digest));
+    output->set_receipt_digest(RawBytes(receipt.receipt_digest));
+  }
+  response.set_receipt_replayed(has_final_receipt && result.receipt_replayed);
   response.set_shadow_only(true);
   response.set_no_replication(false);
   return response;
