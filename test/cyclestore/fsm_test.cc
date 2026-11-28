@@ -60,12 +60,15 @@ struct Fixture {
     command.operation_id = operation;
     command.path = path;
     command.requested_ttl = ttl;
-    command.apply_index = next_index++;
+    command.apply_index = next_index;
     command.term = 7;
     command.issued_at_ms = now;
     LookupResult result = machine->IssueLookup(command);
     if (result.result == FsmResult::kUnavailable || result.result == FsmResult::kClockUnavailable)
       std::printf("LOOKUP %s: %s (%s)\n", operation.c_str(), FsmResultName(result.result), result.detail.c_str());
+    if (result.result == FsmResult::kOk)
+      CHECK(machine->MetaForTest().last_applied_index == command.apply_index);
+    next_index = machine->MetaForTest().last_applied_index + 1;
     return result;
   }
   LookupResult Read(const std::string& operation, const PathEvidenceRecord& path,
@@ -86,24 +89,30 @@ struct Fixture {
     command.canonical_lookup_token = EncodeLookupToken(token);
     command.path = path;
     command.prefill_completed_at_ms = prefill;
-    command.apply_index = next_index++;
+    command.apply_index = next_index;
     command.term = 7;
     command.accepted_at_ms = accepted;
     CommitResult result = machine->ApplyCommit(command);
     if (result.result == FsmResult::kUnavailable || result.result == FsmResult::kClockUnavailable)
       std::printf("COMMIT %s: %s (%s)\n", token.operation_id.c_str(), FsmResultName(result.result), result.detail.c_str());
+    if (result.result != FsmResult::kClockUnavailable && result.result != FsmResult::kInvalidEvidence)
+      CHECK(machine->MetaForTest().last_applied_index == command.apply_index);
+    next_index = machine->MetaForTest().last_applied_index + 1;
     return result;
   }
   FsmResult Collect(std::int64_t now, bool drop = false) {
     GcCommand command;
     command.family = TestFamily();
     command.drop_fence = drop;
-    command.apply_index = next_index++;
+    command.apply_index = next_index;
     command.term = 7;
     command.now_ms = now;
     const FsmResult result = machine->Collect(command);
     if (result == FsmResult::kUnavailable)
       std::printf("COLLECT: %s\n", machine->LastErrorForTest().c_str());
+    if (result != FsmResult::kClockUnavailable)
+      CHECK(machine->MetaForTest().last_applied_index == command.apply_index);
+    next_index = machine->MetaForTest().last_applied_index + 1;
     return result;
   }
   TempDirectory temp;
@@ -216,6 +225,11 @@ void TestLockedTtl() {
   REQUIRE(fixture.Commit(initial.token, a, 0, 0).result == FsmResult::kRootCycleCreated);
   const auto ttl_switch = fixture.Lookup("switch-early", b, 100000, TtlClass::k1h);
   CHECK(ttl_switch.result == FsmResult::kTtlConflict);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 2);
+  CHECK(fixture.next_index == 3);
+  const auto after_negative = fixture.Lookup("after-negative", b, 100000, TtlClass::k5m);
+  REQUIRE(after_negative.result == FsmResult::kOk);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 3);
   const auto ttl_after = fixture.Lookup("switch-after", b, 301000, TtlClass::k1h);
   REQUIRE(ttl_after.result == FsmResult::kOk);
   CHECK(fixture.Commit(ttl_after.token, b, 301000, 301000).receipt.locked_ttl == TtlClass::k1h);
