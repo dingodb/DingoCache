@@ -957,7 +957,7 @@ std::string KvNodeServer::MetricsText() const {
   for (size_t i = 0; i < group_.DiskCount(); ++i)
     s += "dfkv_disk_objects" + braces("disk=\"" + PromLabelEscape(group_.DiskPath(i)) + "\"") + " " +
          std::to_string(group_.DiskObjects(i)) + "\n";
-  s += "# HELP dfkv_disks_open_dropped_keys Keys this start dropped after a run with failed disks: every key of a disk that had failed, of every disk when a record could not be used, and keys found on a disk that is not their home\n";
+  s += "# HELP dfkv_disks_open_dropped_keys Keys this start dropped after a failed run or placement-ring history change: failed disks, unusable records, ring resets, and keys found on a disk that is not their home\n";
   s += "# TYPE dfkv_disks_open_dropped_keys gauge\n";
   s += "dfkv_disks_open_dropped_keys" + braces("reason=\"failed_disk\"") + " " +
        std::to_string(group_.OpenEmptiedKeys()) + "\n";
@@ -965,6 +965,10 @@ std::string KvNodeServer::MetricsText() const {
        std::to_string(group_.OpenMisplacedKeys()) + "\n";
   s += "dfkv_disks_open_dropped_keys" + braces("reason=\"unusable_record\"") + " " +
        std::to_string(group_.OpenUnusableKeys()) + "\n";
+  s += "dfkv_disks_open_dropped_keys" + braces("reason=\"ring_reset\"") + " " +
+       std::to_string(group_.OpenRingResetKeys()) + "\n";
+  s += "dfkv_disks_open_dropped_keys" + braces("reason=\"ring_changed\"") + " " +
+       std::to_string(group_.OpenRingMisplacedKeys()) + "\n";
   s += "# HELP dfkv_disk_takeover_excluded 1 if a backing disk kept keys of other disks this start could not remove, and so takes no failed disk's keys in this run\n";
   s += "# TYPE dfkv_disk_takeover_excluded gauge\n";
   for (size_t i = 0; i < group_.DiskCount(); ++i)

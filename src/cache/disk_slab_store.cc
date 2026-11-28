@@ -1,5 +1,6 @@
 #include "utils/env_parse.h"
 #include "cache/disk_slab_store.h"
+#include "cache/disk_ring_record.h"
 
 #include "common/config_dump.h"
 
@@ -874,7 +875,8 @@ bool DiskSlabStore::OpenOrInit() {
          it.increment(ec)) {
       const auto name = it->path().filename().string();
       if (name != "slab_initializing" && name != "slab_meta" &&
-          name != "slots.tbl" && name != "extents")
+          name != "slots.tbl" && name != "extents" &&
+          !IsDiskRingRecordName(name))
         return SetStartupError("cannot resume incomplete slab: unexpected file " + name);
     }
     if (ec) return SetStartupError("cannot inspect cache directory: " + ec.message());
@@ -954,12 +956,14 @@ bool DiskSlabStore::OpenOrInit() {
                              "reinitialization");
     fresh = true;
     if (!initializing_) {
-      fs::directory_iterator root_it(root, ec);
+      for (fs::directory_iterator root_it(root, ec), end; !ec && root_it != end;
+           root_it.increment(ec)) {
+        if (!IsDiskRingRecordName(root_it->path().filename().string()))
+          return SetStartupError(
+              "cache directory contains a different or incomplete store layout; "
+              "inspect the files, do not delete existing data automatically");
+      }
       if (ec) return SetStartupError("cannot inspect cache directory: " + ec.message());
-      if (root_it != fs::directory_iterator())
-        return SetStartupError(
-            "cache directory contains a different or incomplete store layout; "
-            "inspect the files, do not delete existing data automatically");
       int fd = ::open(marker_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
                       0644);
       if (fd < 0)
@@ -1404,6 +1408,7 @@ void DiskSlabStore::RevokeAllTrustForCrash() noexcept {
 }
 
 bool DiskSlabStore::OpenEpochState(bool fresh) {
+  open_run_epoch_ = 0;
   const std::string path = (fs::path(opt_.dir) / "slab_state").string();
   if (fresh) {
     state_fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW,
@@ -1449,6 +1454,7 @@ bool DiskSlabStore::OpenEpochState(bool fresh) {
   if (state != kStateClean && state != kStateDirty)
     return SetStartupError("slab_state contains an invalid epoch state");
   run_epoch_ = net::GetU64(reinterpret_cast<char*>(record) + 8);
+  open_run_epoch_ = run_epoch_;
   unclean_start_ = state == kStateDirty;
   std::memcpy(stored_boot_id_.data(), record + kStateBootIdOffset,
               stored_boot_id_.size());

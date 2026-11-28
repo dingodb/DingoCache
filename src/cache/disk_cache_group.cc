@@ -126,15 +126,24 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
     return;
   }
   std::set<std::string> unique_dirs;
+  std::vector<std::string> canonical_dirs;
+  canonical_dirs.reserve(opt.cache_dirs.size());
   for (const auto& dir : opt.cache_dirs) {
     if (dir.empty()) {
       fail("cache directory is empty");
       return;
     }
-    if (!unique_dirs.insert(dir).second) {
-      fail("duplicate cache directory: " + dir);
+    const std::string id = CanonicalDiskId(dir);
+    if (id.empty()) {
+      fail("cannot canonicalize cache directory: " + dir);
       return;
     }
+    if (!unique_dirs.insert(id).second) {
+      fail("duplicate cache directory after canonicalization: " + dir +
+           " -> " + id);
+      return;
+    }
+    canonical_dirs.push_back(id);
   }
   if (const char* value = std::getenv("DFKV_TENANT_DEFAULT_QUOTA_BYTES")) {
     if (*value != '\0' &&
@@ -257,6 +266,18 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
     fail("DFKV_DISK_HASH_WEIGHT must be an integer in [1,64]");
     return;
   }
+  disk_weight_ = disk_weight;
+  if (const char* mode = std::getenv("DFKV_DISK_RING_CHANGE");
+      mode != nullptr && *mode != '\0') {
+    if (std::strcmp(mode, "reset") == 0) {
+      ring_change_reset_ = true;
+    } else if (std::strcmp(mode, "pass") != 0) {
+      fail("DFKV_DISK_RING_CHANGE must be 'pass' or 'reset'");
+      return;
+    }
+  }
+  config_dump::RecordResolved("DFKV_DISK_RING_CHANGE",
+                              ring_change_reset_ ? "reset" : "pass");
   if (const char* text = std::getenv("DFKV_DEGRADED_MIN_DISKS");
       text != nullptr && *text != '\0') {
     uint64_t value = 0;
@@ -544,11 +565,12 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
       DFKV_LOG_ERROR("disk store startup failed: " + dir + ": " +
                      store->StartupError());
     }
-    by_id_[dir] = i;
+    opened_counts_.push_back(store->Count());
+    by_id_[canonical_dirs[i]] = i;
     ids_.push_back(dir);
-    canonical_ids_.push_back(CanonicalDiskId(dir));
+    canonical_ids_.push_back(canonical_dirs[i]);
     disks_.push_back(std::move(store));
-    ring_.AddNode(dir, disk_weight);
+    ring_.AddNode(canonical_ids_.back(), disk_weight_);
   }
   if (n > 1 && healthy_) {
     char text[96];
@@ -563,9 +585,11 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
   on_record_ = std::make_unique<std::atomic<bool>[]>(disks_.size());
   reset_.assign(disks_.size(), false);
   no_takeover_.assign(disks_.size(), false);
+  ring_write_failed_.assign(disks_.size(), false);
   misplaced_remove_for_test_ = opt.misplaced_remove_for_test;
   sync_removals_for_test_ = opt.sync_removals_for_test;
   record_location_for_test_ = opt.record_location_for_test;
+  ring_record_write_for_test_ = opt.ring_record_write_for_test;
   if (disks_.size() > 1) {
     auto points = ring_.NodePointCounts();
     size_t min_points = SIZE_MAX;
@@ -590,6 +614,7 @@ bool DiskCacheGroup::Activate() {
   // did open stay as they were found.
   if (!Healthy() || closed_) return false;
   if (disks_.size() > 1 && !ResetAfterFailedRun()) return false;
+  if (!PrepareRingHistory()) return false;
   const auto started = std::chrono::steady_clock::now();
   for (const auto& disk : disks_) {
     if (disk->Activate()) continue;
@@ -597,6 +622,8 @@ bool DiskCacheGroup::Activate() {
     const std::string error = disk->Dir() + ": " + disk->StartupError();
     if (startup_error_.empty()) startup_error_ = error;
     DFKV_LOG_ERROR("disk store could not be activated: " + error);
+    open_drop_incomplete_ = true;
+    PublishRingHistory();
     return false;
   }
   activated_ = true;
@@ -607,8 +634,14 @@ bool DiskCacheGroup::Activate() {
   DFKV_LOG_INFO("disk stores activated: " + std::to_string(disks_.size()) +
                 text + "; an exit without a clean stop is an unclean exit "
                 "from here on");
-  if (records_found_) DropMisplacedKeys();
-  return true;
+  // Cleanup and its durable publication are part of activation: no caller can
+  // obtain a healthy, serving group before both have completed.
+  if (records_found_ || (ring_pass_required_ && !ring_change_reset_))
+    DropMisplacedKeys();
+  if (!PublishRingHistory()) {
+    DFKV_LOG_ERROR("one or more disk ring records could not be published");
+  }
+  return Healthy();
 }
 
 std::vector<DiskCacheGroup::CloseReport> DiskCacheGroup::Close() {
@@ -646,6 +679,10 @@ std::vector<DiskCacheGroup::CloseReport> DiskCacheGroup::Close() {
   return report;
 }
 
+bool DiskCacheGroup::DiskUsable(size_t i) const {
+  return disks_[i]->Healthy() && !ring_write_failed_[i];
+}
+
 bool DiskCacheGroup::Healthy() const {
   if (!healthy_ || record_failed_.load(std::memory_order_acquire)) return false;
   const size_t failed = FailedDisks();
@@ -656,13 +693,14 @@ bool DiskCacheGroup::Healthy() const {
   // healthy.
   size_t takers = 0;
   for (size_t i = 0; i < disks_.size(); ++i)
-    takers += disks_[i]->Healthy() && !no_takeover_[i] ? 1 : 0;
+    takers += DiskUsable(i) && !no_takeover_[i] ? 1 : 0;
   return takers >= min_healthy_disks_;
 }
 
 size_t DiskCacheGroup::FailedDisks() const {
   size_t failed = 0;
-  for (const auto& disk : disks_) failed += disk->Healthy() ? 0 : 1;
+  for (size_t i = 0; i < disks_.size(); ++i)
+    failed += DiskUsable(i) ? 0 : 1;
   return failed;
 }
 
@@ -673,10 +711,11 @@ uint64_t DiskCacheGroup::MaxValueBytes() const {
 }
 
 bool DiskCacheGroup::DiskFailedFor(const BlockKey& key) const {
+  if (disks_.size() == 1) return !DiskUsable(0);
   // A key is routed away from a failed disk while any other is healthy, so
   // this holds only once every disk has failed.
   const size_t index = RouteIndex(key);
-  return index < disks_.size() && !disks_[index]->Healthy();
+  return index < disks_.size() && !DiskUsable(index);
 }
 
 size_t DiskCacheGroup::HomeIndex(const std::string& name) const {
@@ -687,10 +726,10 @@ size_t DiskCacheGroup::HomeIndex(const std::string& name) const {
 }
 
 size_t DiskCacheGroup::RouteIndex(const BlockKey& key) const {
-  if (disks_.size() == 1) return 0;
+  if (disks_.size() == 1) return DiskUsable(0) ? 0 : kInvalidDisk;
   const std::string name = key.Filename();
   const size_t home = HomeIndex(name);
-  if (home == kInvalidDisk || disks_[home]->Healthy()) return home;
+  if (home == kInvalidDisk || DiskUsable(home)) return home;
   // The key's disk has failed for good. Below DFKV_DEGRADED_MIN_DISKS, or
   // with the failure not on record, the key stays there (and fails).
   if (!Healthy() || !FailureOnRecord(home)) return home;
@@ -701,7 +740,7 @@ size_t DiskCacheGroup::RouteIndex(const BlockKey& key) const {
   size_t best = home;
   uint64_t best_score = 0;
   for (size_t i = 0; i < disks_.size(); ++i) {
-    if (!disks_[i]->Healthy() || no_takeover_[i]) continue;
+    if (!DiskUsable(i) || no_takeover_[i]) continue;
     uint64_t score = hash ^ ((i + 1) * 0x9E3779B97F4A7C15ull);
     score = (score ^ (score >> 30)) * 0xBF58476D1CE4E5B9ull;
     score = (score ^ (score >> 27)) * 0x94D049BB133111EBull;
@@ -749,9 +788,8 @@ bool OnTheDirsFilesystem(const std::string& dir) {
 std::string DiskCacheGroup::CanonicalDiskId(const std::string& dir) {
   std::error_code ec;
   const auto canonical = std::filesystem::weakly_canonical(dir, ec);
-  std::string id =
-      ec ? std::filesystem::path(dir).lexically_normal().string()
-         : canonical.string();
+  if (ec) return {};
+  std::string id = canonical.string();
   while (id.size() > 1 && id.back() == '/') id.pop_back();
   return id;
 }
@@ -788,7 +826,7 @@ bool DiskCacheGroup::WriteFailureRecords(
   for (const auto& id : ids) text += id + "\n";
   size_t written = 0;
   for (size_t j = 0; j < disks_.size(); ++j) {
-    if (!disks_[j]->Healthy()) continue;
+    if (!DiskUsable(j)) continue;
     const std::string& dir = canonical_ids_[j];
     const bool same_fs = record_location_for_test_
                              ? record_location_for_test_(dir)
@@ -869,6 +907,249 @@ DiskCacheGroup::FailureRecords DiskCacheGroup::ReadFailureRecords() const {
   return out;
 }
 
+bool DiskCacheGroup::ResetForRing(size_t i) {
+  if (reset_[i]) return true;
+  const uint64_t keys = disks_[i]->Count();
+  if (!disks_[i]->ResetBeforeActivation()) {
+    healthy_ = false;
+    const std::string error = ids_[i] + ": cannot reset the disk for ring "
+                              "history: " + disks_[i]->StartupError();
+    if (startup_error_.empty()) startup_error_ = error;
+    DFKV_LOG_ERROR(error);
+    return false;
+  }
+  reset_[i] = true;
+  open_ring_reset_keys_ += keys;
+  return true;
+}
+
+// Read and reconcile every disk's placement history before activation. Every
+// valid record, including an empty disk's, votes for node identity; invalid
+// data votes "none". Epochs apply only under an elected identity, and missing
+// evidence cannot be repaired merely by finding a majority on peer disks.
+bool DiskCacheGroup::PrepareRingHistory() {
+  const size_t n = disks_.size();
+  std::vector<DiskRingRecord> records(n);
+  std::map<std::string, size_t> votes;
+  size_t voters = 0;
+  bool any_record = false;
+  for (size_t i = 0; i < n; ++i) {
+    records[i] = ReadDiskRingRecord(canonical_ids_[i]);
+    any_record = any_record || records[i].present;
+    if (records[i].valid) {
+      // A valid record votes even when that disk is currently empty. Otherwise
+      // a foreign data disk could elect itself over empty current-node records.
+      votes[DiskNodeIdText(records[i].node_id)]++;
+      ++voters;
+    } else if (opened_counts_[i] != 0) {
+      // A data-bearing disk without a usable record votes "none". A fresh,
+      // empty member with no record does not dilute upgrade/member-addition
+      // majorities; its continuity is checked separately below.
+      votes[""]++;
+      ++voters;
+    }
+  }
+
+  bool have_node = false;
+  std::string elected;
+  if (any_record) {
+    for (const auto& [id, count] : votes) {
+      if (!id.empty() && count * 2 > voters) {
+        have_node = true;
+        elected = id;
+        break;
+      }
+    }
+  }
+  bool new_id = !have_node;
+  if (!new_id) {
+    for (const auto& record : records) {
+      if (record.valid && DiskNodeIdText(record.node_id) == elected) {
+        node_id_ = record.node_id;
+        new_id = false;
+        break;
+      }
+    }
+  }
+  if (new_id) {
+    std::string error;
+    if (!NewDiskNodeId(&node_id_, &error)) {
+      healthy_ = false;
+      startup_error_ = "cannot create the disk-ring node instance id: " + error;
+      return false;
+    }
+  }
+
+  uint64_t newest = 0;
+  std::vector<bool> ring_reset(n, false);
+  std::vector<bool> slab_moved(n, false);
+  bool any_slab_moved = false;
+  if (any_record && !have_node) {
+    // A tie, or "none" outnumbering every id, proves no disk's absence history.
+    for (size_t i = 0; i < n; ++i)
+      if (opened_counts_[i] != 0) ring_reset[i] = true;
+  } else if (have_node) {
+    // Other valid records can prove membership only for a genuinely unseen,
+    // empty member. If an existing member's record is missing or unusable, it
+    // may be precisely the disk that activated, served, and then lost the only
+    // evidence. A majority on its peers cannot erase that ambiguity.
+    for (size_t i = 0; i < n; ++i) {
+      if (records[i].valid) continue;
+      bool fresh_unseen_empty = !records[i].present && opened_counts_[i] == 0;
+      for (const auto& peer : records) {
+        if (peer.valid &&
+            std::find(peer.members.begin(), peer.members.end(),
+                      canonical_ids_[i]) != peer.members.end()) {
+          fresh_unseen_empty = false;
+          break;
+        }
+      }
+      if (fresh_unseen_empty) continue;
+      for (size_t j = 0; j < n; ++j)
+        if (opened_counts_[j] != 0) ring_reset[j] = true;
+      break;
+    }
+    for (const auto& record : records)
+      if (record.valid && record.node_id == node_id_)
+        newest = std::max(newest, record.epoch);
+
+    for (size_t i = 0; i < n; ++i) {
+      if (records[i].valid && records[i].node_id != node_id_ &&
+          opened_counts_[i] != 0) {
+        ring_reset[i] = true;  // a data disk moved in from another node
+      }
+      const uint64_t epoch =
+          records[i].valid && records[i].node_id == node_id_
+              ? records[i].epoch
+              : 0;
+      if (opened_counts_[i] != 0) {
+        for (const auto& peer : records) {
+          if (!peer.valid || peer.node_id != node_id_ || peer.epoch <= epoch)
+            continue;
+          if (std::find(peer.members.begin(), peer.members.end(),
+                        canonical_ids_[i]) == peer.members.end()) {
+            ring_reset[i] = true;  // this disk sat out a serving run
+            break;
+          }
+        }
+      }
+      if (records[i].valid && records[i].node_id == node_id_ &&
+          std::strcmp(disks_[i]->EngineName(), "slab") == 0 &&
+          records[i].slab_epoch != disks_[i]->OpenRunEpoch()) {
+        slab_moved[i] = true;
+        any_slab_moved = true;
+      }
+    }
+    if (any_slab_moved) {
+      // There is no cross-disk activation transaction. A newer record on one
+      // disk cannot distinguish an isolated kill between two record writes
+      // from a subsequent older-release run on another subset. Epoch distance
+      // cannot prove otherwise either: mixed old/new histories may have
+      // arbitrary legitimate activation counts. Every slab with data may
+      // therefore have missed a serving activation. Reset those ambiguous
+      // slabs, including disks whose own epoch moved; never trade an unproven
+      // no-reset optimization for return-to-origin resurrection.
+      for (size_t i = 0; i < n; ++i) {
+        if (opened_counts_[i] != 0 &&
+            std::strcmp(disks_[i]->EngineName(), "slab") == 0)
+          ring_reset[i] = true;
+      }
+    }
+
+    // An incomplete pass under another placement cannot be repaired merely by
+    // swapping the rings again: the new pass would retain the old home's stale
+    // value while deleting the newer value on the other ring's home.
+    for (const auto& record : records) {
+      if (!record.valid || record.node_id != node_id_ ||
+          !record.pass_incomplete)
+        continue;
+      if (record.weight != static_cast<uint32_t>(disk_weight_) ||
+          record.members != canonical_ids_) {
+        for (size_t i = 0; i < n; ++i)
+          if (opened_counts_[i] != 0) ring_reset[i] = true;
+        break;
+      }
+    }
+  }
+
+  ring_pass_required_ = records_found_ || any_slab_moved;
+  ring_history_changed_ = any_slab_moved;
+  for (size_t i = 0; i < n; ++i) {
+    const auto& record = records[i];
+    const bool changed = !record.valid || record.weight !=
+                         static_cast<uint32_t>(disk_weight_) ||
+                         record.members != canonical_ids_;
+    if (!record.present || changed || record.pass_incomplete || ring_reset[i]) {
+      ring_pass_required_ = true;
+      ring_history_changed_ = true;
+    }
+    if (record.present && !record.valid)
+      DFKV_LOG_WARN(ids_[i] + ": unusable disk ring record: " + record.error);
+  }
+
+  if (ring_pass_required_ && ring_change_reset_) {
+    for (size_t i = 0; i < n; ++i)
+      if (opened_counts_[i] != 0) ring_reset[i] = true;
+  } else if (ring_pass_required_ && ring_history_changed_) {
+    // A ring change can make a whole disk's contents not-home. Restrict the
+    // reset optimization to that case: #541's failure-cleanup must retain its
+    // per-key refusal and removal-sync behavior.
+    for (size_t i = 0; i < n; ++i) {
+      if (reset_[i] || ring_reset[i]) continue;
+      uint64_t total = 0, misplaced = 0;
+      disks_[i]->ForEachKey([&](const BlockKey& key) {
+        ++total;
+        if (HomeIndex(key.Filename()) != i) ++misplaced;
+      });
+      if (total != 0 && misplaced * 2 > total) ring_reset[i] = true;
+    }
+  }
+  for (size_t i = 0; i < n; ++i)
+    if (ring_reset[i] && !ResetForRing(i)) return false;
+
+  if (newest == std::numeric_limits<uint64_t>::max()) {
+    healthy_ = false;
+    startup_error_ = "disk ring epoch exhausted";
+    return false;
+  }
+  next_ring_epoch_ = newest + 1;
+  DFKV_LOG_INFO("disk ring history: node=" + DiskNodeIdText(node_id_) +
+                ", epoch=" + std::to_string(next_ring_epoch_) +
+                ", pass=" + (ring_pass_required_ ? "yes" : "no") +
+                ", reset_keys=" + std::to_string(open_ring_reset_keys_));
+  return true;
+}
+
+bool DiskCacheGroup::PublishRingHistory() {
+  bool all_written = true;
+  for (size_t i = 0; i < disks_.size(); ++i) {
+    if (ring_write_failed_[i]) continue;
+    DiskRingRecord record;
+    record.node_id = node_id_;
+    record.epoch = next_ring_epoch_;
+    record.weight = static_cast<uint32_t>(disk_weight_);
+    record.pass_incomplete = open_drop_incomplete_;
+    record.members = canonical_ids_;
+    if (std::strcmp(disks_[i]->EngineName(), "slab") == 0)
+      record.slab_epoch = disks_[i]->CurrentRunEpoch();
+    std::string error;
+    const bool written = ring_record_write_for_test_
+                             ? ring_record_write_for_test_(i, record)
+                             : WriteDiskRingRecord(canonical_ids_[i], record,
+                                                   &error);
+    if (written) continue;
+    all_written = false;
+    ring_write_failed_[i] = true;
+    open_drop_incomplete_ = true;
+    DFKV_LOG_ERROR(ids_[i] + ": cannot publish disk ring history: " + error);
+    // This disk cannot serve: its next start must reset it even when its old
+    // record happens to survive. Keep the group degraded only when the normal
+    // failure-record and healthy-disk minimum permit that.
+    FailureOnRecord(i);
+  }
+  return all_written;
+}
+
 // Before the disks are activated: the disks that failed in an earlier run
 // (all of them, if what failed cannot be known) are reset to empty, each by
 // its engine. False if one cannot be: the start does not go on.
@@ -939,6 +1220,7 @@ void DiskCacheGroup::DropMisplacedKeys() {
   uint64_t refused_total = 0;
   for (size_t i = 0; i < n; ++i) {
     open_misplaced_keys_ += misplaced[i];
+    if (ring_history_changed_) open_ring_misplaced_keys_ += misplaced[i];
     refused_total += refused[i];
     // It still holds a value it must not serve for another disk's key:
     // that key's home failing again would route it here.

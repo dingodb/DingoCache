@@ -297,6 +297,56 @@ TEST_F(DiskGroupTest, ReloadFromDisksRebuilds) {
   EXPECT_EQ(out, "persisted");
 }
 
+TEST_F(DiskGroupTest, DirectoryAliasesDoNotResurrectARemovedValue) {
+  ScopedEnv weight("DFKV_DISK_HASH_WEIGHT", "10");
+  const auto dirs = Dirs(2);
+  const fs::path alias_root = base_ / "alias-root";
+  fs::create_directory_symlink(base_, alias_root);
+  const std::vector<std::string> aliases = {
+      (alias_root / "disk0").string(), dirs[1] + "/"};
+
+  ConHash before, during;
+  for (const auto& dir : dirs) before.AddNode(dir, 10);
+  for (const auto& dir : aliases) during.AddNode(dir, 10);
+  before.Build();
+  during.Build();
+  BlockKey key{1, 0};
+  bool moves = false;
+  for (uint64_t id = 1; id < 10000; ++id) {
+    const BlockKey candidate{id, 0};
+    std::string old_home, alias_home;
+    ASSERT_TRUE(before.Lookup(candidate.Filename(), &old_home));
+    ASSERT_TRUE(during.Lookup(candidate.Filename(), &alias_home));
+    const size_t old_disk = old_home == dirs[0] ? 0 : 1;
+    const size_t alias_disk = alias_home == aliases[0] ? 0 : 1;
+    if (old_disk != alias_disk) {
+      key = candidate;
+      moves = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(moves);
+
+  const std::string value = "removed-through-alias";
+  {
+    DiskCacheGroup group({dirs, 32ull << 20, "file"});
+    ASSERT_TRUE(group.Healthy()) << group.StartupError();
+    ASSERT_EQ(group.Cache(key, value.data(), value.size()), Status::kOk);
+  }
+  {
+    DiskCacheGroup group({aliases, 32ull << 20, "file"});
+    ASSERT_TRUE(group.Healthy()) << group.StartupError();
+    EXPECT_EQ(group.Remove(key), Status::kOk);
+  }
+  {
+    DiskCacheGroup group({dirs, 32ull << 20, "file"});
+    ASSERT_TRUE(group.Healthy()) << group.StartupError();
+    std::string out;
+    EXPECT_EQ(group.Range(key, 0, value.size(), &out), Status::kNotFound)
+        << "returning to the original spelling served its removed value";
+  }
+}
+
 TEST_F(DiskGroupTest, ZeroLengthWritesNeverAllocateObjects) {
   auto dirs = Dirs(1);
   DiskCacheGroup group({dirs, 1ull << 30, "file"});
@@ -705,6 +755,10 @@ TEST_F(DiskGroupTest, ADiskThatThrowsDoesNotCostTheOthersTheirCache) {
         DiskSlabStore::Options so;
         so.dir = dir;
         so.capacity_bytes = capacity;
+        // Match DiskCacheGroup's own open path: merely opening these healthy
+        // disks must not activate an unrecorded slab epoch when another disk
+        // throws. The group owns activation only after every disk has opened.
+        so.defer_activation = true;
         return std::make_unique<DiskSlabStore>(so);
       };
       DiskCacheGroup group(std::move(options));
@@ -726,7 +780,7 @@ TEST_F(DiskGroupTest, OneDirectoryUnderTwoNamesStillRefusesToStart) {
   fs::create_directory_symlink(dirs[0], alias);
   DiskCacheGroup group({{dirs[0], alias}, 2ull << 30, "slab"});
   EXPECT_FALSE(group.Healthy());
-  EXPECT_NE(group.StartupError().find("in use"), std::string::npos)
+  EXPECT_NE(group.StartupError().find("after canonicalization"), std::string::npos)
       << group.StartupError();
 }
 
@@ -2019,6 +2073,12 @@ TEST_F(DiskGroupTest, AutoConstructsMixedSlabLogAndFileDisks) {
   ASSERT_TRUE(CreateActualStore(dirs[0], "slab"));
   ASSERT_TRUE(CreateActualStore(dirs[1], "log"));
   ASSERT_TRUE(CreateActualStore(dirs[2], "file"));
+  // These independently initialized one-disk nodes have distinct instance ids.
+  // Combining those current records must fail closed as foreign disks. This
+  // classifier test instead models an upgrade of pre-record directories, where
+  // the first combined start runs the pass without inventing a split history.
+  for (const auto& dir : dirs)
+    ASSERT_TRUE(fs::remove(fs::path(dir) / kDiskRingRecordName));
   DiskCacheGroup::Options options;
   options.cache_dirs = dirs;
   options.capacity_bytes = 3ull << 30;
@@ -2029,9 +2089,12 @@ TEST_F(DiskGroupTest, AutoConstructsMixedSlabLogAndFileDisks) {
   EXPECT_EQ(group.DiskEngineName(0), "slab");
   EXPECT_EQ(group.DiskEngineName(1), "log");
   EXPECT_EQ(group.DiskEngineName(2), "file");
-  EXPECT_EQ(group.DiskObjects(0), 1u);
-  EXPECT_EQ(group.DiskObjects(1), 1u);
-  EXPECT_EQ(group.DiskObjects(2), 1u);
+  // Each value was originally written by a one-disk node. After the upgrade
+  // pass only the value whose home is its current three-disk ring member
+  // remains; the other two are deliberately not served from their old nodes.
+  const BlockKey key{0x7100, 0x7200};
+  for (size_t i = 0; i < dirs.size(); ++i)
+    EXPECT_EQ(group.DiskObjects(i), group.DiskIndexOf(key) == i ? 1u : 0u);
 }
 
 TEST_F(DiskGroupTest, ClassificationRaceCannotHideSlabLogConflict) {
