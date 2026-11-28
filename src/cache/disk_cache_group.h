@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "utils/con_hash.h"
+#include "cache/disk_ring_record.h"
 #include "cache/disk_slab_store.h"
 #include "cache/kv_store.h"
 #include "cache/store_engine.h"
@@ -65,6 +66,10 @@ class DiskCacheGroup {
         misplaced_remove_for_test{};
     // Test seam: replaces the SyncRemovals of a disk after those Removes.
     std::function<bool(size_t disk)> sync_removals_for_test{};
+    // Test seam for a torn/failing durable ring-record publication. Production
+    // uses WriteDiskRingRecord; false treats that disk as failed.
+    std::function<bool(size_t disk, const DiskRingRecord&)>
+        ring_record_write_for_test{};
   };
 
   explicit DiskCacheGroup(Options opt);
@@ -113,6 +118,10 @@ class DiskCacheGroup {
   uint64_t OpenMisplacedKeys() const { return open_misplaced_keys_; }
   // Keys of every disk, emptied because a record could not be used.
   uint64_t OpenUnusableKeys() const { return open_unusable_keys_; }
+  // Ring-history resets and ring-change removals, kept separate from the
+  // failure-record counters above.
+  uint64_t OpenRingResetKeys() const { return open_ring_reset_keys_; }
+  uint64_t OpenRingMisplacedKeys() const { return open_ring_misplaced_keys_; }
   // Whether disk i takes no other disk's keys in this run (see
   // DropMisplacedKeys).
   bool TakesNoOtherDisksKeys(size_t i) const { return no_takeover_[i]; }
@@ -196,7 +205,9 @@ class DiskCacheGroup {
   const std::string& DiskPath(size_t i) const { return disks_[i]->Dir(); }
   uint64_t DiskUsedBytes(size_t i) const { return disks_[i]->UsedBytes(); }
   size_t DiskObjects(size_t i) const { return disks_[i]->Count(); }
-  bool DiskHealthy(size_t i) const { return disks_[i]->Healthy(); }
+  bool DiskHealthy(size_t i) const {
+    return disks_[i]->Healthy() && !ring_write_failed_[i];
+  }
   // Slab-only, indexed identically to DiskPath; one coherent observation view.
   // A store that an engine_factory built is not in the typed view: it has
   // no observation here, whatever its type.
@@ -252,6 +263,10 @@ class DiskCacheGroup {
   };
   FailureRecords ReadFailureRecords() const;
   bool ResetAfterFailedRun();
+  bool PrepareRingHistory();
+  bool ResetForRing(size_t i);
+  bool PublishRingHistory();
+  bool DiskUsable(size_t i) const;
   void DropMisplacedKeys();
   void ClearFailureRecords();
   StoreEngine* Route(const BlockKey& key) const;
@@ -285,9 +300,19 @@ class DiskCacheGroup {
   std::function<Status(size_t, const BlockKey&)> misplaced_remove_for_test_;
   std::function<bool(size_t)> sync_removals_for_test_;
   std::function<bool(const std::string&)> record_location_for_test_;
+  std::function<bool(size_t, const DiskRingRecord&)> ring_record_write_for_test_;
   uint64_t open_emptied_keys_ = 0;
   uint64_t open_misplaced_keys_ = 0;
   uint64_t open_unusable_keys_ = 0;
+  uint64_t open_ring_reset_keys_ = 0;
+  uint64_t open_ring_misplaced_keys_ = 0;
+  int disk_weight_ = 1;
+  bool ring_change_reset_ = false;
+  bool ring_pass_required_ = false;
+  bool ring_history_changed_ = false;
+  uint64_t next_ring_epoch_ = 1;
+  DiskNodeId node_id_{};
+  std::vector<bool> ring_write_failed_;
   bool closed_ = false;
   bool activated_ = false;
   std::string startup_error_;
@@ -303,6 +328,7 @@ class DiskCacheGroup {
   std::unordered_map<std::string, size_t> by_id_;  // disk id -> stable index
   std::vector<std::string> ids_;                   // stable index -> disk id
   std::vector<std::string> canonical_ids_;         // CanonicalDiskId(ids_[i])
+  std::vector<uint64_t> opened_counts_;  // pre-reset data votes for ring history
   ConHash ring_;
   mutable std::array<std::mutex, kTenantStripes> tenant_stripes_;
   // At most this many stripes are held at once (CacheDirectBatch splits a

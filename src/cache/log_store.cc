@@ -1,4 +1,5 @@
 #include "cache/log_store.h"
+#include "cache/disk_ring_record.h"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -430,6 +431,7 @@ LogStore::LogStore(Options opt, bool* ok) : opt_(std::move(opt)) {
         }
         continue;
       }
+      if (IsDiskRingRecordName(name)) continue;
       if (name == kMarkerName) {
         marker = true;
         continue;
