@@ -14433,8 +14433,16 @@ void ExerciseFusedMemoryWindow(bool use_uring, bool refuse_current,
     PreparedRead preflight;
     const bool present = node.srv->RamPinnedHitForKey(
         first_key, 0, first.size(), &preflight);
+    size_t stored_len = 0;
+    bool dirty = false;
+    const bool indexed = node.srv->ram_tier()->Lookup(first_key, &stored_len,
+                                                      &dirty);
     std::cout << "TRN14_MW_RAM_PREFLIGHT uring=" << use_uring
               << " present=" << present
+              << " contains=" << node.srv->ram_tier()->Contains(first_key)
+              << " indexed=" << indexed << " stored_len=" << stored_len
+              << " dirty=" << dirty
+              << " used_bytes=" << node.srv->ram_tier()->UsedBytes()
               << " payload=" << preflight.payload_len()
               << " pin_bytes=" << preflight.pin_bytes()
               << " address=" << reinterpret_cast<uintptr_t>(preflight.data())
