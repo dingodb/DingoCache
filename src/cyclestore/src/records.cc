@@ -558,7 +558,7 @@ bool DecodeLeaseRecord(const Bytes& encoded, LeaseRecord* out, std::string* erro
 
 Bytes EncodeOperationRecord(const OperationRecord& r) {
   Writer w; w.U32(kRecordSchemaVersion); w.U8(static_cast<std::uint8_t>(r.state));
-  w.LP(r.canonical_lookup_token_payload); w.LP(r.token_auth); w.U32(r.auth_key_id);
+  w.Ttl(r.requested_ttl); w.LP(r.canonical_lookup_token_payload); w.LP(r.token_auth); w.U32(r.auth_key_id);
   w.DigestValue(r.lookup_input_digest); w.DigestValue(r.commit_input_digest);
   w.Bool(r.has_final_receipt); if (r.has_final_receipt) WriteReceipt(&w, r.final_receipt);
   w.I64(r.receipt_final_state_at_ms); w.I64(r.receipt_gc_at_ms); w.U64(r.token_apply_index);
@@ -566,7 +566,8 @@ Bytes EncodeOperationRecord(const OperationRecord& r) {
 }
 bool DecodeOperationRecord(const Bytes& encoded, OperationRecord* out, std::string* error) {
   Reader r(encoded); if (!BeginValue(&r, error)) return false; std::uint8_t state = 0;
-  if (!r.U8(&state) || (state != 1 && state != 2) || !r.LP(&out->canonical_lookup_token_payload) ||
+  if (!r.U8(&state) || (state != 1 && state != 2) || !r.Ttl(&out->requested_ttl) ||
+      !r.LP(&out->canonical_lookup_token_payload) ||
       !r.LP(&out->token_auth) || !r.U32(&out->auth_key_id) || !r.DigestValue(&out->lookup_input_digest) ||
       !r.DigestValue(&out->commit_input_digest) || !r.Bool(&out->has_final_receipt))
     return Fail(error, "malformed operation record");

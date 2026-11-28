@@ -305,6 +305,35 @@ StoreStatus Store::ReadRecord(RecordKind kind, const Bytes& key, Bytes* value) c
   return {};
 }
 
+StoreStatus Store::ScanRecords(RecordKind kind, std::vector<StoredRecord>* records) const {
+  if (records == nullptr) return Failure(StoreError::kInvalidArgument, "null scan output");
+  records->clear();
+  const std::size_t cf = ColumnFamilyIndex(kind);
+  if (cf == kColumnFamilyCount) return Failure(StoreError::kInvalidArgument, "unknown record kind");
+  std::lock_guard<std::mutex> lock(impl_->apply_mutex);
+  std::unique_ptr<rocksdb::Iterator> iterator(
+      impl_->db->NewIterator(rocksdb::ReadOptions(), impl_->handles[cf]));
+  std::vector<StoredRecord> scanned;
+  for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+    StoredRecord record;
+    record.kind = kind;
+    const rocksdb::Slice key = iterator->key();
+    const rocksdb::Slice value = iterator->value();
+    record.key.assign(key.data(), key.data() + key.size());
+    record.value.assign(value.data(), value.data() + value.size());
+    if ((kind == RecordKind::kNode && record.key.front() != 'N') ||
+        (kind == RecordKind::kNodeUniqueIndex && record.key.front() != 'U')) continue;
+    std::string decode_error;
+    if (!DecodeRecordKey(kind, record.key, &decode_error) ||
+        !DecodeRecordValue(kind, record.value, &decode_error))
+      return Failure(StoreError::kCorruption, decode_error);
+    scanned.push_back(std::move(record));
+  }
+  if (!iterator->status().ok()) return FromRocks(iterator->status(), "scan records");
+  *records = std::move(scanned);
+  return {};
+}
+
 StoreStatus Store::ApplyLocalBatch(const JournalEntry& entry) {
   if (impl_->read_only) return Failure(StoreError::kInvalidArgument, "read-only store cannot apply");
   if (entry.apply_index == 0 || entry.command_ordinal == 0)
@@ -335,6 +364,21 @@ StoreStatus Store::ApplyLocalBatch(const JournalEntry& entry) {
       batch.Put(impl_->handles[cf], Slice(mutation.key), Slice(mutation.value));
     }
   }
+  if (entry.authoritative_time_ms != kNoAuthoritativeTime) {
+    if (entry.authoritative_time_ms < meta.last_accepted_wall_time_ms)
+      return Failure(StoreError::kInvalidArgument, "authoritative time regression");
+    meta.last_accepted_wall_time_ms = entry.authoritative_time_ms;
+  }
+  if (entry.data_epoch != 0) {
+    if (entry.data_epoch <= meta.data_epoch)
+      return Failure(StoreError::kInvalidArgument, "data epoch must advance");
+    meta.data_epoch = entry.data_epoch;
+  }
+  if (entry.new_node_count > std::numeric_limits<std::uint64_t>::max() - meta.next_node_ordinal ||
+      entry.new_lease_count > std::numeric_limits<std::uint64_t>::max() - meta.next_lease_ordinal)
+    return Failure(StoreError::kInvalidArgument, "deterministic identity highwater exhausted");
+  meta.next_node_ordinal += entry.new_node_count;
+  meta.next_lease_ordinal += entry.new_lease_count;
   meta.last_applied_index = entry.apply_index;
   meta.last_applied_term = entry.term;
   meta.next_command_ordinal = std::max(meta.next_command_ordinal,
