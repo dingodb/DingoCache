@@ -154,6 +154,35 @@ TEST(CoverageIndex, PruneThenInsertIntoEarlierSubtree) {
   EXPECT_TRUE(index.ValidateInvariants());
 }
 
+TEST(CoverageIndex, InvalidPrimitivesLeaveGraphUnchanged) {
+  CoverageIndex index;
+  const NodeId a = index.Link(index.root()).node;
+  const NodeId a2 = index.Link(a).node;
+  index.ApplyPathMax(a2, Lease(500, 1, 7));
+  const std::size_t nodes_before = index.node_count();
+  const std::size_t identities_before = index.allocated_identity_count();
+  const std::uint64_t a_incarnation = index.incarnation(a);
+  const std::uint64_t a2_incarnation = index.incarnation(a2);
+
+  const LinkResult invalid_link = index.Link(kInvalidNodeId);
+  EXPECT_EQ(invalid_link.node, kInvalidNodeId);
+  EXPECT_EQ(invalid_link.incarnation, 0);
+  EXPECT_FALSE(index.PruneLeaf(a, a_incarnation));
+  EXPECT_FALSE(index.PruneLeaf(a, a_incarnation + 1));
+  EXPECT_FALSE(index.PruneLeaf(a2, a2_incarnation + 1));
+
+  EXPECT_EQ(index.node_count(), nodes_before);
+  EXPECT_EQ(index.allocated_identity_count(), identities_before);
+  EXPECT_EQ(index.parent(a), index.root());
+  EXPECT_EQ(index.parent(a2), a);
+  EXPECT_EQ(index.incarnation(a), a_incarnation);
+  EXPECT_EQ(index.incarnation(a2), a2_incarnation);
+  ExpectCover(index.PointQuery(index.root()), {500, 1, 7});
+  ExpectCover(index.PointQuery(a), {500, 1, 7});
+  ExpectCover(index.PointQuery(a2), {500, 1, 7});
+  EXPECT_TRUE(index.ValidateInvariants());
+}
+
 TEST(CoverageIndex, RootFenceResetRejectsStaleIncarnation) {
   CoverageIndex index;
   const std::uint64_t old_root_incarnation = index.incarnation(index.root());
