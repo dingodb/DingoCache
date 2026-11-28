@@ -82,7 +82,8 @@ build_gflags() {
     prepare gflags "$CYCLESTORE_GFLAGS_VERSION" "$CYCLESTORE_GFLAGS_URL" "$CYCLESTORE_GFLAGS_SHA256"
     local src=$STAGING/sources/gflags-$CYCLESTORE_GFLAGS_VERSION b=$STAGING/build/gflags
     configure "$src" "$b" "${common_cmake[@]}" -DBUILD_SHARED_LIBS=OFF \
-        -DBUILD_TESTING=OFF -DGFLAGS_BUILD_TESTING=OFF
+        -DBUILD_TESTING=OFF -DGFLAGS_BUILD_TESTING=OFF \
+        -DREGISTER_BUILD_DIR=OFF -DREGISTER_INSTALL_PREFIX=OFF
     compile "$b"
     install_tree "$b"
 }
@@ -146,7 +147,7 @@ build_rocksdb() {
         -DWITH_BZ2=OFF -DWITH_LZ4=OFF -DWITH_ZSTD=OFF -DWITH_JEMALLOC=OFF \
         -DWITH_TESTS=OFF -DWITH_BENCHMARK_TOOLS=OFF -DWITH_TOOLS=OFF \
         -DFAIL_ON_WARNINGS=OFF -DPORTABLE=1
-    compile "$b" --target rocksdb
+    CCACHE_DISABLE=1 compile "$b" --target rocksdb
     install_tree "$b"
 }
 
