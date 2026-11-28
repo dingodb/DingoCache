@@ -32,6 +32,8 @@ struct DiskRingRecord {
 bool IsDiskRingRecordName(const std::string& name);
 std::string DiskRingRecordPath(const std::string& dir);
 DiskRingRecord ReadDiskRingRecord(const std::string& dir);
+// Strict parsing of one complete versioned record, with no pathname or IO.
+DiskRingRecord DecodeDiskRingRecordBytes(const std::string& bytes);
 bool WriteDiskRingRecord(const std::string& dir, const DiskRingRecord& record,
                          std::string* error);
 bool NewDiskNodeId(DiskNodeId* id, std::string* error);

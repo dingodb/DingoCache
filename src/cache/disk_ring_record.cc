@@ -144,6 +144,10 @@ DiskRingRecord Decode(const std::string& bytes) {
 
 }  // namespace
 
+DiskRingRecord DecodeDiskRingRecordBytes(const std::string& bytes) {
+  return Decode(bytes);
+}
+
 bool IsDiskRingRecordName(const std::string& name) {
   return name == kDiskRingRecordName || name == kDiskRingTempName;
 }
