@@ -509,6 +509,55 @@ TEST_F(SlabMigrationTest, PreservesDurableRingIdentityAndValues) {
   ASSERT_TRUE(store.Close());
 }
 
+TEST_F(SlabMigrationTest, PathnameReplacementCannotChangeHeldRingIdentity) {
+  const Values values = SampleValues();
+  DiskRingRecord original;
+  {
+    DiskCacheGroup::Options options;
+    options.cache_dirs = {source_.string()};
+    options.capacity_bytes = 32ull << 20;
+    options.engine_factory = [this](const std::string&, uint64_t) {
+      auto slab_options = SourceOptions();
+      slab_options.defer_activation = true;
+      return std::make_unique<DiskSlabStore>(slab_options);
+    };
+    DiskCacheGroup group(std::move(options));
+    ASSERT_TRUE(group.Healthy()) << group.StartupError();
+    for (const auto& item : values)
+      ASSERT_EQ(group.Cache(item.first, item.second.data(), item.second.size()),
+                Status::kOk);
+    ASSERT_TRUE(group.Close().front().clean);
+    original = ReadDiskRingRecord(source_.string());
+  }
+  ASSERT_TRUE(original.valid) << original.error;
+  std::string open_error;
+  auto source = SlabSnapshot::Open(source_.string(), &open_error);
+  ASSERT_NE(source, nullptr) << open_error;
+  const fs::path original_inode = root_ / "held-source";
+  ASSERT_FALSE(fs::exists(original_inode));
+  fs::rename(source_, original_inode);
+  ASSERT_TRUE(fs::create_directory(source_));
+  fs::copy(original_inode, source_, fs::copy_options::recursive);
+  DiskRingRecord foreign = ReadDiskRingRecord(source_.string());
+  ASSERT_TRUE(foreign.valid) << foreign.error;
+  foreign.node_id.fill(0xcd);
+  foreign.epoch = original.epoch + 7;
+  std::string write_error;
+  ASSERT_TRUE(WriteDiskRingRecord(source_.string(), foreign, &write_error))
+      << write_error;
+  ASSERT_NE(ReadDiskRingRecord(source_.string()).node_id, original.node_id);
+  const auto result = MigrateToLse(*source, destination_.string());
+  ASSERT_TRUE(result.ok) << result.error;
+  EXPECT_TRUE(result.source_unchanged);
+  const DiskRingRecord preserved = ReadDiskRingRecord(destination_.string());
+  ASSERT_TRUE(preserved.valid) << preserved.error;
+  EXPECT_EQ(preserved.node_id, original.node_id);
+  EXPECT_EQ(preserved.epoch, original.epoch);
+  EXPECT_EQ(preserved.members, original.members);
+  EXPECT_EQ(preserved.slab_epoch, original.slab_epoch);
+  EXPECT_NE(preserved.node_id, foreign.node_id);
+}
+
 TEST_F(SlabMigrationTest, MissingOrDirtyEpochNeverBecomesColdResetMigration) {
   const Values values{{BlockKey{1, 2, 3}, "value"}};
   CreateSource(values);

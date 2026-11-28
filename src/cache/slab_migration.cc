@@ -219,16 +219,12 @@ bool ListNames(int directory_fd, std::vector<std::string>* names, std::string* e
   return true;
 }
 
-bool ExpectedSourceRoot(const std::string& dir,
+bool ExpectedSourceRoot(int root_fd, bool has_ring,
                         std::vector<std::string>* expected, std::string* error) {
   expected->clear();
-  const DiskRingRecord ring = ReadDiskRingRecord(dir);
-  if (ring.present && !ring.valid)
-    return Fail(error, "source ring record is missing valid schema/integrity: " + ring.error);
-  if (ring.present) expected->push_back(kDiskRingRecordName);
-  const std::string temp = (fs::path(dir) / kDiskRingTempName).string();
+  if (has_ring) expected->push_back(kDiskRingRecordName);
   struct stat st {};
-  if (::lstat(temp.c_str(), &st) == 0) {
+  if (::fstatat(root_fd, kDiskRingTempName, &st, AT_SYMLINK_NOFOLLOW) == 0) {
     if (!S_ISREG(st.st_mode))
       return Fail(error, "source temporary ring record is not a regular file");
     expected->push_back(kDiskRingTempName);
@@ -554,6 +550,7 @@ struct SlabSnapshot::Impl {
   HeldFile state;
   HeldFile table;
   std::optional<HeldFile> ring;
+  DiskRingRecord ring_record;
   std::vector<HeldFile> extents;
   std::vector<FileManifest> initial;
   std::vector<SourceEntry> entries;
@@ -565,10 +562,18 @@ struct SlabSnapshot::Impl {
   ~Impl() = default;  // every descriptor remains O_RDONLY for its lifetime.
 
   bool VerifyUnchanged(std::string* error) const {
-    if (ReadDiskRingRecord(dir).valid != ring.has_value())
+    struct stat ring_st {};
+    errno = 0;
+    const int ring_at = ::fstatat(root_fd.get(), kDiskRingRecordName, &ring_st,
+                                 AT_SYMLINK_NOFOLLOW);
+    if (ring_at != 0 && errno != ENOENT)
+      return Fail(error, ErrnoText("inspect source ring record", errno));
+    if ((ring_at == 0) != ring.has_value())
       return Fail(error, "source ring record presence changed during migration");
     std::vector<std::string> expected_root;
-    if (!ExpectedSourceRoot(dir, &expected_root, error)) return false;
+    if (!ExpectedSourceRoot(root_fd.get(), ring.has_value(), &expected_root,
+                            error))
+      return false;
     std::vector<std::string> actual_root;
     if (!ListNames(root_fd.get(), &actual_root, error)) return false;
     if (actual_root != expected_root) {
@@ -634,6 +639,7 @@ uint32_t SlabSnapshot::extent_count() const { return impl_->extent_count; }
 uint64_t SlabSnapshot::state_epoch() const { return impl_->state_epoch; }
 const std::vector<SourceEntry>& SlabSnapshot::entries() const { return impl_->entries; }
 const std::vector<FileManifest>& SlabSnapshot::initial_manifest() const { return impl_->initial; }
+const DiskRingRecord& SlabSnapshot::ring_record() const { return impl_->ring_record; }
 
 std::unique_ptr<SlabSnapshot> SlabSnapshot::Open(const std::string& dir, std::string* error) {
   auto impl = std::make_unique<Impl>();
@@ -656,19 +662,43 @@ std::unique_ptr<SlabSnapshot> SlabSnapshot::Open(const std::string& dir, std::st
   }
   std::vector<std::string> names;
   if (!ListNames(impl->root_fd.get(), &names, error)) return nullptr;
-  std::vector<std::string> expected;
-  if (!ExpectedSourceRoot(dir, &expected, error)) return nullptr;
-  if (names != expected) {
-    Fail(error, "source is not a complete, initialized STL3-only root; missing/foreign/history files are rejected");
+  bool has_ring = false;
+  struct stat ring_st {};
+  if (::fstatat(impl->root_fd.get(), kDiskRingRecordName, &ring_st,
+                AT_SYMLINK_NOFOLLOW) == 0) {
+    has_ring = true;
+  } else if (errno != ENOENT) {
+    Fail(error, ErrnoText("inspect source ring record", errno));
     return nullptr;
   }
-  if (ReadDiskRingRecord(dir).valid) {
+  if (has_ring) {
     impl->ring.emplace();
     if (!OpenReadonly(impl->root_fd.get(), kDiskRingRecordName,
                       std::numeric_limits<uint64_t>::max(), &*impl->ring, error))
       return nullptr;
+    if (impl->ring->initial.size > (16ull << 20)) {
+      Fail(error, "source ring record exceeds bounded format size");
+      return nullptr;
+    }
+    std::string bytes(static_cast<size_t>(impl->ring->initial.size), '\0');
+    if (!PreadAll(impl->ring->fd.get(), bytes.data(), bytes.size(), 0)) {
+      Fail(error, "cannot read source ring record from held descriptor");
+      return nullptr;
+    }
+    impl->ring_record = DecodeDiskRingRecordBytes(bytes);
+    if (!impl->ring_record.valid) {
+      Fail(error, "source ring record is invalid: " + impl->ring_record.error);
+      return nullptr;
+    }
     if (!HashHeld(&*impl->ring, error)) return nullptr;
     impl->initial.push_back(impl->ring->initial);
+  }
+  std::vector<std::string> expected;
+  if (!ExpectedSourceRoot(impl->root_fd.get(), has_ring, &expected, error))
+    return nullptr;
+  if (names != expected) {
+    Fail(error, "source is not a complete, initialized STL3-only root; missing/foreign/history files are rejected");
+    return nullptr;
   }
   impl->extents_fd = ScopedFd(::openat(impl->root_fd.get(), "extents",
                                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -1116,9 +1146,10 @@ MigrationResult MigrateToLse(const SlabSnapshot& source, const std::string& dest
                   [](const FileManifest& file) {
                     return file.path == kDiskRingRecordName;
                   })) {
-    const DiskRingRecord ring = ReadDiskRingRecord(source.dir());
-    if (!ring.valid) return fail_stage("source ring record no longer validates before publish");
-    if (!WriteDiskRingRecord(stage.string(), ring, &result.error))
+    if (!source.ring_record().valid)
+      return fail_stage("retained source ring identity is invalid");
+    if (!WriteDiskRingRecord(stage.string(), source.ring_record(),
+                             &result.error))
       return fail_stage("cannot preserve source ring record in destination: " + result.error);
   }
   if (!source.VerifyUnchanged(&result.error)) return fail_stage(result.error);
