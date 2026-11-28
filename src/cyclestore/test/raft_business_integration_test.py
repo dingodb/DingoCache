@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Five real-process business scenarios against the generated CycleStore RPC."""
+
+import base64
+import copy
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+
+from raft_integration_test import Cluster, integer
+
+
+RESULT = {
+    "create": "ROOT_CYCLE_CREATED",
+    "renewed": "RENEWED",
+    "ok": "OK",
+    "unavailable": "UNAVAILABLE",
+    "op_conflict": "OPERATION_ID_CONFLICT",
+    "stale": "STALE_LOOKUP_TOKEN",
+}
+
+
+def b64(value):
+    return base64.b64encode(value).decode()
+
+
+class BusinessCluster(Cluster):
+    def start(self, index):
+        data = self.root / f"replica-{index}"
+        data.mkdir(parents=True, exist_ok=True)
+        self.start_counts[index] += 1
+        log_path = (self.root / "logs" /
+                    f"replica-{index}-start-{self.start_counts[index]}.log")
+        log = log_path.open("ab", buffering=0)
+        command = [
+            "nice", "-n", "10", self.binary,
+            "--mode=serve", "--business=true", f"--port={self.ports[index]}",
+            f"--peer={self.peers[index]}", f"--conf={self.conf}",
+            f"--data_path={data}", "--group=CycleStoreS3Business",
+            "--enable_test_clock=true", "--initial_test_now_ms=1000000",
+            "--election_timeout_ms=500", "--catchup_timeout_ms=3000",
+        ]
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            env={**os.environ, "HISTFILE": "/dev/null"})
+        self.processes[index] = process
+        self.observe("business_process_start", replica=index, pid=process.pid,
+                     log=log_path)
+
+    def record_call(self, command, started, completed):
+        record = {
+            "time_unix_ms": int(started * 1000), "scenario": self.root.name,
+            "command": command, "returncode": completed.returncode,
+            "stdout": completed.stdout, "stderr": completed.stderr,
+        }
+        with self.command_log.open("a") as output:
+            output.write(json.dumps(record, sort_keys=True) + "\n")
+        if completed.returncode != 0:
+            raise AssertionError(f"client command failed: {record}")
+        try:
+            return json.loads(completed.stdout)
+        except json.JSONDecodeError as error:
+            raise AssertionError(f"invalid client JSON: {record}") from error
+
+    def admin(self, index, operation, operation_id="", now_ms=0, drop_fence=False):
+        command = [
+            self.binary, "--mode=client", f"--address={self.addrs[index]}",
+            f"--operation={operation}", f"--payload={operation_id}",
+            f"--now_ms={now_ms}", f"--drop_fence={'true' if drop_fence else 'false'}",
+            "--scope=s3-test", "--domain=s3-test-domain",
+            "--family_root_hash=root-hash", "--timeout_ms=8000",
+            "--rpc_timeout_ms=15000",
+        ]
+        if operation == "snapshot" and os.environ.get("CYCLESTORE_GDB_BACKTRACE") == "1":
+            debug_log_path = (self.root / "logs" /
+                              f"replica-{index}-snapshot-gdb.log")
+            with debug_log_path.open("wb") as debug_log:
+                debugger = subprocess.Popen(
+                    ["gdb", "-q", "-batch", "-p", str(self.processes[index].pid),
+                     "-ex", "continue", "-ex", "thread apply all bt 16"],
+                    stdout=debug_log, stderr=debug_log)
+                self.observe("snapshot_debugger_attached", replica=index,
+                             debugger_pid=debugger.pid, log=debug_log_path)
+        started = time.time()
+        completed = subprocess.run(command, text=True, capture_output=True, timeout=20)
+        response = self.record_call(command, started, completed)
+        self.observe("business_admin", replica=index, operation=operation,
+                     response=completed.stdout.strip())
+        return response
+
+    def debug(self, index, operation_id):
+        response = self.admin(index, "debug", operation_id)
+        if not response.get("ok"):
+            raise AssertionError(response)
+        return json.loads(response["debugState"])
+
+    def business(self, index, operation, request, name):
+        request_dir = self.root / "requests"
+        request_dir.mkdir(exist_ok=True)
+        request_path = request_dir / f"{name}.json"
+        request_path.write_text(json.dumps(request, sort_keys=True))
+        command = [
+            self.binary, f"--mode={operation}", f"--address={self.addrs[index]}",
+            f"--request_file={request_path}", "--rpc_timeout_ms=15000",
+        ]
+        started = time.time()
+        completed = subprocess.run(command, text=True, capture_output=True, timeout=20)
+        response = self.record_call(command, started, completed)
+        self.observe("business_rpc", replica=index, operation=operation,
+                     name=name, response=completed.stdout.strip())
+        return response
+
+    def set_clocks(self, now_ms, indexes=(0, 1, 2)):
+        for index in indexes:
+            if self.processes[index] is not None and self.processes[index].poll() is None:
+                response = self.admin(index, "clock", now_ms=now_ms)
+                assert response["ok"], response
+
+    def wait_debug(self, operation_id, indexes=(0, 1, 2), timeout=30,
+                   require_snapshot_load=None):
+        deadline = time.monotonic() + timeout
+        latest = None
+        while time.monotonic() < deadline:
+            try:
+                latest = {index: self.debug(index, operation_id) for index in indexes}
+                ok = True
+                for state in latest.values():
+                    if not state["invariants"]:
+                        ok = False
+                    if not state["token"].get("found", False):
+                        ok = False
+                if require_snapshot_load is not None:
+                    if integer(latest[require_snapshot_load]["snapshot_loads"]) < 1:
+                        ok = False
+                if ok and len({json.dumps(state["token"], sort_keys=True)
+                               for state in latest.values()}) == 1:
+                    ok = len({json.dumps(state["receipt"], sort_keys=True)
+                              for state in latest.values()}) == 1
+                if ok and len({json.dumps(state["meta"], sort_keys=True)
+                               for state in latest.values()}) == 1:
+                    self.observe("business_debug_match", operation=operation_id,
+                                 replicas=list(indexes))
+                    return latest
+            except (AssertionError, subprocess.TimeoutExpired):
+                pass
+            time.sleep(0.1)
+        raise AssertionError(f"business debug mismatch {operation_id}: {latest}")
+
+    def wait_not_leader(self, index, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.status(index).get("nodeState") != "LEADER":
+                return
+            time.sleep(0.1)
+        raise AssertionError(f"peer {index} remained leader")
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--root", required=True, type=Path)
+    args = parser.parse_args()
+    binary = str(args.binary.resolve())
+    root = args.root.resolve()
+    if root.exists():
+        print(f"FAIL: evidence root already exists: {root}")
+        return 2
+    root.parent.mkdir(parents=True, exist_ok=True)
+    cluster = BusinessCluster(binary, root)
+    passed = 0
+    failed = 0
+    try:
+        leader, _ = cluster.start_all()
+        t0 = 1000000
+        cluster.set_clocks(t0)
+        family = {"scopeId": "s3-test", "cacheDomainId": "s3-test-domain",
+                  "familyRootHash": b64(b"root-hash")}
+        path = {
+            "pages": [
+                {"pageHash": b64(b"root-hash"), "depth": 0,
+                 "physicalEvidenceDigest": b64(b"physical-root-still-present")},
+                {"pageHash": b64(b"child-page-hash"), "depth": 1,
+                 "physicalEvidenceDigest": b64(b"physical-child-still-present")},
+            ]
+        }
+
+        def lookup_request(operation_id):
+            return {"family": family, "operationId": operation_id,
+                    "path": copy.deepcopy(path), "requestedTtl": "TTL_5M"}
+
+        def commit_request(lookup, now_ms, request_path=None):
+            return {"token": copy.deepcopy(lookup["token"]),
+                    "path": copy.deepcopy(path if request_path is None else request_path),
+                    "prefillCompletedAtMs": str(now_ms)}
+
+        cold_lookup = cluster.business(leader, "lookup", lookup_request("cold"), "cold-lookup")
+        assert cold_lookup["result"] == RESULT["ok"]
+        assert cold_lookup["payload"]["intent"] == "CREATE_NEXT_ROOT"
+        assert integer(cold_lookup["payload"]["aliveDepth"], -1) == -1
+        assert cold_lookup["payload"]["readRootGeneration"] == "0"
+        assert cold_lookup["noReplication"] is False and cold_lookup["shadowOnly"] is True
+        cold_commit = cluster.business(
+            leader, "commit", commit_request(cold_lookup, t0), "cold-commit")
+        cold_receipt = cold_commit["receipt"]
+        assert cold_receipt["outcome"] == RESULT["create"]
+        assert cold_receipt["logicalCommitApplied"] is True
+        assert cold_receipt["rootGeneration"] == "1"
+        assert cold_receipt["newNodeCount"] == 2
+        assert cold_receipt["billingEligibleForNewCycle"] is True
+        assert cold_commit["noReplication"] is False
+
+        cold_replay = cluster.business(
+            leader, "commit", commit_request(cold_lookup, t0), "cold-commit-replay")
+        assert cold_replay["receipt"] == cold_receipt
+        assert cold_replay["receiptReplayed"] is True
+
+        cluster.set_clocks(t0 + 1000)
+        renew_lookup = cluster.business(leader, "lookup", lookup_request("renew"), "renew-lookup")
+        assert renew_lookup["payload"]["intent"] == "RENEW_OR_EXTEND"
+        assert renew_lookup["payload"]["readRootGeneration"] == "1"
+        renew_commit = cluster.business(
+            leader, "commit", commit_request(renew_lookup, t0 + 1000), "renew-commit")
+        assert renew_commit["receipt"]["outcome"] == RESULT["renewed"]
+        assert renew_commit["receipt"]["newNodeCount"] == 0
+        assert renew_commit["receipt"]["billingEligibleForNewCycle"] is False
+
+        wrong_path = copy.deepcopy(path)
+        wrong_path["pages"][1]["pageHash"] = b64(b"wrong-page-hash")
+        wrong = cluster.business(
+            leader, "commit", commit_request(cold_lookup, t0 + 1000, wrong_path),
+            "cold-wrong-path")
+        assert wrong["receipt"]["outcome"] == RESULT["op_conflict"]
+        assert wrong["receipt"]["logicalCommitApplied"] is False
+        original_after_wrong = cluster.business(
+            leader, "commit", commit_request(cold_lookup, t0),
+            "cold-original-after-wrong-path")
+        assert original_after_wrong["receipt"] == cold_receipt
+        cluster.observe("PASS", case="same_operation_receipt_and_input_fencing",
+                        replayed=True, wrong_path=RESULT["op_conflict"])
+        passed += 1
+
+        cluster.set_clocks(t0 + 400000)
+        next_lookup = cluster.business(
+            leader, "lookup", lookup_request("next-cycle"), "next-cycle-lookup")
+        assert next_lookup["payload"]["intent"] == "CREATE_NEXT_ROOT"
+        assert next_lookup["payload"]["readRootGeneration"] == "1"
+        assert integer(next_lookup["payload"]["readRootExpireAtMs"]) < t0 + 400000
+        next_commit = cluster.business(
+            leader, "commit", commit_request(next_lookup, t0 + 400000),
+            "next-cycle-commit")
+        assert next_commit["receipt"]["outcome"] == RESULT["create"]
+        assert next_commit["receipt"]["rootGeneration"] == "2"
+        assert next_commit["receipt"]["newNodeCount"] == 0
+        assert next_lookup["token"]["canonicalPayload"] != cold_lookup["token"]["canonicalPayload"]
+        assert next_commit["receipt"]["pathDigest"] == cold_receipt["pathDigest"]
+        cluster.observe("PASS", case="cold_renew_and_logical_expiry_new_root",
+                        physical_evidence="unchanged", generation_before=1,
+                        generation_after=2, renewed=True)
+        passed += 1
+
+        old = leader
+        old_status = cluster.status(old)
+        cluster.pause(old)
+        leader, new_status = cluster.wait_leader(exclude=(old,))
+        assert integer(new_status["term"]) > integer(old_status["term"])
+        failover_lookup = cluster.business(
+            leader, "lookup", lookup_request("next-cycle"), "next-cycle-after-failover-lookup")
+        assert failover_lookup["token"] == next_lookup["token"]
+        assert failover_lookup["payload"] == next_lookup["payload"]
+        failover_commit = cluster.business(
+            leader, "commit", commit_request(next_lookup, t0 + 400000),
+            "next-cycle-after-failover-commit")
+        assert failover_commit["receipt"] == next_commit["receipt"]
+        assert failover_commit["receiptReplayed"] is True
+        cluster.resume(old)
+        cluster.wait_not_leader(old)
+        old_lookup = cluster.business(
+            old, "lookup", lookup_request("next-cycle"), "old-leader-lookup-unavailable")
+        assert old_lookup["result"] == RESULT["unavailable"]
+        assert "token" not in old_lookup or old_lookup["token"]["canonicalPayload"] == ""
+        old_commit = cluster.business(
+            old, "commit", commit_request(next_lookup, t0 + 400000),
+            "old-leader-commit-unavailable")
+        assert old_commit["transportError"] == RESULT["unavailable"]
+        assert "receipt" not in old_commit
+        cluster.wait_debug("next-cycle")
+        cluster.observe("PASS", case="business_failover_original_receipts",
+                        old_term=integer(old_status["term"]),
+                        new_term=integer(new_status["term"]),
+                        old_read_write="UNAVAILABLE", token_unchanged=True)
+        passed += 1
+
+        saved = cluster.admin(leader, "snapshot", "next-cycle")
+        assert saved["ok"], saved
+        follower = next(index for index in range(3) if index != leader)
+        cluster.kill(follower)
+        data = cluster.root / f"replica-{follower}"
+        shutil.rmtree(data)
+        cluster.observe("business_follower_data_cleared", replica=follower, path=data)
+        cluster.set_clocks(t0 + 401000, indexes=tuple(i for i in range(3) if i != follower))
+        post_lookup = cluster.business(
+            leader, "lookup", lookup_request("post-snapshot"), "post-snapshot-lookup")
+        post_commit = cluster.business(
+            leader, "commit", commit_request(post_lookup, t0 + 401000),
+            "post-snapshot-commit")
+        assert post_commit["receipt"]["logicalCommitApplied"] is True
+        # braft keeps the last-but-one snapshot's logs for followers. A second
+        # snapshot makes entries through the first snapshot unavailable to the
+        # restarted empty peer, forcing InstallSnapshot rather than replaying
+        # the retained prefix from index 1.
+        saved_again = cluster.admin(leader, "snapshot", "next-cycle")
+        assert saved_again["ok"], saved_again
+        cluster.set_clocks(t0 + 402000, indexes=tuple(i for i in range(3) if i != follower))
+        tail_lookup = cluster.business(
+            leader, "lookup", lookup_request("after-second-snapshot"),
+            "after-second-snapshot-lookup")
+        tail_commit = cluster.business(
+            leader, "commit", commit_request(tail_lookup, t0 + 402000),
+            "after-second-snapshot-commit")
+        assert tail_commit["receipt"]["logicalCommitApplied"] is True
+        cluster.start(follower)
+        before_tail = cluster.wait_debug("next-cycle", require_snapshot_load=follower)
+        after_tail = cluster.wait_debug("post-snapshot", require_snapshot_load=follower)
+        assert before_tail[follower]["snapshot_loads"] >= 1
+        assert after_tail[follower]["meta"] == after_tail[leader]["meta"]
+        second_tail = cluster.wait_debug("after-second-snapshot", require_snapshot_load=follower)
+        assert second_tail[follower]["receipt"]["logical_commit_applied"] is True
+        follower_log = "\n".join(path.read_text(errors="replace")
+                                 for path in (cluster.root / "logs").glob(
+                                     f"replica-{follower}-start-*.log"))
+        assert "InstallSnapshotRequest" in follower_log
+        assert "CYCLE_BUSINESS_SNAPSHOT_LOAD" in follower_log
+        cluster.observe("PASS", case="business_snapshot_token_receipt_fence_recovery",
+                        follower=follower, snapshot_loads=before_tail[follower]["snapshot_loads"],
+                        token_equal=True, receipt_equal=True,
+                        fence_highwater=before_tail[leader]["token"]["read_root_expire_at_ms"],
+                        log_tail_replayed=True)
+        passed += 1
+
+        gc_time = t0 + 1500000
+        cluster.set_clocks(gc_time)
+        gc = cluster.admin(leader, "gc", now_ms=gc_time, drop_fence=True)
+        assert gc["ok"], gc
+        assert "GC:23:fence_dropped" in gc["debugState"]
+        incarnation_lookup = cluster.business(
+            leader, "lookup", lookup_request("after-incarnation"),
+            "after-incarnation-lookup")
+        assert incarnation_lookup["payload"]["familyIncarnation"] == "2"
+        stale = cluster.business(
+            leader, "commit", commit_request(next_lookup, gc_time),
+            "old-token-after-incarnation")
+        assert stale["receipt"]["outcome"] == RESULT["stale"]
+        assert stale["receipt"]["logicalCommitApplied"] is False
+        cluster.observe("PASS", case="fence_drop_incarnation_stale_token",
+                        family_incarnation=2, gc="FenceDropped",
+                        old_token=RESULT["stale"])
+        passed += 1
+    except Exception:
+        failed += 1
+        traceback.print_exc()
+    finally:
+        cluster.cleanup()
+    print(f"SUMMARY PASS={passed} SKIP=0 FAIL={failed} TOTAL=5")
+    print(f"EVIDENCE_ROOT={root}")
+    return 0 if failed == 0 and passed == 5 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

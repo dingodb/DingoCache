@@ -13,6 +13,8 @@
 #include <gflags/gflags.h>
 #include <google/protobuf/util/json_util.h>
 
+#include "cyclestore/cycle_service.h"
+#include "cyclestore/fsm_raft.h"
 #include "cyclestore/raft_node.h"
 #include "raft_control.pb.h"
 #include "raft_test_fsm.h"
@@ -31,6 +33,18 @@ DEFINE_string(payload, "", "opaque apply payload or read query");
 DEFINE_int64(expected_term, 0, "0 selects the current observed leader term");
 DEFINE_int32(timeout_ms, 10000, "raft completion timeout");
 DEFINE_int32(rpc_timeout_ms, 15000, "control RPC transport timeout");
+DEFINE_bool(business, false, "run replicated S2 CycleStore instead of legacy test FSM");
+DEFINE_bool(enable_test_clock, false, "enable admin-controlled test-only authoritative clock");
+DEFINE_int64(initial_test_now_ms, 1000000, "initial test clock timestamp");
+DEFINE_uint64(prefill_window_ms, 60000, "lookup prefill retention window");
+DEFINE_uint64(commit_window_ms, 120000, "lookup commit retention window");
+DEFINE_uint64(retry_window_ms, 300000, "receipt/prune retention window");
+DEFINE_string(scope, "s3-test", "admin debug family scope");
+DEFINE_string(domain, "s3-test-domain", "admin debug family domain");
+DEFINE_string(family_root_hash, "root-hash", "admin family root bytes");
+DEFINE_bool(drop_fence, false, "request final fence reset during admin GC");
+DEFINE_uint64(now_ms, 0, "test clock or GC timestamp; zero uses clock");
+DEFINE_string(request_file, "", "LookupRequest/CommitRequest JSON input");
 
 namespace dfkv {
 namespace cyclestore {
@@ -139,6 +153,11 @@ int RunClient() {
     request.set_payload(FLAGS_payload);
     request.set_expected_term(FLAGS_expected_term);
     request.set_timeout_ms(FLAGS_timeout_ms);
+    request.set_now_ms(FLAGS_now_ms);
+    request.set_drop_fence(FLAGS_drop_fence);
+    request.mutable_family()->set_scope_id(FLAGS_scope);
+    request.mutable_family()->set_cache_domain_id(FLAGS_domain);
+    request.mutable_family()->set_family_root_hash(FLAGS_family_root_hash);
     control::ControlResponse response;
     brpc::Controller controller;
     controller.set_timeout_ms(FLAGS_rpc_timeout_ms);
@@ -224,6 +243,29 @@ int main(int argc, char* argv[]) {
     butil::AtExitManager exit_manager;
     if (FLAGS_mode == "client") {
         return dfkv::cyclestore::RunClient();
+    }
+    if (FLAGS_mode == "lookup" || FLAGS_mode == "commit") {
+        dfkv::cyclestore::CycleClientOptions options;
+        options.address = FLAGS_address;
+        options.operation = FLAGS_mode;
+        options.request_json_path = FLAGS_request_file;
+        options.timeout_ms = FLAGS_rpc_timeout_ms;
+        return dfkv::cyclestore::RunCycleClient(options);
+    }
+    if (FLAGS_mode == "serve" && FLAGS_business) {
+        dfkv::cyclestore::CycleRaftServerOptions options;
+        options.group_id = FLAGS_group;
+        options.peer_id = FLAGS_peer;
+        options.initial_conf = FLAGS_conf;
+        options.data_path = FLAGS_data_path;
+        options.election_timeout_ms = FLAGS_election_timeout_ms;
+        options.catchup_timeout_ms = FLAGS_catchup_timeout_ms;
+        options.fsm_config.prefill_window_ms = FLAGS_prefill_window_ms;
+        options.fsm_config.commit_window_ms = FLAGS_commit_window_ms;
+        options.fsm_config.retry_window_ms = FLAGS_retry_window_ms;
+        options.enable_test_clock = FLAGS_enable_test_clock;
+        options.initial_test_now_ms = FLAGS_initial_test_now_ms;
+        return dfkv::cyclestore::RunCycleRaftServer(options, FLAGS_port);
     }
     if (FLAGS_mode == "serve") {
         return dfkv::cyclestore::RunServer();
