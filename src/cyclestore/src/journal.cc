@@ -276,13 +276,16 @@ bool ReplayJournal(const std::vector<JournalEntry>& entries, ReplayState* state,
   for (const auto& proposed : entries) {
     const Bytes canonical = EncodeJournalEntry(proposed);
     if (canonical.empty()) return SetIssue(issue, JournalStatus::kMalformedEntry, 0, "invalid replay entry");
-    if (proposed.apply_index < state->last_applied_index ||
-        (proposed.apply_index == state->last_applied_index && state->last_applied_index != 0 &&
-         canonical != state->last_entry_canonical)) {
+    const auto prior = state->applied_entry_canonical.find(proposed.apply_index);
+    if (prior != state->applied_entry_canonical.end()) {
+      if (prior->second == canonical) continue;
       return SetIssue(issue, JournalStatus::kApplyIndexConflict, proposed.apply_index,
-                      "rewritten or already superseded journal entry");
+                      "rewritten journal entry at existing apply index");
     }
-    if (proposed.apply_index == state->last_applied_index && state->last_applied_index != 0) continue;
+    if (proposed.apply_index <= state->last_applied_index) {
+      return SetIssue(issue, JournalStatus::kApplyIndexConflict, proposed.apply_index,
+                      "missing journal history for prior apply index");
+    }
     if (proposed.apply_index != state->last_applied_index + 1) {
       return SetIssue(issue, JournalStatus::kApplyIndexConflict, proposed.apply_index,
                       "journal apply index hole or out-of-order entry");
@@ -298,9 +301,9 @@ bool ReplayJournal(const std::vector<JournalEntry>& entries, ReplayState* state,
       if (mutation.erase) state->records.erase(key);
       else state->records[key] = mutation.value;
     }
+    state->applied_entry_canonical.emplace(entry.apply_index, canonical);
     state->last_applied_index = entry.apply_index;
     state->last_applied_term = entry.term;
-    state->last_entry_canonical = canonical;
   }
   return true;
 }

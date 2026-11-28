@@ -47,9 +47,9 @@ RecordMutation FamilyMutation(std::uint64_t generation) {
 
 RecordMutation NodeMutation(std::uint64_t generation, bool erase = false) {
   FamilyKey family{"scope", "domain", {0, 0xff}};
-  NodeRecordKey key{family, DeriveNodeId(family, BirthIdentity{1, 1, generation, 1}, {0xaa})};
+  NodeRecordKey key{family, DeriveNodeId(family, BirthIdentity{1, 1, generation, 1}, {0xaa}).value()};
   NodeRecord node;
-  node.node_incarnation = DeriveNodeIncarnation(key.family, BirthIdentity{1, 1, generation, 1}, {0xaa});
+  node.node_incarnation = DeriveNodeIncarnation(key.family, BirthIdentity{1, 1, generation, 1}, {0xaa}).value();
   node.page_hash = {0xaa};
   node.depth = static_cast<std::uint32_t>(generation);
   return RecordMutation{RecordKind::kNode, EncodeNodeRecordKey(key), erase,
@@ -130,13 +130,17 @@ void TestAppendReadAndDeterministicReplay() {
     CHECK(EncodeJournalEntry(read.entries[i]) == EncodeJournalEntry(*expected));
   }
 
-  const std::vector<JournalEntry> with_duplicates = {first, first, second, second, third, third};
+  const std::vector<JournalEntry> with_duplicates = {first, second, first, third, second, third};
   ReplayState state;
   REQUIRE(ReplayJournal(with_duplicates, &state, &issue));
   CHECK(state.last_applied_index == 3);
   CHECK(state.last_applied_term == 8);
   CHECK(state.records.size() == 3);  // meta, fence, new node; deleted node absent
   const Digest digest = CanonicalReplayDigest(state);
+  CHECK(state.applied_entry_canonical.size() == 3);
+  REQUIRE(ReplayJournal(with_duplicates, &state, &issue));
+  CHECK(CanonicalReplayDigest(state) == digest);
+  CHECK(state.applied_entry_canonical.size() == 3);
   REQUIRE(ReplayJournal({third}, &state, &issue));
   CHECK(CanonicalReplayDigest(state) == digest);
 
@@ -266,7 +270,7 @@ void TestReplayConflictsAndHolesHaveNoMutation() {
   CHECK(state.records == records_before);
 
   JournalEntry old = first;
-  CHECK(!ReplayJournal({old}, &state, &issue));
+  REQUIRE(ReplayJournal({old}, &state, &issue));
   CHECK(CanonicalReplayDigest(state) == before);
   JournalEntry duplicate_batch = Entry(3, 7, 7);
   duplicate_batch.mutations = {FamilyMutation(3), FamilyMutation(4)};

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -299,22 +300,22 @@ bool DecodeExpiryIndex(const Bytes& encoded, ExpiryIndex* record, std::string* e
 
 Bytes EncodeCanonicalPathEvidence(const PathEvidenceRecord& path);
 Bytes EncodeCompletePageEvidence(const PathEvidenceRecord& path);
-Digest ComputeCanonicalPathDigest(const PathEvidenceRecord& path);
-Digest ComputeCompletePageEvidenceDigest(const PathEvidenceRecord& path);
-Digest ComputeLookupInputDigest(const FamilyKey& family,
-                                const std::string& operation_id,
-                                const PathEvidenceRecord& path,
-                                TtlClass requested_ttl);
-Digest ComputeCommitInputDigest(const Bytes& canonical_lookup_token_payload,
-                                const PathEvidenceRecord& path,
-                                std::uint64_t prefill_completed_at_ms);
+std::optional<Digest> ComputeCanonicalPathDigest(const PathEvidenceRecord& path);
+std::optional<Digest> ComputeCompletePageEvidenceDigest(const PathEvidenceRecord& path);
+std::optional<Digest> ComputeLookupInputDigest(const FamilyKey& family,
+                                               const std::string& operation_id,
+                                               const PathEvidenceRecord& path,
+                                               TtlClass requested_ttl);
+std::optional<Digest> ComputeCommitInputDigest(const Bytes& canonical_lookup_token_payload,
+                                               const PathEvidenceRecord& path,
+                                               std::uint64_t prefill_completed_at_ms);
 
-Id128 DeriveNodeId(const FamilyKey& family, const BirthIdentity& birth,
-                   const Bytes& page_hash);
-Id128 DeriveNodeIncarnation(const FamilyKey& family, const BirthIdentity& birth,
-                            const Bytes& page_hash);
-Id128 DeriveLeaseId(const FamilyKey& family, const BirthIdentity& birth,
-                    const Id128& tip_node_id, std::uint64_t lease_ordinal);
+std::optional<Id128> DeriveNodeId(const FamilyKey& family, const BirthIdentity& birth,
+                                  const Bytes& page_hash);
+std::optional<Id128> DeriveNodeIncarnation(const FamilyKey& family, const BirthIdentity& birth,
+                                           const Bytes& page_hash);
+std::optional<Id128> DeriveLeaseId(const FamilyKey& family, const BirthIdentity& birth,
+                                   const Id128& tip_node_id, std::uint64_t lease_ordinal);
 
 // The sole reset exception to FamilyFence non-regression. All guards must pass;
 // highest_generation and data_epoch survive, while per-incarnation state resets.
