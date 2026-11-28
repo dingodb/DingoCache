@@ -49,6 +49,7 @@ struct LookupToken {
   std::int64_t read_root_expire_at_ms = 0;
   TtlClass read_root_locked_ttl = TtlClass::kUnspecified;
   std::uint64_t read_root_locked_ttl_ms = 0;
+  TtlClass requested_ttl = TtlClass::kUnspecified;
   LookupIntent intent = LookupIntent::kUnspecified;
   bool has_expected_tip = false;
   NodeRefRecord expected_tip;
@@ -125,6 +126,33 @@ Bytes EncodeLookupToken(const LookupToken& token);
 bool DecodeLookupToken(const Bytes& encoded, LookupToken* token, std::string* error);
 Digest ComputeReceiptDigest(const CommitReceiptRecord& receipt);
 
+struct FsmNodeProjection {
+  std::vector<Bytes> path;
+  std::uint64_t birth_apply_index = 0;
+  std::uint32_t birth_command_ordinal = 0;
+};
+
+struct FsmLeaseProjection {
+  std::vector<Bytes> tip_path;
+  LeaseRecord record;
+};
+
+struct FsmOperationProjection {
+  OperationRecord record;
+  LookupToken token;
+  bool has_issued_token = false;
+};
+
+struct FsmProjection {
+  bool present = false;
+  bool clock_healthy = true;
+  FamilyFence fence;
+  ShardMeta meta;
+  std::vector<FsmNodeProjection> nodes;
+  std::vector<FsmLeaseProjection> leases;
+  std::vector<FsmOperationProjection> operations;
+};
+
 class CycleStateMachine {
  public:
   static StoreStatus Open(std::unique_ptr<Store> store, FsmConfig config,
@@ -144,7 +172,12 @@ class CycleStateMachine {
                                      bool* found) const;
   ShardMeta MetaForTest() const;
   const std::string& LastErrorForTest() const;
+  FsmProjection ProjectionForTest(const FamilyKey& family) const;
+  StoreStatus CheckpointForTest(const std::string& path, CheckpointInfo* info);
+  // Explicit differential-fault injection, mirroring S0's direct del nodes[path].
+  StoreStatus CorruptDeleteNodeForTest(const FamilyKey& family, const Bytes& page_hash);
   bool ValidateInvariantsForTest() const;
+  void SetClockHealthyForTest(bool healthy) { clock_healthy_ = healthy; }
 
  private:
   struct NodeState {
@@ -201,6 +234,7 @@ class CycleStateMachine {
   std::unique_ptr<Store> store_;
   FsmConfig config_;
   ShardMeta meta_;
+  bool clock_healthy_ = true;
   std::string last_error_;
   std::map<std::string, FamilyState> families_;
   std::map<std::string, OperationStateValue> operations_;

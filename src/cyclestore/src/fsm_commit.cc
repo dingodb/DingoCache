@@ -80,7 +80,9 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
       replay_result = FsmResult::kOperationIdConflict;
       replay_receipt = CommitReceiptRecord{};
       replay_receipt.outcome = static_cast<std::uint32_t>(replay_result);
+      replay_receipt.root_generation = observed_generation;
       replay_receipt.observed_current_generation = observed_generation;
+      replay_receipt.apply_index = command.apply_index;
     }
     JournalEntry entry;
     entry.apply_index = command.apply_index;
@@ -101,6 +103,7 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
   }
   result.receipt.outcome = static_cast<std::uint32_t>(FsmResult::kUnavailable);
   result.receipt.observed_current_generation = observed_generation;
+  result.receipt.root_generation = observed_generation;
   result.receipt.accepted_at_ms = command.accepted_at_ms < 0 ? 0 :
                                   static_cast<std::uint64_t>(command.accepted_at_ms);
   result.receipt.apply_index = command.apply_index;
@@ -114,19 +117,25 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
                                                        : family->fence.current_root_generation;
     result.receipt.observed_current_generation = observed_generation;
     result.receipt.receipt_digest = ComputeReceiptDigest(result.receipt);
-    if (existing_operation == operations_.end()) {
-      JournalEntry entry;
-      entry.apply_index = command.apply_index;
-      entry.term = command.term;
-      const StoreStatus status = Persist(std::move(entry));
-      if (!status.ok()) {
-        result.result = FsmResult::kUnavailable;
+    OperationRecord negative_record;
+    if (existing_operation != operations_.end()) {
+      negative_record = existing_operation->second.record;
+    } else {
+      const auto lookup_digest = ComputeLookupInputDigest(token.family, token.operation_id,
+                                                           command.path, token.requested_ttl);
+      if (!lookup_digest) {
+        result.result = FsmResult::kInvalidEvidence;
         result.receipt.outcome = static_cast<std::uint32_t>(result.result);
+        result.detail = "stale-token operation evidence cannot be encoded";
+        return;
       }
-      result.detail = "no issued operation is available for an atomic negative receipt";
-      return;
+      negative_record.requested_ttl = token.requested_ttl;
+      negative_record.canonical_lookup_token_payload = command.canonical_lookup_token;
+      negative_record.lookup_input_digest = *lookup_digest;
+      negative_record.token_expired = true;
+      // token_apply_index remains zero: this is a receipt-only stale terminal,
+      // not fabricated token issuance in the logical token set.
     }
-    OperationRecord negative_record = existing_operation->second.record;
     negative_record.state = OperationState::kFinal;
     negative_record.has_final_receipt = true;
     negative_record.commit_input_digest = *commit_digest;
@@ -144,6 +153,16 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
     entry.apply_index = command.apply_index;
     entry.term = command.term;
     entry.authoritative_time_ms = command.accepted_at_ms;
+    FamilyFence negative_fence;
+    if (family != nullptr) {
+      negative_fence = family->fence;
+      negative_fence.last_accepted_wall_time_ms = std::max(
+          negative_fence.last_accepted_wall_time_ms, command.accepted_at_ms);
+      negative_fence.receipt_barrier_highwater_ms = std::max(
+          negative_fence.receipt_barrier_highwater_ms, receipt_gc);
+      entry.mutations.push_back({RecordKind::kFamilyFence, EncodeFamilyFenceKey(token.family), false,
+                                 EncodeFamilyFence(negative_fence)});
+    }
     entry.mutations.push_back({RecordKind::kOperation,
                                EncodeOperationRecordKey(OperationRecordKey{token.family, token.operation_id}),
                                false, EncodeOperationRecord(negative_record)});
@@ -154,12 +173,18 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
       result.detail = status.detail;
       return;
     }
-    existing_operation->second.record = negative_record;
+    if (family != nullptr) family->fence = negative_fence;
+    if (existing_operation == operations_.end()) {
+      operations_[operation_key] = OperationStateValue{token.family, negative_record, token};
+    } else {
+      existing_operation->second.record = negative_record;
+    }
   };
 
-  if (command.accepted_at_ms < 0 || command.accepted_at_ms < meta_.last_accepted_wall_time_ms) {
+  if (!clock_healthy_ || command.accepted_at_ms < 0 || command.accepted_at_ms < meta_.last_accepted_wall_time_ms) {
     result.result = FsmResult::kClockUnavailable;
     result.receipt.outcome = static_cast<std::uint32_t>(result.result);
+    result.receipt.accepted_at_ms = 0;
     result.detail = "authoritative commit time regression";
     return result;
   }
@@ -172,10 +197,6 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
   }
   if (existing_operation == operations_.end() || family == nullptr ||
       existing_operation->second.record.canonical_lookup_token_payload != command.canonical_lookup_token) {
-    negative(FsmResult::kStaleLookupToken);
-    return result;
-  }
-  if (token.data_epoch != meta_.data_epoch || token.family_incarnation != family->fence.family_incarnation) {
     negative(FsmResult::kStaleLookupToken);
     return result;
   }
@@ -200,7 +221,8 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
     negative(FsmResult::kExpired);
     return result;
   }
-  if (family->fence.data_epoch != token.data_epoch) {
+  if (token.data_epoch != meta_.data_epoch || token.family_incarnation != family->fence.family_incarnation ||
+      family->fence.data_epoch != token.data_epoch) {
     negative(FsmResult::kStaleLookupToken);
     return result;
   }
@@ -391,8 +413,6 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
   changed_fence.last_accepted_wall_time_ms = std::max(changed_fence.last_accepted_wall_time_ms,
                                                        command.accepted_at_ms);
   changed_fence.lease_barrier_highwater_ms = std::max(changed_fence.lease_barrier_highwater_ms,
-                                                       lease.lease_gc_at_ms);
-  changed_fence.prune_barrier_highwater_ms = std::max(changed_fence.prune_barrier_highwater_ms,
                                                        lease.lease_gc_at_ms);
 
   CommitReceiptRecord receipt;

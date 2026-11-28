@@ -85,6 +85,7 @@ message LookupTokenPayload {
   uint64 prefill_not_after_ms = 15;
   uint64 commit_not_after_ms = 16;
   int32 alive_depth = 17;
+  TtlClass requested_ttl = 18;            // Preserve create-next-root choice even when old lock is unspecified.
 }
 
 message LookupToken {

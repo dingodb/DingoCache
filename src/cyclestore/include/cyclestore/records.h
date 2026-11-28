@@ -202,6 +202,7 @@ struct OperationRecord {
   std::int64_t receipt_final_state_at_ms = 0;
   std::int64_t receipt_gc_at_ms = 0;
   std::uint64_t token_apply_index = 0;
+  bool token_expired = false;  // FINAL receipts may outlive their issuance token.
 };
 
 struct ExpiryIndex {

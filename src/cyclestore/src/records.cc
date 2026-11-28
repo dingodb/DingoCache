@@ -562,7 +562,7 @@ Bytes EncodeOperationRecord(const OperationRecord& r) {
   w.DigestValue(r.lookup_input_digest); w.DigestValue(r.commit_input_digest);
   w.Bool(r.has_final_receipt); if (r.has_final_receipt) WriteReceipt(&w, r.final_receipt);
   w.I64(r.receipt_final_state_at_ms); w.I64(r.receipt_gc_at_ms); w.U64(r.token_apply_index);
-  return w.Finish();
+  w.Bool(r.token_expired); return w.Finish();
 }
 bool DecodeOperationRecord(const Bytes& encoded, OperationRecord* out, std::string* error) {
   Reader r(encoded); if (!BeginValue(&r, error)) return false; std::uint8_t state = 0;
@@ -575,7 +575,8 @@ bool DecodeOperationRecord(const Bytes& encoded, OperationRecord* out, std::stri
   if (out->has_final_receipt && !ReadReceipt(&r, &out->final_receipt))
     return Fail(error, "malformed final receipt");
   if (!r.I64(&out->receipt_final_state_at_ms) || !r.I64(&out->receipt_gc_at_ms) ||
-      !r.U64(&out->token_apply_index)) return Fail(error, "malformed operation watermarks");
+      !r.U64(&out->token_apply_index) || !r.Bool(&out->token_expired))
+    return Fail(error, "malformed operation watermarks");
   if (out->state == OperationState::kFinal && !out->has_final_receipt)
     return Fail(error, "final operation missing receipt");
   if (out->state == OperationState::kTokenIssued && out->has_final_receipt)
