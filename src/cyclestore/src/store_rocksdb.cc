@@ -14,6 +14,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <system_error>
 #include <utility>
 
@@ -346,7 +347,12 @@ StoreStatus Store::ApplyLocalBatch(const JournalEntry& entry) {
     return Failure(StoreError::kApplyIndexConflict,
                    "local apply index must be last_applied_index + 1");
   rocksdb::WriteBatch batch;
+  std::set<Bytes> mutation_keys;
   for (const auto& mutation : entry.mutations) {
+    Bytes mutation_key{static_cast<std::uint8_t>(mutation.kind)};
+    mutation_key.insert(mutation_key.end(), mutation.key.begin(), mutation.key.end());
+    if (!mutation_keys.insert(std::move(mutation_key)).second)
+      return Failure(StoreError::kInvalidArgument, "duplicate record key in atomic batch");
     const std::size_t cf = ColumnFamilyIndex(mutation.kind);
     if (cf == kColumnFamilyCount || mutation.kind == RecordKind::kShardMeta ||
         mutation.kind == RecordKind::kCheckpoint)

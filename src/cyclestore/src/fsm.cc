@@ -182,6 +182,7 @@ Bytes EncodeLookupToken(const LookupToken& token) {
   writer.I64(token.read_root_expire_at_ms);
   writer.Ttl(token.read_root_locked_ttl);
   writer.U64(token.read_root_locked_ttl_ms);
+  writer.Ttl(token.requested_ttl);
   writer.U8(static_cast<std::uint8_t>(token.intent));
   writer.Bool(token.has_expected_tip);
   if (token.has_expected_tip) WriteNode(&writer, token.expected_tip);
@@ -210,7 +211,8 @@ bool DecodeLookupToken(const Bytes& encoded, LookupToken* token, std::string* er
       !reader.U64(&token->read_root_generation) ||
       !reader.I64(&token->read_root_expire_at_ms) ||
       !reader.Ttl(&token->read_root_locked_ttl) ||
-      !reader.U64(&token->read_root_locked_ttl_ms) || !reader.U8(&intent) || intent > 2 ||
+      !reader.U64(&token->read_root_locked_ttl_ms) || !reader.Ttl(&token->requested_ttl) ||
+      !reader.U8(&intent) || intent > 2 ||
       !reader.Bool(&token->has_expected_tip)) {
     if (error != nullptr) *error = "malformed lookup token";
     return false;
@@ -380,10 +382,13 @@ StoreStatus CycleStateMachine::Recover() {
     FamilyState* family = FindFamily(key.family);
     if (family == nullptr) return StoreStatus{StoreError::kCorruption, "lease missing family fence"};
     const auto tip = family->online_by_id.find(lease.tip_node_id);
-    if (tip == family->online_by_id.end())
-      return StoreStatus{StoreError::kCorruption, "lease tip is missing from graph"};
-    family->index.ApplyPathMax(tip->second, PathMark{lease.expire_at_ms,
-                                                     lease.root_generation, lease.apply_index});
+    if (tip != family->online_by_id.end()) {
+      family->index.ApplyPathMax(tip->second, PathMark{lease.expire_at_ms,
+                                                       lease.root_generation, lease.apply_index});
+    }
+    // Tip IDs are stable audit identities. Retain lease history even when safe
+    // GC has already removed the corresponding graph tip; old anchors still
+    // fail closed at commit validation and derive no Alive evidence here.
     family->leases.emplace(key.lease_id, lease);
   }
 
@@ -532,7 +537,7 @@ LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
     result.detail = "fresh token requires linearizable leader apply";
     return result;
   }
-  if (command.issued_at_ms < 0 || command.issued_at_ms < meta_.last_accepted_wall_time_ms) {
+  if (!clock_healthy_ || command.issued_at_ms < 0 || command.issued_at_ms < meta_.last_accepted_wall_time_ms) {
     result.result = FsmResult::kClockUnavailable;
     result.detail = "authoritative time is behind the shard highwater";
     return result;
@@ -545,15 +550,6 @@ LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
       !ValidateEvidence(command.family, command.path, &path_digest, &evidence_digest, &result) ||
       TtlMillis(command.requested_ttl) == 0) {
     if (command.operation_id.empty()) result.result = FsmResult::kInvalidEvidence;
-    JournalEntry entry;
-    entry.apply_index = command.apply_index;
-    entry.term = command.term;
-    entry.authoritative_time_ms = command.issued_at_ms;
-    const StoreStatus status = Persist(std::move(entry));
-    if (!status.ok()) {
-      result.result = FsmResult::kUnavailable;
-      result.detail = status.detail;
-    }
     return result;
   }
 
@@ -568,15 +564,6 @@ LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
       command.requested_ttl != fence.current_root_locked_ttl) {
     result.result = FsmResult::kTtlConflict;
     result.detail = "active root has a different locked TTL";
-    JournalEntry entry;
-    entry.apply_index = command.apply_index;
-    entry.term = command.term;
-    entry.authoritative_time_ms = command.issued_at_ms;
-    const StoreStatus status = Persist(std::move(entry));
-    if (!status.ok()) {
-      result.result = FsmResult::kUnavailable;
-      result.detail = status.detail;
-    }
     return result;
   }
   if (fence.data_epoch != meta_.data_epoch) {
@@ -595,6 +582,7 @@ LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
   token.read_root_expire_at_ms = fence.root_expire_at_highwater_ms;
   token.read_root_locked_ttl = fence.current_root_locked_ttl;
   token.read_root_locked_ttl_ms = fence.current_root_locked_ttl_ms;
+  token.requested_ttl = command.requested_ttl;
   token.intent = fence.root_expire_at_highwater_ms <= command.issued_at_ms
                      ? LookupIntent::kCreateNextRoot : LookupIntent::kRenewOrExtend;
   token.read_apply_index = command.apply_index;
@@ -713,7 +701,7 @@ LookupResult CycleStateMachine::ReadLookup(const LookupCommand& command) {
     result.detail = "duplicate lookup lacks a leader read barrier";
     return result;
   }
-  if (command.issued_at_ms < meta_.last_accepted_wall_time_ms) {
+  if (!clock_healthy_ || command.issued_at_ms < meta_.last_accepted_wall_time_ms) {
     result.result = FsmResult::kClockUnavailable;
     return result;
   }
@@ -742,7 +730,7 @@ LookupResult CycleStateMachine::ReadLookup(const LookupCommand& command) {
 
 FsmResult CycleStateMachine::AdvanceDataEpoch(const EpochCommand& command) {
   if (command.expected_epoch != meta_.data_epoch) return FsmResult::kStaleEpochFence;
-  if (command.now_ms < meta_.last_accepted_wall_time_ms || command.expected_epoch == std::numeric_limits<std::uint64_t>::max())
+  if (!clock_healthy_ || command.now_ms < meta_.last_accepted_wall_time_ms || command.expected_epoch == std::numeric_limits<std::uint64_t>::max())
     return FsmResult::kClockUnavailable;
   const std::uint64_t next = command.expected_epoch + 1;
   JournalEntry entry;
@@ -790,6 +778,112 @@ CommitReceiptRecord CycleStateMachine::ReceiptForTest(const FamilyKey& family,
 ShardMeta CycleStateMachine::MetaForTest() const { return meta_; }
 const std::string& CycleStateMachine::LastErrorForTest() const { return last_error_; }
 
+FsmProjection CycleStateMachine::ProjectionForTest(const FamilyKey& family_key) const {
+  FsmProjection projection;
+  projection.meta = meta_;
+  projection.clock_healthy = clock_healthy_;
+  const FamilyState* family = FindFamily(family_key);
+  if (family == nullptr) return projection;
+  projection.present = true;
+  projection.fence = family->fence;
+  const auto path_of = [family, this](const NodeState& node) {
+    std::vector<Bytes> path;
+    const NodeState* current = &node;
+    for (std::size_t steps = 0; current != nullptr && steps <= node.depth; ++steps) {
+      path.push_back(current->page_hash);
+      if (current->depth == 0) break;
+      current = FindNode(*family, current->parent_id);
+    }
+    std::reverse(path.begin(), path.end());
+    return path;
+  };
+  for (const auto& item : family->live_nodes) {
+    projection.nodes.push_back(FsmNodeProjection{path_of(item.second),
+        item.second.birth_apply_index, item.second.birth_command_ordinal});
+  }
+  if (family->live_nodes.empty()) {
+    // The durable graph materializes the root only on its first positive lease;
+    // S0 models this same conceptual root eagerly in its constructor/reset.
+    projection.nodes.push_back(FsmNodeProjection{{family_key.family_root_hash}, 0, 0});
+  }
+  for (const auto& item : family->leases) {
+    const NodeState* tip = FindNode(*family, item.second.tip_node_id);
+    // S0 retains a relative tip path string even after deleting that node while
+    // C++ retains only the stable tip identity. Missing tips use the shared
+    // differential marker rather than silently dropping audit leases.
+    projection.leases.push_back(FsmLeaseProjection{
+        tip == nullptr ? std::vector<Bytes>{} : path_of(*tip), item.second});
+  }
+  for (const auto& item : operations_) {
+    if (EncodeFamilyKey(item.second.family) != EncodeFamilyKey(family_key)) continue;
+    const bool has_issued_token = !item.second.record.token_expired;
+    projection.operations.push_back(FsmOperationProjection{item.second.record, item.second.token,
+                                                            has_issued_token});
+  }
+  const auto path_less = [](const std::vector<Bytes>& left, const std::vector<Bytes>& right) {
+    return left < right;
+  };
+  std::sort(projection.nodes.begin(), projection.nodes.end(),
+            [&](const auto& left, const auto& right) { return path_less(left.path, right.path); });
+  std::sort(projection.leases.begin(), projection.leases.end(),
+            [&](const auto& left, const auto& right) { return path_less(left.tip_path, right.tip_path); });
+  std::sort(projection.operations.begin(), projection.operations.end(),
+            [](const auto& left, const auto& right) {
+              return left.token.operation_id < right.token.operation_id;
+            });
+  return projection;
+}
+
+StoreStatus CycleStateMachine::CorruptDeleteNodeForTest(const FamilyKey& family_key,
+                                                         const Bytes& page_hash) {
+  FamilyState* family = FindFamily(family_key);
+  if (family == nullptr) return StoreStatus{StoreError::kInvalidArgument, "missing fault-injection family"};
+  const auto found = family->live_nodes.find(page_hash);
+  if (found == family->live_nodes.end() || found->second.depth == 0 ||
+      found->second.child_count != 0)
+    return StoreStatus{StoreError::kInvalidArgument, "fault injection requires a non-root leaf"};
+  const NodeState node = found->second;
+  NodeState* parent = FindNode(*family, node.parent_id);
+  if (parent == nullptr || parent->child_count == 0)
+    return StoreStatus{StoreError::kCorruption, "fault injection parent is inconsistent"};
+  JournalEntry entry;
+  entry.apply_index = meta_.last_applied_index + 1;
+  entry.mutations.push_back({RecordKind::kNode,
+      EncodeNodeRecordKey(NodeRecordKey{family_key, node.id}), true, {}});
+  entry.mutations.push_back({RecordKind::kNodeUniqueIndex,
+      EncodeNodeUniqueKey(NodeUniqueKey{family_key, page_hash}), true, {}});
+  NodeRecord parent_record;
+  const Bytes parent_key = EncodeNodeRecordKey(NodeRecordKey{family_key, parent->id});
+  Bytes encoded_parent;
+  StoreStatus status = store_->ReadRecord(RecordKind::kNode, parent_key, &encoded_parent);
+  if (!status.ok()) return status;
+  std::string error;
+  if (!DecodeNodeRecord(encoded_parent, &parent_record, &error))
+    return StoreStatus{StoreError::kCorruption, error};
+  --parent_record.child_count;
+  entry.mutations.push_back({RecordKind::kNode, parent_key, false, EncodeNodeRecord(parent_record)});
+  status = Persist(std::move(entry));
+  if (!status.ok()) return status;
+  if (!family->index.PruneLeaf(node.online_id, node.online_incarnation))
+    return StoreStatus{StoreError::kCorruption, "online fault injection prune failed"};
+  // Mirror S0's direct `del nodes[path]`: independent historical leases remain
+  // and still cover the root, while a token naming the old anchor incarnation
+  // must fail closed instead of pretending the node exists.
+  for (const auto& lease : family->leases) {
+    family->index.ApplyPathMax(family->index.root(),
+        PathMark{lease.second.expire_at_ms, lease.second.root_generation, lease.second.apply_index});
+  }
+  --parent->child_count;
+  family->live_nodes.erase(page_hash);
+  family->online_by_id.erase(node.id);
+  family->hash_by_id.erase(node.id);
+  return {};
+}
+
+StoreStatus CycleStateMachine::CheckpointForTest(const std::string& path, CheckpointInfo* info) {
+  return store_->CreateCheckpoint(path, info);
+}
+
 bool CycleStateMachine::ValidateInvariantsForTest() const {
   for (const auto& item : families_) {
     if (!item.second.index.ValidateInvariants()) return false;
@@ -798,7 +892,7 @@ bool CycleStateMachine::ValidateInvariantsForTest() const {
     }
     for (const auto& lease : item.second.leases) {
       const auto tip = item.second.online_by_id.find(lease.second.tip_node_id);
-      if (tip == item.second.online_by_id.end()) return false;
+      if (tip == item.second.online_by_id.end()) continue;
       const Cover cover = item.second.index.PointQuery(tip->second);
       if (cover.expire_at < lease.second.expire_at_ms) return false;
     }
