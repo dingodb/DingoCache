@@ -783,18 +783,28 @@ def main() -> int:
     parser.add_argument("--seeds", type=int, default=64)
     parser.add_argument("--operations", type=int, default=2000)
     parser.add_argument("--first-seed", type=int, default=20261129)
+    parser.add_argument("--progress-every", type=int, default=0)
     args = parser.parse_args()
     if args.seeds < 1 or args.operations < 1:
         parser.error("seeds and operations must be positive")
+    if args.progress_every < 0:
+        parser.error("progress-every must be non-negative")
     args.artifacts.mkdir(parents=True, exist_ok=True)
     results = []
     for case, seed, driver in deterministic_cases():
         results.append(execute_case(args.binary, args.artifacts, case, seed, driver, 0))
+    completed_events = 0
     for offset in range(args.seeds):
         seed = args.first_seed + offset
-        results.append(
-            execute_case(args.binary, args.artifacts, "random", seed, None, args.operations)
-        )
+        result = execute_case(args.binary, args.artifacts, "random", seed, None, args.operations)
+        results.append(result)
+        completed_events += result["semantic_events"]
+        if args.progress_every and (offset + 1) % args.progress_every == 0:
+            print(
+                f"DIFF_PROGRESS seeds={offset + 1}/{args.seeds} last_seed={seed} "
+                f"semantic_events={completed_events}",
+                flush=True,
+            )
     summary = {
         "format": "cyclestore-s1-diff-result-v1",
         "deterministic_cases": len(deterministic_cases()),
