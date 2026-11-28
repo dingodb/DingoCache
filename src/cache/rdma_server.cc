@@ -2136,6 +2136,7 @@ void RdmaServer::Serve(
       MwReservation reservation = MwReserveQuarantine(rail_bytes, held);
       ibv_mr* region = MwRegionFor(rail_index, at, bytes);
       if (region == nullptr) {
+        if (mw_branch_for_test_) mw_branch_for_test_("region_missing", at);
         mw_fallback_grants_.fetch_add(1, std::memory_order_relaxed);
       } else if (!reservation.held()) {
         mw_quarantine_fallbacks_.fetch_add(1, std::memory_order_relaxed);
@@ -2149,6 +2150,7 @@ void RdmaServer::Serve(
         mw_binds_.fetch_add(1, std::memory_order_relaxed);
         ok = true;
       } else {
+        if (mw_branch_for_test_) mw_branch_for_test_("bind_failed", at);
         mw_fallback_grants_.fetch_add(1, std::memory_order_relaxed);
       }
     }

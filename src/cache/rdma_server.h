@@ -510,6 +510,8 @@ class RdmaServer {
   // "quarantined", "released", with the range's address).
   std::function<bool(size_t rail, char* base)> mw_register_for_test_;
   std::function<void(const char* event, const void* at)> mw_event_for_test_;
+  // Region/bind diagnostics are separate from exact lifecycle-event histories.
+  std::function<void(const char* event, const void* at)> mw_branch_for_test_;
   // A false return injects a post failure on a real QP before the corresponding
   // verbs call; empty in production. The reply path must still fail closed.
   std::function<bool(uint32_t rkey, uint64_t wr_id, bool signaled)>

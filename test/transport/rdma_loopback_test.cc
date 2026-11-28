@@ -231,6 +231,9 @@ class RdmaServerTestPeer {
   static uint64_t MwReservedBytes(const RdmaServer& server) {
     return server.mw_reserved_bytes_;
   }
+  static uint64_t MwRegisteredArenaBytes(const RdmaServer& server) {
+    return server.mw_regions_.RegisteredBytes(0);
+  }
   static uint64_t MwQuarantinedBytes(const RdmaServer& server) {
     return server.mw_quarantine_bytes_.load(std::memory_order_relaxed);
   }
@@ -249,6 +252,11 @@ class RdmaServerTestPeer {
       RdmaServer& server,
       std::function<void(const char*, const void*)> hook) {
     server.mw_event_for_test_ = std::move(hook);
+  }
+  static void SetMwDiagnostics(
+      RdmaServer& server,
+      std::function<void(const char*, const void*)> hook) {
+    server.mw_branch_for_test_ = std::move(hook);
   }
   static void SetLocalInvalidatePost(
       RdmaServer& server,
@@ -14249,6 +14257,7 @@ bool PrepareWindowed(RdmaNode& node, PinnedPullPeer& peer, const BlockKey& key,
               << " fallback_connections=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_fallback_connections_total")
               << " quarantine_fallbacks=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_quarantine_fallbacks_total")
               << " region_registrations=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_region_registrations_total")
+              << " registered_bytes=" << RdmaServerTestPeer::MwRegisteredArenaBytes(*node.rsrv)
               << " region_failures=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_region_register_failures_total")
               << " pinned_served=" << CounterVal(node.rsrv->MetricsText(), "dfkv_rdma_pull_zerocopy_served_total")
               << " pinned_register_failures=" << CounterVal(node.rsrv->MetricsText(), "dfkv_rdma_pull_zerocopy_register_failures_total")
@@ -14367,6 +14376,7 @@ void ExerciseFusedMemoryWindow(bool use_uring, bool refuse_current,
   ScopedEnv quarantine_ms("DFKV_RDMA_SERVER_MW_QUARANTINE_MS", "1000");
   ScopedEnv quarantine_max_ms("DFKV_RDMA_SERVER_MW_QUARANTINE_MAX_MS", "1000");
   ScopedEnv uring("DFKV_SERVER_URING", use_uring ? "1" : "0");
+  ScopedEnv depth("DFKV_RDMA_DEPTH", "2");
   SmallRamTier ram_env;
   HeldInvalidateCqe invalidate;
   MwEvents events;
@@ -14378,6 +14388,10 @@ void ExerciseFusedMemoryWindow(bool use_uring, bool refuse_current,
     RdmaServerTestPeer::EnableFusedPullRelease(server);
     RdmaServerTestPeer::SetMwEvents(
         server, [&](const char* name, const void* at) { events.Note(name, at); });
+    RdmaServerTestPeer::SetMwDiagnostics(server, [](const char* name,
+                                                    const void* at) {
+      std::cout << "TRN14_MW_BRANCH " << name << " at=" << at << '\n';
+    });
     RdmaServerTestPeer::SetAfterStopped(server, [&] {
       std::lock_guard<std::mutex> lock(stop_mu);
       stopped = true;
@@ -14415,8 +14429,20 @@ void ExerciseFusedMemoryWindow(bool use_uring, bool refuse_current,
   const std::string second = PatternValue(120007, 231);
   ASSERT_TRUE(KvNodeServerTestPeer::Promote(*node.srv, first_key, first));
   ASSERT_TRUE(KvNodeServerTestPeer::Promote(*node.srv, second_key, second));
+  {
+    PreparedRead preflight;
+    const bool present = node.srv->RamPinnedHitForKey(
+        first_key, 0, first.size(), &preflight);
+    std::cout << "TRN14_MW_RAM_PREFLIGHT uring=" << use_uring
+              << " present=" << present
+              << " payload=" << preflight.payload_len()
+              << " pin_bytes=" << preflight.pin_bytes()
+              << " address=" << reinterpret_cast<uintptr_t>(preflight.data())
+              << '\n';
+    if (present) preflight.Commit(Status::kOk, preflight.payload_len(), 0.0);
+  }
   PinnedPullPeer peer;
-  ASSERT_TRUE(peer.Open(node, 1, false, kMaxMsg,
+  ASSERT_TRUE(peer.Open(node, 2, false, kMaxMsg,
                         rdma::kDevFrameRequestFusedPullRelease));
   ASSERT_TRUE(peer.fused);
   rdma::DynamicPullReady old;
