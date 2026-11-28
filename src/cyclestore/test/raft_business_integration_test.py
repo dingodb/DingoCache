@@ -331,6 +331,7 @@ def main():
         assert after_tail[follower]["meta"] == after_tail[leader]["meta"]
         second_tail = cluster.wait_debug("after-second-snapshot", require_snapshot_load=follower)
         assert second_tail[follower]["receipt"]["logical_commit_applied"] is True
+        assert after_tail[leader]["receipt"]["lease_expire_at_ms"] == t0 + 701000
         follower_log = "\n".join(path.read_text(errors="replace")
                                  for path in (cluster.root / "logs").glob(
                                      f"replica-{follower}-start-*.log"))
@@ -339,7 +340,7 @@ def main():
         cluster.observe("PASS", case="business_snapshot_token_receipt_fence_recovery",
                         follower=follower, snapshot_loads=before_tail[follower]["snapshot_loads"],
                         token_equal=True, receipt_equal=True,
-                        fence_highwater=before_tail[leader]["token"]["read_root_expire_at_ms"],
+                        fence_highwater=after_tail[leader]["receipt"]["lease_expire_at_ms"],
                         log_tail_replayed=True)
         passed += 1
 
