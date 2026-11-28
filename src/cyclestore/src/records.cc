@@ -40,6 +40,11 @@ class Writer {
     U64(static_cast<std::uint64_t>(value) ^ (std::uint64_t{1} << 63));
   }
   void Raw(const std::uint8_t* data, std::size_t size) {
+    if (size == 0) return;
+    if (data == nullptr) {
+      valid_ = false;
+      return;
+    }
     bytes_.insert(bytes_.end(), data, data + size);
   }
   void LP(const std::uint8_t* data, std::size_t size) {
@@ -256,11 +261,13 @@ void WritePath(Writer* w, const PathEvidenceRecord& path, bool complete) {
   if (path.has_expected_tip) WriteNodeRef(w, path.expected_tip);
 }
 
-Digest DomainDigest(const char* domain, const Bytes& body) {
+std::optional<Digest> DomainDigest(const char* domain, const Bytes& body) {
+  if (body.empty()) return std::nullopt;
   Writer w;
   w.LP(reinterpret_cast<const std::uint8_t*>(domain), std::strlen(domain));
   w.LP(body);
   const Bytes encoded = w.Finish();
+  if (encoded.empty()) return std::nullopt;
   return Sha256(encoded);
 }
 
@@ -593,44 +600,57 @@ Bytes EncodeCanonicalPathEvidence(const PathEvidenceRecord& path) {
 Bytes EncodeCompletePageEvidence(const PathEvidenceRecord& path) {
   Writer w; w.U32(kRecordSchemaVersion); WritePath(&w, path, true); return w.Finish();
 }
-Digest ComputeCanonicalPathDigest(const PathEvidenceRecord& path) {
+std::optional<Digest> ComputeCanonicalPathDigest(const PathEvidenceRecord& path) {
   return DomainDigest("cyclestore.canonical_path.v1", EncodeCanonicalPathEvidence(path));
 }
-Digest ComputeCompletePageEvidenceDigest(const PathEvidenceRecord& path) {
+std::optional<Digest> ComputeCompletePageEvidenceDigest(const PathEvidenceRecord& path) {
   return DomainDigest("cyclestore.complete_page_evidence.v1", EncodeCompletePageEvidence(path));
 }
-Digest ComputeLookupInputDigest(const FamilyKey& family, const std::string& operation_id,
-                                const PathEvidenceRecord& path, TtlClass requested_ttl) {
+std::optional<Digest> ComputeLookupInputDigest(const FamilyKey& family,
+                                               const std::string& operation_id,
+                                               const PathEvidenceRecord& path,
+                                               TtlClass requested_ttl) {
+  const Bytes canonical_path = EncodeCanonicalPathEvidence(path);
+  const Bytes complete_evidence = EncodeCompletePageEvidence(path);
+  if (canonical_path.empty() || complete_evidence.empty()) return std::nullopt;
   Writer w; WriteFamily(&w, family); w.LP(operation_id);
-  w.LP(EncodeCanonicalPathEvidence(path)); w.LP(EncodeCompletePageEvidence(path)); w.Ttl(requested_ttl);
+  w.LP(canonical_path); w.LP(complete_evidence); w.Ttl(requested_ttl);
   return DomainDigest("cyclestore.lookup_input.v1", w.Finish());
 }
-Digest ComputeCommitInputDigest(const Bytes& canonical_lookup_token_payload,
-                                const PathEvidenceRecord& path,
-                                std::uint64_t prefill_completed_at_ms) {
-  Writer w; w.LP(canonical_lookup_token_payload); w.LP(EncodeCanonicalPathEvidence(path));
-  w.LP(EncodeCompletePageEvidence(path)); w.U64(prefill_completed_at_ms);
+std::optional<Digest> ComputeCommitInputDigest(const Bytes& canonical_lookup_token_payload,
+                                               const PathEvidenceRecord& path,
+                                               std::uint64_t prefill_completed_at_ms) {
+  const Bytes canonical_path = EncodeCanonicalPathEvidence(path);
+  const Bytes complete_evidence = EncodeCompletePageEvidence(path);
+  if (canonical_path.empty() || complete_evidence.empty()) return std::nullopt;
+  Writer w; w.LP(canonical_lookup_token_payload); w.LP(canonical_path);
+  w.LP(complete_evidence); w.U64(prefill_completed_at_ms);
   return DomainDigest("cyclestore.commit_input.v1", w.Finish());
 }
 
-Id128 DeriveNodeId(const FamilyKey& family, const BirthIdentity& birth, const Bytes& page_hash) {
+std::optional<Id128> DeriveNodeId(const FamilyKey& family, const BirthIdentity& birth,
+                                  const Bytes& page_hash) {
   Writer w; WriteFamily(&w, family); w.U64(birth.data_epoch); w.U64(birth.family_incarnation);
   w.U64(birth.apply_index); w.U32(birth.command_ordinal); w.LP(page_hash);
-  const Digest digest = DomainDigest("cyclestore.node_id.v1", w.Finish()); Id128 id{};
-  std::copy_n(digest.begin(), id.size(), id.begin()); return id;
+  const std::optional<Digest> digest = DomainDigest("cyclestore.node_id.v1", w.Finish());
+  if (!digest) return std::nullopt;
+  Id128 id{}; std::copy_n(digest->begin(), id.size(), id.begin()); return id;
 }
-Id128 DeriveNodeIncarnation(const FamilyKey& family, const BirthIdentity& birth, const Bytes& page_hash) {
+std::optional<Id128> DeriveNodeIncarnation(const FamilyKey& family, const BirthIdentity& birth,
+                                           const Bytes& page_hash) {
   Writer w; WriteFamily(&w, family); w.U64(birth.data_epoch); w.U64(birth.family_incarnation);
   w.U64(birth.apply_index); w.U32(birth.command_ordinal); w.LP(page_hash);
-  const Digest digest = DomainDigest("cyclestore.node_incarnation.v1", w.Finish()); Id128 id{};
-  std::copy_n(digest.begin(), id.size(), id.begin()); return id;
+  const std::optional<Digest> digest = DomainDigest("cyclestore.node_incarnation.v1", w.Finish());
+  if (!digest) return std::nullopt;
+  Id128 id{}; std::copy_n(digest->begin(), id.size(), id.begin()); return id;
 }
-Id128 DeriveLeaseId(const FamilyKey& family, const BirthIdentity& birth,
-                    const Id128& tip_node_id, std::uint64_t lease_ordinal) {
+std::optional<Id128> DeriveLeaseId(const FamilyKey& family, const BirthIdentity& birth,
+                                   const Id128& tip_node_id, std::uint64_t lease_ordinal) {
   Writer w; WriteFamily(&w, family); w.U64(birth.data_epoch); w.U64(birth.family_incarnation);
   w.U64(birth.apply_index); w.U32(birth.command_ordinal); w.Id(tip_node_id); w.U64(lease_ordinal);
-  const Digest digest = DomainDigest("cyclestore.lease_id.v1", w.Finish()); Id128 id{};
-  std::copy_n(digest.begin(), id.size(), id.begin()); return id;
+  const std::optional<Digest> digest = DomainDigest("cyclestore.lease_id.v1", w.Finish());
+  if (!digest) return std::nullopt;
+  Id128 id{}; std::copy_n(digest->begin(), id.size(), id.begin()); return id;
 }
 
 bool TryFinalFenceReset(FamilyFence* fence, const FinalFenceResetGuard& guard, std::string* error) {

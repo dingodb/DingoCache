@@ -53,7 +53,7 @@ struct JournalReadResult {
 struct ReplayState {
   std::uint64_t last_applied_index = 0;
   std::uint64_t last_applied_term = 0;
-  Bytes last_entry_canonical;
+  std::map<std::uint64_t, Bytes> applied_entry_canonical;
   std::map<Bytes, Bytes> records;
 };
 

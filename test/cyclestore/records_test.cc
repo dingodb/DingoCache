@@ -318,12 +318,17 @@ void TestMalformedAndVersionedDecoding() {
 void TestFieldLevelEvidenceMutation() {
   const FamilyKey family = SampleFamily();
   const PathEvidenceRecord original = SamplePath();
-  const Digest path_digest = ComputeCanonicalPathDigest(original);
-  const Digest evidence_digest = ComputeCompletePageEvidenceDigest(original);
-  CHECK(path_digest != evidence_digest);
+  const auto computed_path_digest = ComputeCanonicalPathDigest(original);
+  const auto computed_evidence_digest = ComputeCompletePageEvidenceDigest(original);
   const Bytes token{0, 1, 2, 0xff};
-  const Digest lookup_digest = ComputeLookupInputDigest(family, "operation", original, TtlClass::k5m);
-  const Digest commit_digest = ComputeCommitInputDigest(token, original, 1234);
+  const auto computed_lookup_digest = ComputeLookupInputDigest(family, "operation", original, TtlClass::k5m);
+  const auto computed_commit_digest = ComputeCommitInputDigest(token, original, 1234);
+  REQUIRE(computed_path_digest && computed_evidence_digest && computed_lookup_digest && computed_commit_digest);
+  const Digest path_digest = *computed_path_digest;
+  const Digest evidence_digest = *computed_evidence_digest;
+  const Digest lookup_digest = *computed_lookup_digest;
+  const Digest commit_digest = *computed_commit_digest;
+  CHECK(path_digest != evidence_digest);
 
   PathEvidenceRecord changed = original;
   changed.pages[1].physical_evidence_digest[0] ^= 0x80;
@@ -378,9 +383,14 @@ void TestFieldLevelEvidenceMutation() {
 void TestDeterministicIdentityDerivation() {
   const FamilyKey family = SampleFamily();
   const BirthIdentity birth{11, 2, 900, 4};
-  const Id128 node = DeriveNodeId(family, birth, {0, 0xff});
-  const Id128 incarnation = DeriveNodeIncarnation(family, birth, {0, 0xff});
-  const Id128 lease = DeriveLeaseId(family, birth, node, 7);
+  const auto computed_node = DeriveNodeId(family, birth, {0, 0xff});
+  const auto computed_incarnation = DeriveNodeIncarnation(family, birth, {0, 0xff});
+  REQUIRE(computed_node && computed_incarnation);
+  const Id128 node = *computed_node;
+  const Id128 incarnation = *computed_incarnation;
+  const auto computed_lease = DeriveLeaseId(family, birth, node, 7);
+  REQUIRE(computed_lease);
+  const Id128 lease = *computed_lease;
   CHECK(node == DeriveNodeId(family, birth, {0, 0xff}));
   CHECK(node != incarnation);
   CHECK(lease == DeriveLeaseId(family, birth, node, 7));
@@ -395,6 +405,30 @@ void TestDeterministicIdentityDerivation() {
   other.family_root_hash[0] ^= 1;
   CHECK(node != DeriveNodeId(other, birth, {0, 0xff}));
   CHECK(lease != DeriveLeaseId(family, birth, node, 8));
+}
+
+void TestDistinctOversizedInputsFailWithoutIdentity() {
+  PathEvidenceRecord oversized = SamplePath();
+  oversized.pages[0].page_hash.resize(64 * 1024 * 1024 + 1, 0x5a);
+  const auto first_path = ComputeCanonicalPathDigest(oversized);
+  const auto first_evidence = ComputeCompletePageEvidenceDigest(oversized);
+  const FamilyKey family = SampleFamily();
+  const auto first_lookup = ComputeLookupInputDigest(family, "operation", oversized, TtlClass::k5m);
+  const auto first_commit = ComputeCommitInputDigest(Bytes{1}, oversized, 1);
+  const auto first_node = DeriveNodeId(family, BirthIdentity{1, 1, 1, 1},
+                                       oversized.pages[0].page_hash);
+  CHECK(!first_path);
+  CHECK(!first_evidence);
+  CHECK(!first_lookup);
+  CHECK(!first_commit);
+  CHECK(!first_node);
+
+  oversized.pages[0].page_hash.front() ^= 0xff;
+  CHECK(!ComputeCanonicalPathDigest(oversized));
+  CHECK(!ComputeCompletePageEvidenceDigest(oversized));
+  CHECK(!ComputeLookupInputDigest(family, "operation", oversized, TtlClass::k5m));
+  CHECK(!ComputeCommitInputDigest(Bytes{2}, oversized, 2));
+  CHECK(!DeriveNodeId(family, BirthIdentity{1, 1, 1, 1}, oversized.pages[0].page_hash));
 }
 
 FamilyFence ResettableFence() {
@@ -475,6 +509,7 @@ int main() {
   test::suite.Case("MalformedAndVersionedDecoding", TestMalformedAndVersionedDecoding);
   test::suite.Case("FieldLevelEvidenceMutation", TestFieldLevelEvidenceMutation);
   test::suite.Case("DeterministicIdentityDerivation", TestDeterministicIdentityDerivation);
+  test::suite.Case("DistinctOversizedInputsFailWithoutIdentity", TestDistinctOversizedInputsFailWithoutIdentity);
   test::suite.Case("FinalFenceResetIsGuardedException", TestFinalFenceResetIsGuardedException);
   return test::suite.Finish();
 }
