@@ -1,0 +1,33 @@
+syntax = "proto3";
+option cc_generic_services = true;
+package dfkv.cyclestore.raft.test;
+
+message ControlRequest {
+  string operation = 1;
+  string payload = 2;
+  int64 expected_term = 3;
+  int32 timeout_ms = 4;
+}
+
+message ControlResponse {
+  bool ok = 1;
+  string outcome = 2;
+  int32 error_code = 3;
+  string error_text = 4;
+  string response_payload = 5;
+  int64 apply_index = 6;
+  int64 apply_term = 7;
+  string peer = 8;
+  string leader = 9;
+  string node_state = 10;
+  int64 term = 11;
+  int64 committed_index = 12;
+  int64 known_applied_index = 13;
+  int64 first_index = 14;
+  int64 last_index = 15;
+  string debug_state = 16;
+}
+
+service RaftControl {
+  rpc Control(ControlRequest) returns (ControlResponse);
+}
