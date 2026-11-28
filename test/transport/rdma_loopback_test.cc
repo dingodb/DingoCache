@@ -14246,6 +14246,7 @@ bool PrepareWindowed(RdmaNode& node, PinnedPullPeer& peer, const BlockKey& key,
               << " uring_replies=" << node.rsrv->UringRepliesPosted()
               << " binds=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total")
               << " fallback_grants=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_fallback_grants_total")
+              << " fallback_connections=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_fallback_connections_total")
               << " quarantine_fallbacks=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_quarantine_fallbacks_total")
               << " region_registrations=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_region_registrations_total")
               << " region_failures=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_region_register_failures_total")
