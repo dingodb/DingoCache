@@ -1,0 +1,138 @@
+syntax = "proto3";
+
+package dfkv.cyclestore.v1;
+
+// All timestamps are authoritative absolute milliseconds carried by replicated
+// commands. Clients cannot supply accepted_at or authoritative_now.
+enum TtlClass {
+  TTL_UNSPECIFIED = 0;
+  TTL_5M = 1;
+  TTL_1H = 2;
+}
+
+enum LookupIntent {
+  INTENT_UNSPECIFIED = 0;
+  RENEW_OR_EXTEND = 1;
+  CREATE_NEXT_ROOT = 2;
+}
+
+enum CycleResult {
+  RESULT_UNSPECIFIED = 0;
+  OK = 1;
+  ROOT_CYCLE_CREATED = 2;
+  PATH_COVERAGE_CREATED = 3;
+  RENEWED = 4;
+  CONFLICT = 10;
+  EXPIRED = 11;
+  STALE_LOOKUP_TOKEN = 12;
+  OPERATION_ID_CONFLICT = 13;
+  EVIDENCE_CONFLICT = 14;
+  TTL_CONFLICT = 15;
+  INVALID_EVIDENCE = 16;
+  CLOCK_UNAVAILABLE = 17;
+  UNAVAILABLE = 18;
+  STALE_EPOCH_FENCE = 19;
+}
+
+message FamilyKey {
+  string scope_id = 1;
+  string cache_domain_id = 2;
+  bytes family_root_hash = 3;
+}
+
+message NodeRef {
+  bytes node_id = 1;
+  bytes node_incarnation = 2;
+  bytes page_hash = 3;
+  uint32 depth = 4;
+}
+
+message PageEvidence {
+  bytes page_hash = 1;
+  uint32 depth = 2;
+  bytes physical_evidence_digest = 3;
+}
+
+message PathEvidence {
+  repeated PageEvidence pages = 1;
+  bytes canonical_path_digest = 2;
+  bytes complete_page_evidence_digest = 3;
+  NodeRef expected_tip = 4;
+}
+
+message LookupRequest {
+  FamilyKey family = 1;
+  string operation_id = 2;
+  PathEvidence path = 3;
+  TtlClass requested_ttl = 4;
+}
+
+message LookupTokenPayload {
+  FamilyKey family = 1;
+  string operation_id = 2;
+  uint64 family_incarnation = 3;
+  uint64 data_epoch = 4;
+  bytes canonical_path_digest = 5;
+  bytes complete_page_evidence_digest = 6;
+  uint64 read_root_generation = 7;
+  int64 read_root_expire_at_ms = 8;
+  TtlClass read_root_locked_ttl = 9;
+  LookupIntent intent = 10;
+  NodeRef expected_tip = 11;
+  NodeRef anchor = 12;
+  uint64 read_apply_index = 13;
+  uint64 issued_at_ms = 14;
+  uint64 prefill_not_after_ms = 15;
+  uint64 commit_not_after_ms = 16;
+  int32 alive_depth = 17;
+}
+
+message LookupToken {
+  bytes canonical_payload = 1;
+  bytes token_auth = 2;
+  uint32 auth_key_id = 3;
+}
+
+message LookupResponse {
+  CycleResult result = 1;
+  LookupToken token = 2;
+  LookupTokenPayload payload = 3;
+  uint64 authoritative_now_ms = 4;
+  bool shadow_only = 5;
+  bool no_replication = 6;
+}
+
+message CommitRequest {
+  LookupToken token = 1;
+  PathEvidence path = 2;
+  uint64 prefill_completed_at_ms = 3;
+}
+
+message CommitReceipt {
+  CycleResult outcome = 1;
+  bool logical_commit_applied = 2;
+  bool billing_eligible_for_new_cycle = 3;
+  uint64 root_generation = 4;
+  uint64 observed_current_generation = 5;
+  uint64 accepted_at_ms = 6;
+  uint64 apply_index = 7;
+  TtlClass locked_ttl = 8;
+  bytes lease_id = 9;
+  int64 lease_expire_at_ms = 10;
+  uint32 new_node_count = 11;
+  bytes path_digest = 12;
+  bytes receipt_digest = 13;
+}
+
+message CommitResponse {
+  CommitReceipt receipt = 1;
+  CycleResult transport_error = 2;
+  bool receipt_replayed = 3;
+  bool shadow_only = 4;
+  bool no_replication = 5;
+}
+
+service CycleStore {
+  rpc Lookup(LookupRequest) returns (LookupResponse);
+  rpc Commit(CommitRequest) returns (CommitResponse);
+}
