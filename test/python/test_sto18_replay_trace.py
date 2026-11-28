@@ -521,6 +521,18 @@ class ReplayTraceWriterTest(unittest.TestCase):
             self.assertIn(operation, {item[0] for item in operations})
         self.assertIn("scatter_gather_put", {item[1] for item in operations})
         self.assertIn("scatter_gather_get", {item[1] for item in operations})
+        comparison = rt.compare_replay_traces(paths, paths)
+        self.assertEqual(comparison["comparison_state"], "compared")
+        self.assertIs(comparison["semantic_equal"], True)
+        self.assertEqual(comparison["difference_count"], 0)
+        observed_generations = {
+            event["generation"] for event in comparison["reference"]["events"]}
+        self.assertEqual(observed_generations, set(range(len(paths))))
+        for input_file in comparison["reference"]["input_files"]:
+            self.assertTrue(input_file["read_complete"])
+            self.assertEqual(
+                input_file["sha256"],
+                hashlib.sha256(Path(input_file["path"]).read_bytes()).hexdigest())
 
     def test_native_fixture_when_supplied_is_parsed_not_fabricated(self):
         fixture = os.environ.get("DFKV_REPLAY_TRACE_NATIVE_FIXTURE")
@@ -538,6 +550,142 @@ class ReplayTraceWriterTest(unittest.TestCase):
                     if record["record_type"] == "batch_io" for item in record["items"]]
         self.assertIn("scatter_gather_put", payloads)
         self.assertIn("scatter_gather_get", payloads)
+        comparison = rt.compare_replay_traces(paths, paths)
+        self.assertEqual(comparison["comparison_state"], "not_established")
+        self.assertIsNone(comparison["semantic_equal"])
+        self.assertEqual(comparison["reference"]["evaluation_state"], "unknown")
+        self.assertEqual(comparison["reference"]["reason"], "initial_inventory_unknown")
+        self.assertNotIn("events", comparison["reference"])
+        self.assertNotIn("projection_sha256", comparison["candidate"])
+
+    def test_comparison_keeps_sources_generations_and_failed_inputs_explicit(self):
+        start, end = self.start_end()
+        batch = _valid_batch("put")
+        batch["items"][0].update(
+            returned=True, status="DFKV_ST_OK", status_code=0)
+
+        def write(label, records):
+            path = Path(self.base + "." + label)
+            path.write_text("".join(
+                json.dumps(record, separators=(",", ":")) + "\n"
+                for record in records))
+            return path
+
+        reference = write("compare-reference", [start, batch, end])
+        changed_records = copy.deepcopy([start, batch, end])
+        for record in changed_records:
+            record["capture_id"] = "another-adapter"
+            record["capture_start_epoch_ns"] += 100
+            record["capture_start_monotonic_ns"] += 100
+            for field in ("capture_end_epoch_ns", "capture_end_monotonic_ns",
+                          "wall_start_ns", "wall_end_ns",
+                          "monotonic_start_ns", "monotonic_end_ns"):
+                if field in record:
+                    record[field] += 100
+        changed = write("compare-changed-source", changed_records)
+        comparison = rt.compare_replay_traces([reference], [changed])
+        self.assertEqual(comparison["comparison_state"], "compared")
+        self.assertIs(comparison["semantic_equal"], True)
+        self.assertEqual(comparison["difference_count"], 0)
+        self.assertEqual(comparison["reference"]["source"]["capture_id"], "x")
+        self.assertEqual(comparison["candidate"]["source"]["capture_id"],
+                         "another-adapter")
+        self.assertEqual(comparison["reference"]["projection_sha256"],
+                         comparison["candidate"]["projection_sha256"])
+        self.assertNotEqual(comparison["reference"]["input_files"][0]["sha256"],
+                            comparison["candidate"]["input_files"][0]["sha256"])
+        self.assertNotEqual(comparison["reference"]["events"][1]["event_id"],
+                            comparison["candidate"]["events"][1]["event_id"])
+
+        different_key_records = copy.deepcopy([start, batch, end])
+        different_key_records[1]["items"][0]["block_key"] = "2" * 48
+        different_key = write("compare-different-key", different_key_records)
+        comparison = rt.compare_replay_traces([reference], [different_key])
+        self.assertIs(comparison["semantic_equal"], False)
+        self.assertEqual(comparison["difference_count"], 1)
+        first = comparison["first_difference"]
+        self.assertEqual(first["reference"]["sequence"], 1)
+        self.assertEqual(first["candidate"]["sequence"], 1)
+        self.assertNotEqual(first["reference"]["projection_sha256"],
+                            first["candidate"]["projection_sha256"])
+        different_payload_records = copy.deepcopy([start, batch, end])
+        different_payload_records[1]["items"][0]["requested_length"] = 4
+        different_payload = write("compare-different-payload",
+                                  different_payload_records)
+        comparison = rt.compare_replay_traces([reference], [different_payload])
+        self.assertIs(comparison["semantic_equal"], False)
+        self.assertEqual(comparison["difference_count"], 1)
+
+        rotation = copy.deepcopy(start)
+        rotation.update(record_type="rotation", sequence=1, next_generation=1)
+        rotation.pop("reason")
+        rotation.pop("initial_inventory")
+        carried = copy.deepcopy(start)
+        carried.update(sequence=2, generation=1, reason="rotation",
+                       initial_inventory={
+                           "state": "carried_from_same_capture", "object_count": None})
+        later_batch = copy.deepcopy(batch)
+        later_batch.update(sequence=3, generation=1)
+        later_end = copy.deepcopy(end)
+        later_end.update(sequence=4, generation=1, expected_record_count=5)
+        later = write("compare-later-generation",
+                      [start, rotation, carried, later_batch, later_end])
+        comparison = rt.compare_replay_traces([reference], [later])
+        self.assertIs(comparison["semantic_equal"], False)
+        reference_batch = next(event for event in comparison["reference"]["events"]
+                               if event["record_type"] == "batch_io")
+        later_batch_event = next(event for event in comparison["candidate"]["events"]
+                                 if event["record_type"] == "batch_io")
+        self.assertEqual(reference_batch["generation"], 0)
+        self.assertEqual(later_batch_event["generation"], 1)
+        self.assertNotEqual(reference_batch["event_id"], later_batch_event["event_id"])
+
+        two_items = copy.deepcopy(batch)
+        second = copy.deepcopy(two_items["items"][0])
+        second.update(input_index=1, block_key="2" * 48)
+        two_items["items"].append(second)
+        two_items.update(expected_item_count=2, item_count=2)
+        reordered = copy.deepcopy(two_items)
+        reordered["items"].reverse()
+        ordered_path = write("compare-ordered-items", [start, two_items, end])
+        reordered_path = write("compare-reordered-items", [start, reordered, end])
+        comparison = rt.compare_replay_traces([ordered_path], [reordered_path])
+        self.assertEqual(comparison["comparison_state"], "not_established")
+        self.assertIsNone(comparison["semantic_equal"])
+        self.assertIn("original_item_order_broken",
+                      comparison["candidate"]["validation"]["errors"])
+
+        for label, left_value, right_value in (
+                ("boolean-versus-number", False, 0),
+                ("signed-zero", -0.0, 0.0)):
+            with self.subTest(canonical_json_types=label):
+                typed_paths = []
+                for side, value in (("left", left_value), ("right", right_value)):
+                    typed_writer = rt.ReplayTraceWriter(
+                        self.base + f".typed-{label}-{side}", role="test",
+                        key_namespace=self.namespace, initial_inventory_empty=True)
+                    self.one_event(typed_writer,
+                                   result={"contiguous_prefix": value})
+                    typed_paths.append(typed_writer.paths)
+                    typed_writer.close()
+                comparison = rt.compare_replay_traces(*typed_paths)
+                self.assertEqual(comparison["comparison_state"], "compared")
+                self.assertIs(comparison["semantic_equal"], False)
+                self.assertEqual(comparison["difference_count"], 1)
+                self.assertNotEqual(
+                    comparison["reference"]["projection_sha256"],
+                    comparison["candidate"]["projection_sha256"])
+
+        for label, inputs in (
+                ("empty", []),
+                ("missing", [reference, Path(self.base + ".does-not-exist")]),
+                ("duplicate", [reference, reference]),
+                ("mixed", [reference, changed])):
+            with self.subTest(input_contract=label):
+                comparison = rt.compare_replay_traces([ordered_path], inputs)
+                self.assertEqual(comparison["comparison_state"], "not_established")
+                self.assertIsNone(comparison["semantic_equal"])
+                self.assertNotIn("events", comparison["candidate"])
 
 
 class _Metrics:
