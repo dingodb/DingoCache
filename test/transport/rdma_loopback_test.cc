@@ -125,6 +125,9 @@ class RdmaServerTestPeer {
   static void SetResponderReadDepth(RdmaServer* server, int depth) {
     server->responder_read_depth_for_test_ = depth;
   }
+  static void EnableFusedPullRelease(RdmaServer& server) {
+    server.fused_pull_release_offered_ = true;
+  }
   static void SetPortState(RdmaServer* server,
                            std::function<int(size_t)> state) {
     std::lock_guard<std::mutex> lock(server->rail_listener_mu_);
@@ -247,6 +250,11 @@ class RdmaServerTestPeer {
       std::function<void(const char*, const void*)> hook) {
     server.mw_event_for_test_ = std::move(hook);
   }
+  static void SetLocalInvalidatePost(
+      RdmaServer& server,
+      std::function<bool(uint32_t, uint64_t, bool)> hook) {
+    server.post_local_invalidate_for_test_ = std::move(hook);
+  }
   // The held-grant gauges, read without building the metrics text: fast
   // enough for a reply hook to act before the client has used its grant.
   static uint64_t LeasePutActive(const RdmaServer& server) {
@@ -260,6 +268,9 @@ class RdmaServerTestPeer {
   }
   static void SetAfterReplyPost(RdmaServer& server, std::function<void()> hook) {
     server.after_reply_post_for_test_ = std::move(hook);
+  }
+  static void SetAfterStopped(RdmaServer& server, std::function<void()> hook) {
+    server.after_stopped_for_test_ = std::move(hook);
   }
   static void SetCqHooks(
       RdmaServer& server,
@@ -670,6 +681,10 @@ struct RdmaNode {
   std::map<std::string, size_t> cache_direct_calls;
   std::map<std::string, size_t> range_direct_calls;
   std::atomic<int> handler_delay_ms{0};
+  // Optional handler-result fixture for independent transport status mapping.
+  // kOk leaves the real KvNodeServer range/prepare path completely unchanged.
+  BlockKey range_error_key{};
+  Status range_error = Status::kOk;
 
   std::function<void(size_t)> before_range;
   // Runs on the RdmaServer before Start (test seams).
@@ -704,6 +719,8 @@ struct RdmaNode {
         [this](const BlockKey& key, uint64_t off, uint64_t len,
                char* io_buf, size_t cap, const char** out_data,
                size_t* out_len, size_t* value_len) {
+          if (range_error != Status::kOk && key == range_error_key)
+            return range_error;
           size_t call = 0;
           {
             std::lock_guard<std::mutex> lock(observation_mu);
@@ -2772,6 +2789,23 @@ struct PinnedPullPeer {
   bool Open(const Node& node, size_t depth = 1, bool legacy = false,
             uint64_t declared = kMaxMsg, uint64_t extra_flags = 0) {
     const auto& dev = node.rsrv->DeviceNames().front();
+    fused = false;
+    const bool want_fused =
+        (extra_flags & rdma::kDevFrameRequestFusedPullRelease) != 0;
+    char probe_reply[rdma::kV2ProbeReplyBytes]{};
+    if (want_fused) {
+      // Real three-phase fixture: probe bit7 before putting bit56 on this QP.
+      const int probe_fd = net::Dial(node.addr, 10000, 10000);
+      if (probe_fd < 0) return false;
+      char probe[rdma::kDevNameBytes];
+      rdma::EncodeDevFrame(rdma::kV2ProbeDevice, declared, probe);
+      const bool probed =
+          net::WriteAll(probe_fd, probe, sizeof(probe)) &&
+          net::ReadAll(probe_fd, probe_reply, sizeof(probe_reply)) &&
+          rdma::V2ProbeSupportsFusedPullRelease(probe_reply);
+      ::close(probe_fd);
+      if (!probed) return false;
+    }
     if (!ep.Open(dev.c_str(), rdma::kV2ControlCap, depth)) return false;
     int fd = net::Dial(node.addr, 10000, 10000);
     if (fd < 0) return false;
@@ -2791,18 +2825,29 @@ struct PinnedPullPeer {
     rdma::SerializeQpInfo(info, mine);
     resident = {};
     legacy_token = 0;
-    const bool ok = net::WriteAll(fd, frame, sizeof(frame)) &&
+    bool ok = net::WriteAll(fd, frame, sizeof(frame)) &&
         net::WriteAll(fd, mine, sizeof(mine)) &&
         net::ReadAll(fd, remote, sizeof(remote)) &&
         ep.Connect(rdma::ParseQpInfo(remote)) &&
-        net::ReadAll(fd, ready, readiness_bytes) &&
-        (legacy ? rdma::DecodeV2Readiness(
-                      ready, readiness_bytes, &resident, &legacy_token) :
-                  rdma::DecodeV2DynamicOnlyReadiness(
-                      ready, readiness_bytes, &resident));
+        net::ReadAll(fd, ready, readiness_bytes);
+    if (ok) {
+      if (want_fused) {
+        const uint8_t flags = static_cast<uint8_t>(ready[0]);
+        ok = rdma::DecodeRecvSegmentInfo(ready + 1, &resident) &&
+             rdma::V2FusedPullReleaseNegotiated(
+                 /*local_enabled=*/true, probe_reply, frame, flags);
+      } else {
+        ok = legacy ? rdma::DecodeV2Readiness(
+                          ready, readiness_bytes, &resident, &legacy_token)
+                    : rdma::DecodeV2DynamicOnlyReadiness(
+                          ready, readiness_bytes, &resident);
+      }
+    }
     ::close(fd);
+    fused = ok && want_fused;
     return ok;
   }
+  bool fused = false;
   uint64_t legacy_token = 0;
   rdma::RecvSegmentInfo resident;  // this connection's slots, as granted
   bool Exchange(size_t request_bytes, Status* status, uint64_t* bytes) {
@@ -2834,6 +2879,24 @@ struct PinnedPullPeer {
         status == Status::kOk && bytes == rdma::kDynamicPullReadyBytes &&
         rdma::DecodeDynamicPullReady(ep.rbuf(0) + kRespPrefix, ready);
   }
+  bool PrepareFused(const BlockKey& key, size_t offset, size_t length,
+                    const rdma::DynamicPullReady& previous,
+                    rdma::FusedPullPrepareResponse* response) {
+    const rdma::PullPrepareControl control{previous.slot_index,
+                                           previous.slot_generation};
+    EncodeReqVersion(ep.sbuf(0), kNativeProtoRdmaV2, WireOp::kPullRange,
+                     key, offset, length, rdma::kPullPrepareBytes);
+    rdma::EncodePullPrepareControl(control, ep.sbuf(0) + kReqPrefix);
+    Status outer = Status::kIOError;
+    uint64_t bytes = 0;
+    if (!Exchange(kReqPrefix + rdma::kPullPrepareBytes, &outer, &bytes) ||
+        outer != Status::kOk)
+      return false;
+    last_fused_response_bytes = kRespPrefix + bytes;
+    return rdma::DecodeFusedPullPrepareResponse(
+        ep.rbuf(0), last_fused_response_bytes, control, response);
+  }
+  size_t last_fused_response_bytes = 0;
   bool Read(const rdma::DynamicPullReady& ready, std::string* out) {
     out->resize(ready.data_len);
     if (out->empty()) return true;
@@ -2912,6 +2975,380 @@ bool PinnedExists(PinnedPullPeer& peer, const BlockKey& key) {
   uint64_t bytes = 0;
   return peer.Exchange(kReqPrefix, &status, &bytes) &&
          status == Status::kOk;
+}
+
+uint64_t FusedTestFnv1a64(const std::string& value) {
+  uint64_t hash = 1469598103934665603ull;
+  for (const unsigned char byte : value) {
+    hash ^= byte;
+    hash *= 1099511628211ull;
+  }
+  return hash;
+}
+
+TEST(RdmaFusedServer, DefaultProbeRefusesExperimentalRequest) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+  ScopedEnv ram_off("DFKV_RAM_TIER", "0");
+  RdmaNode node("fused-default-off");
+  const int fd = net::Dial(node.addr, 10000, 10000);
+  ASSERT_GE(fd, 0);
+  char request[rdma::kDevNameBytes], reply[rdma::kV2ProbeReplyBytes];
+  rdma::EncodeDevFrame(rdma::kV2ProbeDevice, kMaxMsg, request);
+  ASSERT_TRUE(net::WriteAll(fd, request, sizeof(request)));
+  ASSERT_TRUE(net::ReadAll(fd, reply, sizeof(reply)));
+  ::close(fd);
+  ASSERT_TRUE(rdma::ParseV2ProbeReply(reply));
+  const uint8_t capabilities = rdma::ParseV2ProbeCapabilities(reply);
+  constexpr uint8_t legacy =
+      rdma::kV2ProbeCapWriterRetirement | rdma::kV2ProbeCapPullRead |
+      rdma::kV2ProbeCapLeasedPut | rdma::kV2ProbeCapDynamicPull |
+      rdma::kV2ProbeCapDynamicOnly;
+  EXPECT_EQ(capabilities & legacy, legacy);
+  EXPECT_NE(capabilities, 0);
+  EXPECT_EQ(capabilities & rdma::kV2ProbeCapFusedPullRelease, 0);
+
+  // A healthy non-fused QP and a legacy DPR2 exchange distinguish a missing
+  // capability from failing startup, bad readiness, or unrelated QP errors.
+  PinnedPullPeer control;
+  ASSERT_TRUE(control.Open(node));
+  const BlockKey key = ToBlockKey(SelfHdr(), "fused-default-legacy");
+  const std::string value = PatternValue(4097, 163);
+  std::string out;
+  size_t value_len = 0;
+  ASSERT_EQ(node.srv->ProcessRequestForKey(
+                static_cast<uint8_t>(WireOp::kCache), key, 0, 0, value.data(),
+                value.size(), &out, &value_len), Status::kOk);
+  rdma::DynamicPullReady ready;
+  ASSERT_TRUE(control.Prepare(key, 0, value.size(), &ready));
+  ASSERT_TRUE(control.Read(ready, &out));
+  EXPECT_EQ(out, value);
+  ASSERT_TRUE(control.Release(key, ready));
+  PinnedPullPeer refused;
+  EXPECT_FALSE(refused.Open(node, 1, false, kMaxMsg,
+                            rdma::kDevFrameRequestFusedPullRelease));
+  EXPECT_FALSE(refused.fused);
+}
+
+void ExerciseFusedOrdinaryMr(bool use_uring) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+#ifndef DFKV_WITH_URING
+  if (use_uring) GTEST_SKIP() << "io_uring not compiled";
+#endif
+  ScopedEnv uring("DFKV_SERVER_URING", use_uring ? "1" : "0");
+  ScopedEnv ram_off("DFKV_RAM_TIER", "0");
+  struct EnableAtStart {
+    std::function<void(RdmaServer&)> saved = RdmaNode::before_start;
+    EnableAtStart() {
+      RdmaNode::before_start = [](RdmaServer& server) {
+        RdmaServerTestPeer::EnableFusedPullRelease(server);
+      };
+    }
+    ~EnableAtStart() { RdmaNode::before_start = saved; }
+  } enable;
+  RdmaNode node(use_uring ? "fused-mr-uring" : "fused-mr-sync", kMaxMsg,
+                false, /*prepare_reads=*/use_uring);
+  ASSERT_EQ(node.rsrv->UseUringPath(), use_uring);
+  const uint64_t replies_before = node.rsrv->UringRepliesPosted();
+  const BlockKey first_key = ToBlockKey(SelfHdr(), "fused-first");
+  const BlockKey second_key = ToBlockKey(SelfHdr(), "fused-second");
+  const BlockKey missing = ToBlockKey(SelfHdr(), "fused-missing");
+  const std::string first = PatternValue(100003, 171);
+  const std::string second = PatternValue(120007, 219);
+  auto store = [&](const BlockKey& key, const std::string& value) {
+    std::string out;
+    size_t value_len = 0;
+    ASSERT_EQ(node.srv->ProcessRequestForKey(
+                  static_cast<uint8_t>(WireOp::kCache), key, 0, 0,
+                  value.data(), value.size(), &out, &value_len), Status::kOk);
+  };
+  store(first_key, first);
+  store(second_key, second);
+
+  PinnedPullPeer peer;
+  ASSERT_TRUE(peer.Open(node, 1, false, kMaxMsg,
+                        rdma::kDevFrameRequestFusedPullRelease));
+  ASSERT_TRUE(peer.fused);
+  rdma::DynamicPullReady old;
+  ASSERT_TRUE(peer.Prepare(first_key, 0, first.size(), &old));
+  std::string out;
+  ASSERT_TRUE(peer.Read(old, &out));
+  EXPECT_EQ(out, first);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 1u);
+  EXPECT_EQ(node.RangeDirectCalls(second_key), 0u);
+
+  // Another negotiated QP cannot spend this QP's slot/generation, even when
+  // their numeric generations coincide. kind=0 performs no new lookup.
+  PinnedPullPeer other;
+  ASSERT_TRUE(other.Open(node, 1, false, kMaxMsg,
+                         rdma::kDevFrameRequestFusedPullRelease));
+  rdma::FusedPullPrepareResponse response;
+  ASSERT_TRUE(other.PrepareFused(second_key, 0, second.size(), old, &response));
+  EXPECT_EQ(peer.last_fused_response_bytes, 0u);
+  EXPECT_EQ(other.last_fused_response_bytes,
+            rdma::kFusedPullPrepareResponseBytes);
+  EXPECT_EQ(response.release_result, rdma::FusedPullReleaseResult::kRejected);
+  EXPECT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kNotExecuted);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 1u);
+
+  auto ahead = old;
+  ++ahead.slot_generation;
+  ASSERT_TRUE(peer.PrepareFused(second_key, 0, second.size(), ahead, &response));
+  EXPECT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kNotExecuted);
+  EXPECT_EQ(node.RangeDirectCalls(second_key), 0u);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 1u);
+
+  ASSERT_TRUE(peer.PrepareFused(second_key, 0, second.size(), old, &response));
+  EXPECT_EQ(peer.last_fused_response_bytes,
+            rdma::kFusedPullPrepareReadyResponseBytes);
+  ASSERT_EQ(response.release_result, rdma::FusedPullReleaseResult::kAccepted);
+  ASSERT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kReady);
+  EXPECT_EQ(response.prepare_status, Status::kOk);
+  EXPECT_EQ(response.previous_generation, old.slot_generation);
+  EXPECT_NE(response.ready.slot_generation, old.slot_generation);
+  EXPECT_EQ(response.ready.value_len, second.size());
+  const rdma::DynamicPullReady current = response.ready;
+  ::testing::Test::RecordProperty("fused_ready_response_bytes", peer.last_fused_response_bytes);
+  ::testing::Test::RecordProperty("previous_slot_generation", old.slot_generation);
+  ::testing::Test::RecordProperty("current_slot_generation", current.slot_generation);
+  ::testing::Test::RecordProperty("first_payload_fnv1a64", FusedTestFnv1a64(first));
+  ::testing::Test::RecordProperty("second_payload_fnv1a64", FusedTestFnv1a64(second));
+  std::cout << "TRN14_MR_FUSED uring=" << use_uring
+            << " response_bytes=" << peer.last_fused_response_bytes
+            << " previous_generation=" << old.slot_generation
+            << " current_generation=" << current.slot_generation
+            << " first_fnv1a64=" << FusedTestFnv1a64(first)
+            << " second_fnv1a64=" << FusedTestFnv1a64(second) << '\n';
+  ASSERT_TRUE(peer.Read(current, &out));
+  EXPECT_EQ(out, second);
+  EXPECT_EQ(node.RangeDirectCalls(second_key), 1u);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 1u);
+
+  // Replaying the consumed old generation is rejected without another lookup.
+  const size_t lookups = node.RangeDirectCalls(missing);
+  ASSERT_TRUE(peer.PrepareFused(missing, 0, second.size(), old, &response));
+  EXPECT_EQ(peer.last_fused_response_bytes,
+            rdma::kFusedPullPrepareResponseBytes);
+  EXPECT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kNotExecuted);
+  EXPECT_EQ(node.RangeDirectCalls(missing), lookups);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 1u);
+
+  ASSERT_TRUE(peer.PrepareFused(missing, 0, second.size(), current, &response));
+  EXPECT_EQ(response.release_result, rdma::FusedPullReleaseResult::kAccepted);
+  EXPECT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kStatusOnly);
+  EXPECT_EQ(response.prepare_status, Status::kNotFound);
+  EXPECT_EQ(response.value_len, 0u);
+  EXPECT_EQ(RdmaServerTestPeer::DynamicGetActive(*node.rsrv), 0u);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 0u);
+  std::cout << "TRN14_MR_MISS uring=" << use_uring
+            << " response_bytes=" << peer.last_fused_response_bytes
+            << " accepted_generation=" << current.slot_generation
+            << " prepare_status=" << static_cast<int>(response.prepare_status)
+            << " active_mr=" << rdma::RcEndpoint::LeaseReadMrActive() << '\n';
+
+  // Cold PPR2 and final standalone RELEASE retain their legacy frames after
+  // the compound sequence; there is no implicit pending cleanup in the client.
+  rdma::DynamicPullReady final_window;
+  ASSERT_TRUE(peer.Prepare(first_key, 17, first.size() - 17, &final_window));
+  ASSERT_TRUE(peer.Read(final_window, &out));
+  EXPECT_EQ(out, first.substr(17));
+  ASSERT_TRUE(peer.Release(first_key, final_window));
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 0u);
+  EXPECT_EQ(node.rsrv->CompletionErrors(), 0u);
+  if (use_uring) {
+    EXPECT_EQ(node.rsrv->UringInitFallbacks(), 0u);
+    EXPECT_GT(node.rsrv->UringRepliesPosted(), replies_before);
+  }
+}
+
+void ExerciseFusedStoppedOrdinaryReply(bool use_uring) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+#ifndef DFKV_WITH_URING
+  if (use_uring) GTEST_SKIP() << "io_uring not compiled";
+#endif
+  ScopedEnv uring("DFKV_SERVER_URING", use_uring ? "1" : "0");
+  ScopedEnv ram_off("DFKV_RAM_TIER", "0");
+  std::mutex mu;
+  std::condition_variable cv;
+  bool stopped = false;
+  struct EnableAtStart {
+    std::function<void(RdmaServer&)> saved = RdmaNode::before_start;
+    std::mutex* mu;
+    std::condition_variable* cv;
+    bool* stopped;
+    EnableAtStart(std::mutex* m, std::condition_variable* c, bool* s)
+        : mu(m), cv(c), stopped(s) {
+      RdmaNode::before_start = [&](RdmaServer& server) {
+        RdmaServerTestPeer::EnableFusedPullRelease(server);
+        RdmaServerTestPeer::SetAfterStopped(server, [this] {
+          std::lock_guard<std::mutex> lock(*mu);
+          *stopped = true;
+          cv->notify_all();
+        });
+      };
+    }
+    ~EnableAtStart() { RdmaNode::before_start = saved; }
+  } enable(&mu, &cv, &stopped);
+  RdmaNode node(use_uring ? "fused-stop-mr-uring" : "fused-stop-mr-sync",
+                kMaxMsg, false, /*prepare_reads=*/use_uring);
+  ASSERT_EQ(node.rsrv->UseUringPath(), use_uring);
+  const BlockKey key = ToBlockKey(SelfHdr(), "fused-stop-mr-key");
+  const BlockKey missing = ToBlockKey(SelfHdr(), "fused-stop-mr-missing");
+  const std::string value = PatternValue(100003, 173);
+  std::string out;
+  size_t value_len = 0;
+  ASSERT_EQ(node.srv->ProcessRequestForKey(
+                static_cast<uint8_t>(WireOp::kCache), key, 0, 0, value.data(),
+                value.size(), &out, &value_len), Status::kOk);
+  PinnedPullPeer peer;
+  ASSERT_TRUE(peer.Open(node, 1, false, kMaxMsg,
+                        rdma::kDevFrameRequestFusedPullRelease));
+  rdma::DynamicPullReady old;
+  ASSERT_TRUE(peer.Prepare(key, 0, value.size(), &old));
+  ASSERT_TRUE(peer.Read(old, &out));
+  EXPECT_EQ(out, value);
+  const uint64_t replies_before = node.rsrv->UringRepliesPosted();
+  auto stopping = std::async(std::launch::async, [&] { node.rsrv->Stop(); });
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10),
+                            [&] { return stopped; }));
+  }
+  rdma::FusedPullPrepareResponse response;
+  ASSERT_TRUE(peer.PrepareFused(missing, 0, 1, old, &response));
+  EXPECT_EQ(response.release_result, rdma::FusedPullReleaseResult::kAccepted);
+  EXPECT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kStatusOnly);
+  EXPECT_EQ(response.prepare_status, Status::kNotFound);
+  stopping.get();
+  EXPECT_EQ(node.rsrv->ActiveConns(), 0u);
+  EXPECT_EQ(RdmaServerTestPeer::DynamicGetActive(*node.rsrv), 0u);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 0u);
+  if (use_uring) {
+    EXPECT_EQ(node.rsrv->UringInitFallbacks(), 0u);
+    EXPECT_GT(node.rsrv->UringRepliesPosted(), replies_before);
+  }
+  std::cout << "TRN14_MR_STOPPED_REPLY_DRAINED uring=" << use_uring
+            << " response_bytes=" << peer.last_fused_response_bytes
+            << " previous_generation=" << old.slot_generation
+            << " prepare_status=1 active_conns=0\n";
+}
+
+TEST(RdmaFusedServer, StoppedOrdinaryMrReplyDrainsSendSync) {
+  ExerciseFusedStoppedOrdinaryReply(false);
+}
+TEST(RdmaFusedServer, StoppedOrdinaryMrReplyDrainsSendUring) {
+  ExerciseFusedStoppedOrdinaryReply(true);
+}
+
+TEST(RdmaFusedServer, OrdinaryMrColdFusedMissDuplicateAndFinalSync) {
+  ExerciseFusedOrdinaryMr(false);
+}
+TEST(RdmaFusedServer, OrdinaryMrColdFusedMissDuplicateAndFinalUring) {
+  ExerciseFusedOrdinaryMr(true);
+}
+
+void ExerciseFusedCacheFullAndInvalid(bool use_uring) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+#ifndef DFKV_WITH_URING
+  if (use_uring) GTEST_SKIP() << "io_uring not compiled";
+#endif
+  constexpr size_t kBig = 24u << 20;
+  ScopedEnv uring("DFKV_SERVER_URING", use_uring ? "1" : "0");
+  ScopedEnv ram_off("DFKV_RAM_TIER", "0");
+  ScopedEnv pool("DFKV_RDMA_RECV_SEGMENT_SIZE",
+                 std::to_string(uint64_t{80} << 20).c_str());
+  struct EnableAtStart {
+    std::function<void(RdmaServer&)> saved = RdmaNode::before_start;
+    EnableAtStart() {
+      RdmaNode::before_start = [](RdmaServer& server) {
+        RdmaServerTestPeer::EnableFusedPullRelease(server);
+      };
+    }
+    ~EnableAtStart() { RdmaNode::before_start = saved; }
+  } enable;
+  RdmaNode node(use_uring ? "fused-capacity-uring" : "fused-capacity-sync",
+                kBig, false, /*prepare_reads=*/use_uring);
+  ASSERT_EQ(node.rsrv->UseUringPath(), use_uring);
+  const uint64_t replies_before = node.rsrv->UringRepliesPosted();
+  const BlockKey small_key = ToBlockKey(SelfHdr(), "fused-cap-small");
+  const BlockKey big_key = ToBlockKey(SelfHdr(), "fused-cap-big");
+  const std::string small = PatternValue(65537, 241);
+  const std::string big = PatternValue(kBig, 251);
+  auto store = [&](const BlockKey& key, const std::string& value) {
+    std::string out;
+    size_t value_len = 0;
+    ASSERT_EQ(node.srv->ProcessRequestForKey(
+                  static_cast<uint8_t>(WireOp::kCache), key, 0, 0,
+                  value.data(), value.size(), &out, &value_len), Status::kOk);
+  };
+  store(small_key, small);
+  store(big_key, big);
+  PinnedPullPeer peer;
+  ASSERT_TRUE(peer.Open(node, 1, false, kBig,
+                        rdma::kDevFrameRequestFusedPullRelease));
+  rdma::DynamicPullReady old;
+  ASSERT_TRUE(peer.Prepare(small_key, 0, small.size(), &old));
+  PinnedPullPeer holder;
+  ASSERT_TRUE(holder.Open(node, 1, false, kBig,
+                          rdma::kDevFrameRequestFusedPullRelease));
+  rdma::DynamicPullReady held_big;
+  ASSERT_TRUE(holder.Prepare(big_key, 0, big.size(), &held_big));
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 2u);
+
+  // 2*24MiB resident receive windows + the holder's 24MiB staging lease
+  // leave less than 24MiB of the 80MiB hard pool. Releasing the tiny previous
+  // grant cannot fabricate room, and the accepted previous release stays done.
+  rdma::FusedPullPrepareResponse response;
+  ASSERT_TRUE(peer.PrepareFused(big_key, 0, big.size(), old, &response));
+  EXPECT_EQ(response.release_result, rdma::FusedPullReleaseResult::kAccepted);
+  EXPECT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kStatusOnly);
+  EXPECT_EQ(response.prepare_status, Status::kCacheFull);
+  EXPECT_EQ(RdmaServerTestPeer::DynamicGetActive(*node.rsrv), 1u);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 1u);
+  ASSERT_TRUE(holder.Release(big_key, held_big));
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 0u);
+
+  // The same QP can issue a fresh cold request after kind=1, then a separate
+  // current-invalid result also retires its previous grant without rollback.
+  rdma::DynamicPullReady recovered;
+  ASSERT_TRUE(peer.Prepare(big_key, 0, big.size(), &recovered));
+  ASSERT_TRUE(peer.Release(big_key, recovered));
+  rdma::DynamicPullReady before_invalid;
+  ASSERT_TRUE(peer.Prepare(small_key, 0, small.size(), &before_invalid));
+  ASSERT_TRUE(peer.PrepareFused(small_key, small.size() + 1, 1,
+                                before_invalid, &response));
+  EXPECT_EQ(response.release_result, rdma::FusedPullReleaseResult::kAccepted);
+  EXPECT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kStatusOnly);
+  EXPECT_EQ(response.prepare_status, Status::kInvalid);
+  EXPECT_EQ(RdmaServerTestPeer::DynamicGetActive(*node.rsrv), 0u);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 0u);
+  rdma::DynamicPullReady before_io_error;
+  ASSERT_TRUE(peer.Prepare(small_key, 0, small.size(), &before_io_error));
+  node.range_error_key = small_key;
+  node.range_error = Status::kIOError;
+  ASSERT_TRUE(peer.PrepareFused(small_key, 0, 1, before_io_error, &response));
+  node.range_error = Status::kOk;
+  node.range_error_key = BlockKey{};
+  EXPECT_EQ(response.release_result, rdma::FusedPullReleaseResult::kAccepted);
+  EXPECT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kStatusOnly);
+  EXPECT_EQ(response.prepare_status, Status::kIOError);
+  EXPECT_EQ(RdmaServerTestPeer::DynamicGetActive(*node.rsrv), 0u);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 0u);
+  std::cout << "TRN14_MR_INDEPENDENT_STATUSES uring=" << use_uring
+            << " cache_full=" << static_cast<int>(Status::kCacheFull)
+            << " invalid=" << static_cast<int>(Status::kInvalid)
+            << " io_error=" << static_cast<int>(response.prepare_status)
+            << " active_mr=" << rdma::RcEndpoint::LeaseReadMrActive() << '\n';
+  if (use_uring) {
+    EXPECT_EQ(node.rsrv->UringInitFallbacks(), 0u);
+    EXPECT_GT(node.rsrv->UringRepliesPosted(), replies_before);
+  }
+}
+
+TEST(RdmaFusedServer, AcceptedReleaseCacheFullAndInvalidRemainIndependentSync) {
+  ExerciseFusedCacheFullAndInvalid(false);
+}
+TEST(RdmaFusedServer, AcceptedReleaseCacheFullAndInvalidRemainIndependentUring) {
+  ExerciseFusedCacheFullAndInvalid(true);
 }
 
 // The log engine's read check on the pinned PULL path (RdmaServer::Serve,
@@ -13802,24 +14239,433 @@ struct SmallRamTier {
 bool PrepareWindowed(RdmaNode& node, PinnedPullPeer& peer, const BlockKey& key,
                      size_t offset, size_t length,
                      rdma::DynamicPullReady* ready) {
+  auto diagnostics = [&] {
+    std::cout << "TRN14_MW_PREPARE_DIAG key=" << key.Filename()
+              << " range_calls=" << node.RangeDirectCalls(key)
+              << " uring_reads=" << node.rsrv->UringReads()
+              << " uring_replies=" << node.rsrv->UringRepliesPosted()
+              << " binds=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total")
+              << " fallback_grants=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_fallback_grants_total")
+              << " quarantine_fallbacks=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_quarantine_fallbacks_total")
+              << " region_registrations=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_region_registrations_total")
+              << " region_failures=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_region_register_failures_total")
+              << " pinned_served=" << CounterVal(node.rsrv->MetricsText(), "dfkv_rdma_pull_zerocopy_served_total")
+              << " pinned_register_failures=" << CounterVal(node.rsrv->MetricsText(), "dfkv_rdma_pull_zerocopy_register_failures_total")
+              << " exact_mr=" << rdma::RcEndpoint::LeaseReadMrActive() << '\n';
+  };
   const auto until =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
   while (std::chrono::steady_clock::now() < until) {
     const long binds =
         MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total");
     if (!peer.Prepare(key, offset, length, ready)) {
+      diagnostics();
       ADD_FAILURE() << "the PREPARE failed";
       return false;
     }
     if (MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total") > binds)
       return true;
     if (!peer.Release(key, *ready)) {
+      diagnostics();
       ADD_FAILURE() << "the RELEASE failed";
       return false;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
+  diagnostics();
   return false;
+}
+
+// Withholds an actually polled LOCAL_INV completion, rather than delaying a
+// fake clock or pretending a posted WR completed. Replay returns that exact WC.
+struct HeldInvalidateCqe {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<ibv_wc> held;
+  ibv_wc completed{};
+  bool have_completed = false;
+  bool replay_now = false;
+  size_t injected_duplicates = 0;
+  bool capture = false;
+  bool release_all = false;
+  bool fail_next = false;
+  bool duplicate_once = false;
+  size_t observed = 0;
+  void Filter(ibv_wc* batch, int* count, size_t capacity) {
+    std::lock_guard<std::mutex> lock(mu);
+    int output = 0;
+    for (int i = 0; i < *count; ++i) {
+      if (batch[i].status == IBV_WC_SUCCESS &&
+          batch[i].opcode == IBV_WC_LOCAL_INV) {
+        ++observed;
+        if (fail_next) {
+          // Rewrite only the status of a completion really returned by verbs;
+          // the server still owns all failure handling and endpoint teardown.
+          fail_next = false;
+          batch[i].status = IBV_WC_GENERAL_ERR;
+        } else if (capture) {
+          held.push_back(batch[i]);
+          continue;
+        }
+      }
+      batch[output++] = batch[i];
+    }
+    while (release_all && !held.empty() &&
+           static_cast<size_t>(output) < capacity) {
+      const ibv_wc completed = held.front();
+      held.pop_front();
+      batch[output++] = completed;
+      if (duplicate_once) {
+        duplicate_once = false;
+        this->completed = completed;
+        have_completed = true;
+      }
+    }
+    if (replay_now && have_completed &&
+        static_cast<size_t>(output) < capacity) {
+      batch[output++] = completed;
+      replay_now = false;
+      ++injected_duplicates;
+    }
+    *count = output;
+    cv.notify_all();
+  }
+  bool WaitHeld() {
+    std::unique_lock<std::mutex> lock(mu);
+    return cv.wait_for(lock, std::chrono::seconds(10),
+                       [&] { return !held.empty(); });
+  }
+  void Release() {
+    std::lock_guard<std::mutex> lock(mu);
+    capture = false;
+    release_all = true;
+    cv.notify_all();
+  }
+  void ReplayDuplicate() {
+    std::lock_guard<std::mutex> lock(mu);
+    replay_now = true;
+    cv.notify_all();
+  }
+  bool WaitDuplicateInjected() {
+    std::unique_lock<std::mutex> lock(mu);
+    return cv.wait_for(lock, std::chrono::seconds(10),
+                       [&] { return injected_duplicates == 1; });
+  }
+};
+
+void ExerciseFusedMemoryWindow(bool use_uring, bool refuse_current,
+                               bool fail_cqe = false, bool fail_post = false,
+                               bool duplicate_cqe = false) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+#ifndef DFKV_WITH_URING
+  if (use_uring) GTEST_SKIP() << "io_uring not compiled";
+#endif
+  ScopedEnv mw("DFKV_RDMA_SERVER_MW", "1");
+  // Keep small fixture ranges retained across explicit accounting checkpoints;
+  // this strengthens quarantine ownership and never substitutes for CQE waits.
+  ScopedEnv quarantine_ms("DFKV_RDMA_SERVER_MW_QUARANTINE_MS", "1000");
+  ScopedEnv quarantine_max_ms("DFKV_RDMA_SERVER_MW_QUARANTINE_MAX_MS", "1000");
+  ScopedEnv uring("DFKV_SERVER_URING", use_uring ? "1" : "0");
+  SmallRamTier ram_env;
+  HeldInvalidateCqe invalidate;
+  MwEvents events;
+  auto post_failure_armed = std::make_shared<std::atomic<bool>>(false);
+  std::mutex stop_mu;
+  std::condition_variable stop_cv;
+  bool stopped = false;
+  BeforeStart fused([&](RdmaServer& server) {
+    RdmaServerTestPeer::EnableFusedPullRelease(server);
+    RdmaServerTestPeer::SetMwEvents(
+        server, [&](const char* name, const void* at) { events.Note(name, at); });
+    RdmaServerTestPeer::SetAfterStopped(server, [&] {
+      std::lock_guard<std::mutex> lock(stop_mu);
+      stopped = true;
+      stop_cv.notify_all();
+    });
+    RdmaServerTestPeer::SetLocalInvalidatePost(
+        server, [post_failure_armed](uint32_t, uint64_t wr_id, bool signaled) {
+          constexpr uint64_t kFusedTag =
+              (uint64_t{1} << 63) | (uint64_t{1} << 62) |
+              (uint64_t{1} << 61);
+          return !post_failure_armed->load(std::memory_order_acquire) ||
+                 (wr_id & kFusedTag) != kFusedTag || !signaled;
+        });
+  });
+  RdmaNode node(use_uring ? "fused-mw-uring" : "fused-mw-sync", kMaxMsg,
+                false, /*prepare_reads=*/use_uring,
+                {}, [&](ibv_wc* batch, int* count, size_t capacity) {
+                  invalidate.Filter(batch, count, capacity);
+                });
+  struct ReleaseInvalidate {
+    HeldInvalidateCqe& state;
+    ~ReleaseInvalidate() { state.Release(); }
+  } unblock{invalidate};
+  if (MwMode(*node.rsrv) != 1) GTEST_SKIP() << kNoWindows;
+  ASSERT_EQ(node.rsrv->UseUringPath(), use_uring);
+  const uint64_t uring_replies_before = node.rsrv->UringRepliesPosted();
+  auto verify_serve_path = [&] {
+    if (!use_uring) return;
+    EXPECT_EQ(node.rsrv->UringInitFallbacks(), 0u);
+    EXPECT_GT(node.rsrv->UringRepliesPosted(), uring_replies_before);
+  };
+  const BlockKey first_key = ToBlockKey(SelfHdr(), "fused-mw-first");
+  const BlockKey second_key = ToBlockKey(SelfHdr(), "fused-mw-second");
+  const std::string first = PatternValue(100003, 207);
+  const std::string second = PatternValue(120007, 231);
+  ASSERT_TRUE(KvNodeServerTestPeer::Promote(*node.srv, first_key, first));
+  ASSERT_TRUE(KvNodeServerTestPeer::Promote(*node.srv, second_key, second));
+  PinnedPullPeer peer;
+  ASSERT_TRUE(peer.Open(node, 1, false, kMaxMsg,
+                        rdma::kDevFrameRequestFusedPullRelease));
+  ASSERT_TRUE(peer.fused);
+  rdma::DynamicPullReady old;
+  std::string out;
+  // Exercise both independent RAM extents before fusion. In particular the
+  // current key must be proven bindable, not silently become an exact-MR
+  // fallback while its asynchronous window-region registration is unfinished.
+  ASSERT_TRUE(PrepareWindowed(node, peer, first_key, 0, first.size(), &old));
+  ASSERT_TRUE(peer.Read(old, &out));
+  EXPECT_EQ(out, first);
+  ASSERT_TRUE(peer.Release(first_key, old));
+  rdma::DynamicPullReady warm_second;
+  ASSERT_TRUE(PrepareWindowed(node, peer, second_key, 0, second.size(),
+                             &warm_second));
+  ASSERT_TRUE(peer.Read(warm_second, &out));
+  EXPECT_EQ(out, second);
+  ASSERT_TRUE(peer.Release(second_key, warm_second));
+  ASSERT_TRUE(PrepareWindowed(node, peer, first_key, 0, first.size(), &old));
+  ASSERT_TRUE(peer.Read(old, &out));
+  EXPECT_EQ(out, first);
+  // Warm-up grants may already be quarantined; release only those completed
+  // generations so byte deltas below name just the transactions under test.
+  RdmaServerTestPeer::MwReleaseQuarantine(node.rsrv.get());
+  EXPECT_EQ(RdmaServerTestPeer::MwQuarantinedBytes(*node.rsrv), 0u);
+  const long binds = MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total");
+  const long quarantined =
+      MwCounter(*node.rsrv, "dfkv_rdma_server_mw_quarantined_total");
+  const uint64_t old_reserved_bytes =
+      RdmaServerTestPeer::MwReservedBytes(*node.rsrv);
+  const auto history_before_fused = events.For(reinterpret_cast<const void*>(old.address));
+  const size_t old_invalidation_events_before = std::count_if(
+      history_before_fused.begin(), history_before_fused.end(),
+      [](const auto& event) { return event.name == "invalidated"; });
+  if (fail_cqe || fail_post) {
+    if (fail_post) {
+      post_failure_armed->store(true, std::memory_order_release);
+    } else {
+      std::lock_guard<std::mutex> lock(invalidate.mu);
+      invalidate.fail_next = true;
+    }
+    rdma::FusedPullPrepareResponse rejected;
+    EXPECT_FALSE(peer.PrepareFused(second_key, 0, second.size(), old, &rejected));
+    EXPECT_EQ(peer.last_fused_response_bytes, 0u);
+    EXPECT_EQ(MwCounter(*node.rsrv,
+                        "dfkv_rdma_server_mw_invalidation_failures_total"), 1);
+    EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total"), binds);
+    EXPECT_EQ(node.rsrv->CompletionErrors(), fail_cqe ? 1u : 0u);
+    std::cout << "TRN14_MW_POST_OR_CQE_FAILED uring=" << use_uring
+              << " fail_post=" << fail_post << " fail_cqe=" << fail_cqe
+              << " response_bytes=" << peer.last_fused_response_bytes
+              << " completion_errors=" << node.rsrv->CompletionErrors()
+              << " new_binds="
+              << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total")
+              << '\n';
+    verify_serve_path();
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(invalidate.mu);
+    invalidate.capture = true;
+  }
+  rdma::FusedPullPrepareResponse response;
+  auto fused_result = std::async(std::launch::async, [&] {
+    return peer.PrepareFused(second_key, 0, second.size(), old, &response);
+  });
+  ASSERT_TRUE(invalidate.WaitHeld());
+  {
+    std::lock_guard<std::mutex> lock(invalidate.mu);
+    ::testing::Test::RecordProperty("held_local_invalidate_wr_id",
+                   static_cast<uint64_t>(invalidate.held.front().wr_id));
+    std::cout << "TRN14_MW_CQE_HELD uring=" << use_uring
+              << " stop=" << refuse_current
+              << " wr_id=" << invalidate.held.front().wr_id
+              << " observed=" << invalidate.observed << '\n';
+  }
+  // No CQE means no retirement, current lookup/bind, or compound reply.
+  EXPECT_EQ(fused_result.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+  EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total"), binds);
+  EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_quarantined_total"),
+            quarantined);
+  std::future<void> stopped_future;
+  if (refuse_current) {
+    stopped_future = std::async(std::launch::async, [&] { node.rsrv->Stop(); });
+    std::unique_lock<std::mutex> lock(stop_mu);
+    ASSERT_TRUE(stop_cv.wait_for(lock, std::chrono::seconds(10),
+                                 [&] { return stopped; }));
+    std::cout << "TRN14_MW_STOP_BEFORE_CQE uring=" << use_uring
+              << " running=false invalidate_held=1\n";
+  }
+  if (duplicate_cqe) {
+    std::lock_guard<std::mutex> lock(invalidate.mu);
+    invalidate.duplicate_once = true;
+  }
+  invalidate.Release();
+  ASSERT_EQ(fused_result.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready);
+  const bool fused_received = fused_result.get();
+  if (duplicate_cqe) {
+    ASSERT_TRUE(fused_received);
+    ASSERT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kReady);
+    const rdma::DynamicPullReady current = response.ready;
+    EXPECT_EQ(current.slot_generation, old.slot_generation + 1);
+    EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total"),
+              binds + 1);
+    EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_quarantined_total"),
+              quarantined + 1);
+    EXPECT_EQ(RdmaServerTestPeer::MwQuarantinedBytes(*node.rsrv),
+              old_reserved_bytes);
+    const uint64_t both_reserved_bytes =
+        RdmaServerTestPeer::MwReservedBytes(*node.rsrv);
+    EXPECT_GT(both_reserved_bytes, 0u);
+    ASSERT_TRUE(peer.Read(current, &out));
+    EXPECT_EQ(out, second);
+    invalidate.ReplayDuplicate();
+    ASSERT_TRUE(invalidate.WaitDuplicateInjected());
+    const auto until = std::chrono::steady_clock::now() +
+                       std::chrono::seconds(10);
+    while (node.rsrv->ActiveConns() != 0 &&
+           std::chrono::steady_clock::now() < until)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_EQ(node.rsrv->ActiveConns(), 0u);
+    EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_quarantined_total"),
+              quarantined + 2);
+    EXPECT_EQ(RdmaServerTestPeer::MwQuarantinedBytes(*node.rsrv),
+              old_reserved_bytes + both_reserved_bytes);
+    EXPECT_EQ(RdmaServerTestPeer::MwReservedBytes(*node.rsrv), 0u);
+    const auto old_events = events.For(reinterpret_cast<const void*>(old.address));
+    EXPECT_EQ(std::count_if(old_events.begin(), old_events.end(),
+                            [](const auto& event) {
+                              return event.name == "invalidated";
+                            }), old_invalidation_events_before + 1);
+    EXPECT_EQ(RdmaServerTestPeer::DynamicGetActive(*node.rsrv), 0u);
+    // A fresh negotiated QP can cold-read and legacy-release safely afterward.
+    PinnedPullPeer later;
+    ASSERT_TRUE(later.Open(node, 1, false, kMaxMsg,
+                           rdma::kDevFrameRequestFusedPullRelease));
+    rdma::DynamicPullReady next;
+    ASSERT_TRUE(later.Prepare(second_key, 0, second.size(), &next));
+    ASSERT_TRUE(later.Read(next, &out));
+    EXPECT_EQ(out, second);
+    const uint64_t all_reserved_bytes =
+        RdmaServerTestPeer::MwReservedBytes(*node.rsrv);
+    EXPECT_GT(all_reserved_bytes, 0u);
+    const size_t third_events_before = events.For(reinterpret_cast<const void*>(next.address)).size();
+    ASSERT_TRUE(later.Release(second_key, next));
+    // Legacy READY ACK receipt precedes server SEND-CQE retirement. Observe the
+    // exact third range's quarantine transition before asserting its bytes.
+    auto third_retired = [&] {
+      const auto history = events.For(reinterpret_cast<const void*>(next.address));
+      return history.size() > third_events_before &&
+             history.back().name == "quarantined";
+    };
+    const auto third_deadline = std::chrono::steady_clock::now() +
+                                std::chrono::seconds(10);
+    while (!third_retired() && std::chrono::steady_clock::now() < third_deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(third_retired());
+    EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_quarantined_total"),
+              quarantined + 3);
+    EXPECT_EQ(RdmaServerTestPeer::DynamicGetActive(*node.rsrv), 0u);
+    EXPECT_EQ(RdmaServerTestPeer::MwQuarantinedBytes(*node.rsrv),
+              old_reserved_bytes + both_reserved_bytes + all_reserved_bytes);
+    EXPECT_EQ(RdmaServerTestPeer::MwReservedBytes(*node.rsrv), 0u);
+    node.rsrv->Quiesce();  // joins connections and releases all quarantines
+    EXPECT_EQ(RdmaServerTestPeer::MwQuarantinedBytes(*node.rsrv), 0u);
+    EXPECT_EQ(RdmaServerTestPeer::MwReservedBytes(*node.rsrv), 0u);
+    std::cout << "TRN14_MW_DUPLICATE_AFTER_VALID_REPLY uring=" << use_uring
+              << " response_bytes=" << peer.last_fused_response_bytes
+              << " old_generation=" << old.slot_generation
+              << " new_generation=" << current.slot_generation
+              << " duplicate_injected=1 old_invalidation_events=1\n";
+    verify_serve_path();
+    return;
+  }
+  ASSERT_TRUE(fused_received);
+  EXPECT_EQ(response.release_result, rdma::FusedPullReleaseResult::kAccepted);
+  std::cout << "TRN14_MW_CQE_RELEASED uring=" << use_uring
+            << " stop=" << refuse_current
+            << " response_bytes=" << peer.last_fused_response_bytes
+            << " previous_generation=" << old.slot_generation
+            << " prepare_kind=" << static_cast<int>(response.prepare_kind)
+            << " prepare_status=" << static_cast<int>(response.prepare_status)
+            << " quarantined_total="
+            << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_quarantined_total")
+            << " current_exact_mr=" << rdma::RcEndpoint::LeaseReadMrActive()
+            << " fallback_grants="
+            << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_fallback_grants_total")
+            << " quarantine_fallbacks="
+            << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_quarantine_fallbacks_total")
+            << '\n';
+  if (refuse_current) {
+    EXPECT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kStatusOnly);
+    EXPECT_EQ(response.prepare_status, Status::kNotFound);
+    EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total"), binds);
+    EXPECT_EQ(RdmaServerTestPeer::DynamicGetActive(*node.rsrv), 0u);
+    stopped_future.get();
+    EXPECT_EQ(node.rsrv->ActiveConns(), 0u);
+  } else {
+    ASSERT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kReady);
+    const rdma::DynamicPullReady current = response.ready;
+    EXPECT_EQ(current.slot_generation, old.slot_generation + 1);
+    EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total"),
+              binds + 1);
+    ASSERT_TRUE(peer.Read(current, &out));
+    EXPECT_EQ(out, second);
+    ASSERT_TRUE(peer.Release(second_key, current));
+    // The retired old rkey cannot read into a live destination after fusion.
+    std::fill(out.begin(), out.end(), static_cast<char>(0x5a));
+    EXPECT_FALSE(peer.Read(old, &out));
+    EXPECT_EQ(out, std::string(out.size(), static_cast<char>(0x5a)));
+  }
+  EXPECT_GE(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_quarantined_total"),
+            quarantined + 1);
+  verify_serve_path();
+}
+
+TEST(RdmaServerMw, FusedReleaseWaitsInvalidateCqeBeforeReadySync) {
+  ExerciseFusedMemoryWindow(false, false);
+}
+TEST(RdmaServerMw, FusedReleaseWaitsInvalidateCqeBeforeReadyUring) {
+  ExerciseFusedMemoryWindow(true, false);
+}
+TEST(RdmaServerMw, FusedReleaseCqeFailureClosesWithoutReplySync) {
+  ExerciseFusedMemoryWindow(false, false, /*fail_cqe=*/true);
+}
+TEST(RdmaServerMw, FusedReleaseCqeFailureClosesWithoutReplyUring) {
+  ExerciseFusedMemoryWindow(true, false, /*fail_cqe=*/true);
+}
+TEST(RdmaServerMw, FusedReleasePostFailureClosesWithoutReplySync) {
+  ExerciseFusedMemoryWindow(false, false, /*fail_cqe=*/false,
+                            /*fail_post=*/true);
+}
+TEST(RdmaServerMw, FusedReleasePostFailureClosesWithoutReplyUring) {
+  ExerciseFusedMemoryWindow(true, false, /*fail_cqe=*/false,
+                            /*fail_post=*/true);
+}
+TEST(RdmaServerMw, FusedReleaseDuplicateCqeCannotRetireTwiceSync) {
+  ExerciseFusedMemoryWindow(false, false, /*fail_cqe=*/false,
+                            /*fail_post=*/false, /*duplicate_cqe=*/true);
+}
+TEST(RdmaServerMw, FusedReleaseDuplicateCqeCannotRetireTwiceUring) {
+  ExerciseFusedMemoryWindow(true, false, /*fail_cqe=*/false,
+                            /*fail_post=*/false, /*duplicate_cqe=*/true);
+}
+TEST(RdmaServerMw, StopDrainsAcceptedFusedReleaseThenRefusesLookupSync) {
+  ExerciseFusedMemoryWindow(false, true);
+}
+TEST(RdmaServerMw, StopDrainsAcceptedFusedReleaseThenRefusesLookupUring) {
+  ExerciseFusedMemoryWindow(true, true);
 }
 
 }  // namespace
