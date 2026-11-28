@@ -79,6 +79,9 @@ int RaftNode::init(const RaftNodeOptions& options) {
     }
     node_options.fsm = options.fsm;
     node_options.node_owns_fsm = false;
+    // The S2 checkpoint file hasher has a 1 MiB stack buffer. Run user
+    // callbacks on pthread stacks instead of braft's smaller bthread stacks.
+    node_options.usercode_in_pthread = true;
     node_options.election_timeout_ms = options.election_timeout_ms;
     node_options.catchup_timeout_ms = options.catchup_timeout_ms;
     node_options.snapshot_interval_s = options.snapshot_interval_s;
