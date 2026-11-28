@@ -510,6 +510,10 @@ class RdmaServer {
   // "quarantined", "released", with the range's address).
   std::function<bool(size_t rail, char* base)> mw_register_for_test_;
   std::function<void(const char* event, const void* at)> mw_event_for_test_;
+  // A false return injects a post failure on a real QP before the corresponding
+  // verbs call; empty in production. The reply path must still fail closed.
+  std::function<bool(uint32_t rkey, uint64_t wr_id, bool signaled)>
+      post_local_invalidate_for_test_;
   // One anchor per resolved rail holds a lifetime shared device reference and
   // registers the initial receive chunk on that rail's PD.
   // Later chunks register lazily on the rail of the connection that leases
@@ -556,6 +560,10 @@ class RdmaServer {
   // Every rail's device accepts kV2ReadDepth READs in flight per QP: the
   // probe advertises kV2ProbeCapReadDepth and askers get the readiness ack.
   bool read_depth_offered_ = false;
+  // PR-B private experimental gate. Production and legacy test defaults never
+  // advertise or acknowledge fused PPR2; a native fixture opts in before Start
+  // through RdmaServerTestPeer. Public configuration arrives separately in PR-D.
+  bool fused_pull_release_offered_ = false;
 #ifdef DFKV_WITH_URING
   // Externally owned backend seam for deterministic queue/completion tests.
   // Production leaves this empty and UringReader selects liburing directly.
@@ -569,6 +577,8 @@ class RdmaServer {
   std::function<void()> before_endpoint_teardown_for_test_;
   // Test barrier after reply posting, before its SEND CQE is processed.
   std::function<void()> after_reply_post_for_test_;
+  // Runs after running_ becomes false, before Quiesce evaluates drain state.
+  std::function<void()> after_stopped_for_test_;
   // Runs after a capability probe's reply is written, before its thread
   // closes the socket and returns.
   std::function<void()> after_probe_reply_for_test_;

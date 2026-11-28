@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -781,6 +782,7 @@ void RdmaServer::Stop() {
 void RdmaServer::Quiesce() {
   std::lock_guard<std::mutex> lk(stop_mu_);
   if (!running_.exchange(false)) return;
+  if (after_stopped_for_test_) after_stopped_for_test_();
   recv_trim_cv_.notify_all();
   {
     std::lock_guard<std::mutex> lock(port_mu_);
@@ -1342,7 +1344,10 @@ void RdmaServer::Serve(
                    rdma::kV2ProbeCapLeasedPut | rdma::kV2ProbeCapDynamicPull |
                    rdma::kV2ProbeCapDynamicOnly |
                    (read_depth_offered_ ? rdma::kV2ProbeCapReadDepth : 0) |
-                   (session_fd_enabled_ ? rdma::kV2ProbeCapSessionFd : 0));
+                   (session_fd_enabled_ ? rdma::kV2ProbeCapSessionFd : 0) |
+                   (fused_pull_release_offered_
+                        ? rdma::kV2ProbeCapFusedPullRelease
+                        : 0));
     net::WriteAll(boot_fd, reply, sizeof(reply));
     if (after_probe_reply_for_test_) after_probe_reply_for_test_();
     close_boot();
@@ -1366,6 +1371,12 @@ void RdmaServer::Serve(
   // rail accepts that many (the probe advertised it on the same condition).
   const bool ack_read_depth = read_depth_offered_ && dynamic_only_requested &&
                               rdma::DevFrameRequestsReadDepth(devbuf);
+  // This is the QP's complete fused grant: the private local gate, dynamic-only
+  // mode and the peer's actual request bit. The raw readiness echo is added
+  // below, so an unrequested bit can never silently reinterpret nonzero PPR2.
+  const bool ack_fused =
+      rdma::V2FusedPullReleaseReadiness(
+          fused_pull_release_offered_ && dynamic_only_requested, devbuf) != 0;
   const uint64_t declared = rdma::ParseDevFrameMaxBlock(devbuf);
   if (rdma::ParseDevFrameProtocol(devbuf) != rdma::kDevProtoV2 ||
       declared == 0 || !dynamic_pull_requested || !pull_read_requested ||
@@ -1745,6 +1756,13 @@ void RdmaServer::Serve(
     if (after_request_rearm_for_test_) after_request_rearm_for_test_(slot);
     return true;
   };
+  auto post_local_invalidate = [&](uint32_t rkey, uint64_t wr_id,
+                                   bool signaled = false) {
+    if (post_local_invalidate_for_test_ &&
+        !post_local_invalidate_for_test_(rkey, wr_id, signaled))
+      return false;
+    return ep.PostLocalInvalidate(rkey, wr_id, signaled);
+  };
 
   bool armed = true;
   for (size_t i = 0; i < K; ++i) armed = armed && post_request_recv(i);
@@ -1773,6 +1791,15 @@ void RdmaServer::Serve(
           ? rdma::EncodeV2DynamicOnlyReadiness(info, readiness, keep_session,
                                                ack_read_depth)
           : rdma::EncodeV2Readiness(info, legacy_token, readiness);
+  if (ack_fused) {
+    if (!dynamic_only_requested || readiness_bytes == 0) {
+      close_boot();
+      return;
+    }
+    readiness[0] = static_cast<char>(
+        static_cast<uint8_t>(readiness[0]) |
+        rdma::kV2ReadinessFusedPullRelease);
+  }
   const bool ok =
       readiness_bytes != 0 &&
       net::WriteAll(boot_fd, readiness, readiness_bytes);
@@ -2044,7 +2071,38 @@ void RdmaServer::Serve(
 
   struct Reply {
     size_t first_len = 0;
+    // A fused MW release owns this reply until its real LOCAL_INV CQE. No
+    // receive is rearmed and no later receive is dispatched meanwhile.
+    bool deferred = false;
+    // Accepted stopped FPR3 remains live through its exact SEND completion.
+    bool drain_after_send = false;
   };
+  struct FusedPending {
+    bool active = false;
+    bool uring = false;
+    uint64_t sequence = 0;
+    size_t send_slot = 0;
+    size_t recv_slot = 0;
+    size_t pull_slot = 0;
+    uint64_t invalidate_wr_id = 0;
+    rdma::PullPrepareControl control;
+    Request request;
+    Reply reply;
+  };
+  FusedPending fused_pending;
+  // Per-send-slot ownership only for an accepted response created after Stop.
+  // It is not a data grant: its sole purpose is to keep this QP and its reply
+  // buffer alive until the matching SEND CQE arrives or drain closes the QP.
+  std::vector<bool> stopped_fused_replies(K, false);
+  auto has_stopped_fused_reply = [&] {
+    return std::any_of(stopped_fused_replies.begin(),
+                       stopped_fused_replies.end(), [](bool waiting) {
+                         return waiting;
+                       });
+  };
+  // Unique within this QP's live fused protocol, not only the slot: a delayed
+  // duplicate CQE from an older generation must never retire a newer wait.
+  uint32_t next_fused_invalidate_serial = 1;
 
   // Authorizes the client's READ of [at, at+len) for a GET grant on `slot`:
   // the slot's window bound to it, when this connection has windows, the
@@ -2052,6 +2110,9 @@ void RdmaServer::Serve(
   // otherwise, as before. False if neither could be had.
   constexpr uint64_t kMwWrTag = uint64_t{1} << 63;  // a bind or invalidation
   constexpr uint64_t kMwInvalidate = uint64_t{1} << 62;
+  // Only the new fused release posts a signaled LOCAL_INV with this tag.
+  // Legacy unsignaled invalidation remains retire-on-reply-SEND below.
+  constexpr uint64_t kMwFused = uint64_t{1} << 61;
   auto authorize_read = [&](size_t slot, const char* at, size_t len,
                             uint32_t* rkey, size_t pin_bytes = 0) -> bool {
     PullSlotState& state = pull_slots[slot];
@@ -2120,6 +2181,7 @@ void RdmaServer::Serve(
   };
   // A reply's SEND completed: an invalidation posted ahead of it has too.
   auto on_send_completion = [&](size_t send_slot) {
+    stopped_fused_replies[send_slot] = false;
     const size_t slot = revoke_on_send[send_slot];
     if (slot == K) return;
     revoke_on_send[send_slot] = K;
@@ -2130,18 +2192,73 @@ void RdmaServer::Serve(
       mw_invalidation_failures_.fetch_add(1, std::memory_order_relaxed);
   };
 
+  // previous == nullptr is exactly the old DPR2/status writer. Otherwise the
+  // previous release has already completed and this encodes only the current
+  // lookup's independent result; no business status is rolled into release.
+  auto write_pull_status = [&](size_t send_slot, Status status,
+                               uint64_t data_len, uint64_t value_len,
+                               const rdma::PullPrepareControl* previous,
+                               Reply* reply) -> bool {
+    if (previous == nullptr) {
+      EncodeRespVersion(ep.sbuf(send_slot), wire_epoch, status, data_len,
+                        value_len);
+      reply->first_len = response_prefix + data_len;
+      return true;
+    }
+    if (status == Status::kOk || data_len != 0) return false;
+    rdma::FusedPullPrepareResponse fused;
+    fused.release_result = rdma::FusedPullReleaseResult::kAccepted;
+    fused.prepare_kind = rdma::FusedPullPrepareKind::kStatusOnly;
+    fused.previous_slot = previous->slot_index;
+    fused.previous_generation = previous->release_generation;
+    fused.prepare_status = status;
+    fused.value_len = value_len;
+    reply->first_len = rdma::EncodeFusedPullPrepareResponse(
+        fused, ep.sbuf(send_slot));
+    // Own accepted status-only FPR3 at encode, not merely PostSend: io_uring
+    // can stop/drain between queueing this reply and emit_ready().
+    reply->drain_after_send = reply->first_len != 0;
+    if (reply->drain_after_send) stopped_fused_replies[send_slot] = true;
+    return reply->first_len != 0;
+  };
+  auto write_pull_ready = [&](size_t send_slot,
+                              const rdma::DynamicPullReady& ready,
+                              const rdma::PullPrepareControl* previous,
+                              Reply* reply) -> bool {
+    if (previous == nullptr) {
+      EncodeRespVersion(ep.sbuf(send_slot), wire_epoch, Status::kOk,
+                        rdma::kDynamicPullReadyBytes, ready.value_len);
+      rdma::EncodeDynamicPullReady(ready,
+                                   ep.sbuf(send_slot) + response_prefix);
+      reply->first_len = response_prefix + rdma::kDynamicPullReadyBytes;
+      return true;
+    }
+    rdma::FusedPullPrepareResponse fused;
+    fused.release_result = rdma::FusedPullReleaseResult::kAccepted;
+    fused.prepare_kind = rdma::FusedPullPrepareKind::kReady;
+    fused.previous_slot = previous->slot_index;
+    fused.previous_generation = previous->release_generation;
+    fused.prepare_status = Status::kOk;
+    fused.value_len = ready.value_len;
+    fused.ready = ready;
+    reply->first_len = rdma::EncodeFusedPullPrepareResponse(
+        fused, ep.sbuf(send_slot));
+    return reply->first_len != 0;
+  };
+
   auto publish_pull = [&](size_t send_slot, size_t slot,
                           const Request& request, const char* output,
                           size_t output_len, size_t value_len,
                           PreparedRead prepared, double elapsed_sec,
-                          Reply* reply) -> bool {
+                          Reply* reply,
+                          const rdma::PullPrepareControl* previous =
+                              nullptr) -> bool {
     PullSlotState& state = pull_slots[slot];
     auto error_reply = [&](Status status) {
       prepared.Abort();
       state.Reset();
-      EncodeRespVersion(ep.sbuf(send_slot), wire_epoch, status, 0, value_len);
-      reply->first_len = response_prefix;
-      return true;
+      return write_pull_status(send_slot, status, 0, value_len, previous,
+                               reply);
     };
     // A whole value read from the disk is checked before anything uses it
     // (log engine, design §5.3): on a mismatch it is a miss for the
@@ -2149,9 +2266,8 @@ void RdmaServer::Serve(
     if (!prepared.Verify()) {
       prepared.Commit(Status::kNotFound, 0, elapsed_sec);
       state.Reset();
-      EncodeRespVersion(ep.sbuf(send_slot), wire_epoch, Status::kNotFound, 0, 0);
-      reply->first_len = response_prefix;
-      return true;
+      return write_pull_status(send_slot, Status::kNotFound, 0, 0, previous,
+                               reply);
     }
     if (request.fields.offset > value_len ||
         output_len > request.fields.length ||
@@ -2190,15 +2306,13 @@ void RdmaServer::Serve(
     const rdma::DynamicPullReady ready{
         static_cast<uint32_t>(slot), state.generation, output_len, value_len,
         reinterpret_cast<uint64_t>(output), rkey};
-    EncodeRespVersion(ep.sbuf(send_slot), wire_epoch, Status::kOk,
-                      rdma::kDynamicPullReadyBytes, value_len);
-    rdma::EncodeDynamicPullReady(ready, ep.sbuf(send_slot) + response_prefix);
-    reply->first_len = response_prefix + rdma::kDynamicPullReadyBytes;
-    return true;
+    return write_pull_ready(send_slot, ready, previous, reply);
   };
 
   auto try_pinned_pull = [&](size_t send_slot, const Request& request,
-                             size_t slot, Reply* reply) -> bool {
+                             size_t slot, Reply* reply,
+                             const rdma::PullPrepareControl* previous =
+                                 nullptr) -> bool {
     if (!pinned_ram_handler_ || request.fields.length == 0) return false;
     const double started_sec = NowSteadySec();
     PreparedRead pinned;
@@ -2231,10 +2345,7 @@ void RdmaServer::Serve(
         static_cast<uint32_t>(slot), state.generation, state.data_len,
         state.value_len, reinterpret_cast<uint64_t>(state.arena_read.data()),
         rkey};
-    EncodeRespVersion(ep.sbuf(send_slot), wire_epoch, Status::kOk,
-                      rdma::kDynamicPullReadyBytes, state.value_len);
-    rdma::EncodeDynamicPullReady(ready, ep.sbuf(send_slot) + response_prefix);
-    reply->first_len = response_prefix + rdma::kDynamicPullReadyBytes;
+    if (!write_pull_ready(send_slot, ready, previous, reply)) return false;
     pull_zerocopy_served_.fetch_add(1, std::memory_order_relaxed);
     return true;
   };
@@ -2242,7 +2353,9 @@ void RdmaServer::Serve(
 
 
   auto build_reply = [&](size_t send_slot, const Request& request,
-                         Reply* reply) -> bool {
+                         Reply* reply,
+                         const rdma::PullPrepareControl* previous = nullptr,
+                         bool uring = false, uint64_t sequence = 0) -> bool {
     const ReqFields& fields = request.fields;
     const BlockKey key = fields.Key();
     char* send_buffer = ep.sbuf(send_slot);
@@ -2268,7 +2381,7 @@ void RdmaServer::Serve(
         // Revoked on this QP ahead of the reply, which the send queue
         // orders after it; the range is reused only after the
         // invalidation's completion and a quarantine.
-        if (!ep.PostLocalInvalidate(state.rkey,
+        if (!post_local_invalidate(state.rkey,
                                     kMwWrTag | kMwInvalidate | slot)) {
           mw_invalidation_failures_.fetch_add(1, std::memory_order_relaxed);
           return false;  // the connection ends; teardown quarantines it
@@ -2286,57 +2399,123 @@ void RdmaServer::Serve(
     }
 
     if (fields.op == static_cast<uint8_t>(WireOp::kPullRange)) {
+      rdma::PullPrepareControl control;
+      bool have_control = previous != nullptr;
+      if (have_control) {
+        control = *previous;
+      } else if (fields.payload_len == rdma::kPullPrepareBytes &&
+                 request.contiguous_payload != nullptr) {
+        have_control = rdma::DecodePullPrepareControl(
+            request.contiguous_payload, &control);
+      }
+      const bool fused_request = have_control && ack_fused &&
+                                 control.release_generation != 0;
+      auto reject_fused = [&]() -> bool {
+        if (!fused_request) return invalid_reply();
+        rdma::FusedPullPrepareResponse rejected;
+        rejected.release_result = rdma::FusedPullReleaseResult::kRejected;
+        rejected.prepare_kind = rdma::FusedPullPrepareKind::kNotExecuted;
+        rejected.previous_slot = control.slot_index;
+        rejected.previous_generation = control.release_generation;
+        rejected.prepare_status = Status::kOk;
+        rejected.value_len = 0;
+        reply->first_len = rdma::EncodeFusedPullPrepareResponse(
+            rejected, send_buffer);
+        return reply->first_len != 0;
+      };
+      auto current_status = [&](Status status, uint64_t value_len = 0) {
+        return write_pull_status(send_slot, status, 0, value_len, previous,
+                                 reply);
+      };
+      // Validate the whole request before consuming the previous lease. An
+      // unnegotiated nonzero generation deliberately takes the old kInvalid
+      // shape, even when the number happens to equal this slot's generation.
       if (!range_handler_ ||
           fields.payload_len != rdma::kPullPrepareBytes ||
           fields.length > static_cast<uint64_t>(max_msg_) ||
           request.contiguous_payload == nullptr)
-        return invalid_reply();
-      // Stopping: no new grant, so that the drain only waits for the ones in
-      // flight. A miss is an answer to every client version.
-      if (!running_) {
+        return reject_fused();
+      // Preserve the legacy stop ordering: malformed or unnegotiated nonzero
+      // PPR2 used to receive a plain NotFound once stopped, before PPR2 decode.
+      // Only a negotiated compound transaction needs to finish old release
+      // before its independent stopped lookup result.
+      if (!running_ && previous == nullptr && !fused_request) {
         stop_grants_refused_.fetch_add(1, std::memory_order_relaxed);
-        encode_status(Status::kNotFound, 0);
-        reply->first_len = response_prefix;
-        return true;
+        return current_status(Status::kNotFound);
       }
-      rdma::PullPrepareControl control;
-      if (!rdma::DecodePullPrepareControl(request.contiguous_payload,
-                                          &control) ||
-          control.slot_index >= K || control.release_generation != 0)
+      if (!have_control || control.slot_index >= K) return reject_fused();
+      if (control.release_generation != 0 && !ack_fused)
         return invalid_reply();
       const size_t slot = control.slot_index;
       PullSlotState& state = pull_slots[slot];
-      if (state.busy) {
-        encode_status(Status::kCacheFull, 0);
-        reply->first_len = response_prefix;
-        return true;
+      if (fused_request && previous == nullptr) {
+        // kind=0 is exclusively a release rejection: no lookup, no Commit,
+        // no MR deregistration and no generation/quarantine state transition.
+        if (fused_pending.active || !state.busy ||
+            (state.mr == nullptr && !state.windowed) || state.revoking ||
+            state.generation != control.release_generation)
+          return reject_fused();
+        if (state.windowed) {
+          if (next_fused_invalidate_serial == 0) return false;
+          const uint32_t serial = next_fused_invalidate_serial++;
+          const uint64_t invalidate_wr_id =
+              kMwWrTag | kMwInvalidate | kMwFused | serial;
+          if (!post_local_invalidate(state.rkey, invalidate_wr_id,
+                                     /*signaled=*/true)) {
+            mw_invalidation_failures_.fetch_add(1, std::memory_order_relaxed);
+            return false;  // no accepted reply; the QP and lease are torn down
+          }
+          mw_invalidations_.fetch_add(1, std::memory_order_relaxed);
+          state.revoking = true;
+          ++revoking_slots;
+          fused_pending.active = true;
+          fused_pending.uring = uring;
+          fused_pending.sequence = sequence;
+          fused_pending.send_slot = send_slot;
+          fused_pending.recv_slot = request.recv_slot;
+          fused_pending.pull_slot = slot;
+          fused_pending.invalidate_wr_id = invalidate_wr_id;
+          fused_pending.control = control;
+          fused_pending.request = request;
+          fused_pending.reply = Reply{};
+          reply->deferred = true;
+          return true;
+        }
+        // Ordinary MR release is complete before the independent new lookup.
+        // Failure of that lookup never rolls this release back.
+        release_pull(slot);
+        previous = &control;
       }
+      if (previous != nullptr && slot != previous->slot_index) return false;
+
+      // An accepted previous release still finishes while stopping, but its
+      // current lookup creates no new grant. No lookup handler runs in kind=0.
+      if (!running_) {
+        stop_grants_refused_.fetch_add(1, std::memory_order_relaxed);
+        return current_status(Status::kNotFound);
+      }
+      if (state.busy) return current_status(Status::kCacheFull);
       // RAM hits own only a pin and exact READ registration, no staging lease.
-      if (try_pinned_pull(send_slot, request, slot, reply)) return true;
+      if (try_pinned_pull(send_slot, request, slot, reply, previous))
+        return true;
       // A key the node does not have needs no staging: under receive-pool
       // pressure a miss used to wait for memory, or take another client's
       // idle connection, only to read nothing.
       if (lookup_handler_ && fields.length != 0 &&
           lookup_handler_(key) == Status::kNotFound) {
         unstaged_misses_.fetch_add(1, std::memory_order_relaxed);
-        encode_status(Status::kNotFound, 0);
-        reply->first_len = response_prefix;
-        return true;
+        return current_status(Status::kNotFound);
       }
       // Keep zero-length slice semantics on the real range handler. The old
       // WRITE path supplied a connection-sized aligned scratch region even
       // with no client target; capacity zero would introduce disk I/O errors.
       const size_t target_capacity = rdma::V2SlotSize(
           fields.length == 0 ? conn_max : fields.length);
-      if (target_capacity == 0) return invalid_reply();
+      if (target_capacity == 0) return current_status(Status::kInvalid);
       state.lease = AllocateReceiveWithPressure(
           target_capacity, static_cast<int>(rail_index), rail_numa,
           1000000, rdma::RecvSegmentPool::LeaseClass::kStaging);
-      if (!state.lease) {
-        encode_status(Status::kCacheFull, 0);
-        reply->first_len = response_prefix;
-        return true;
-      }
+      if (!state.lease) return current_status(Status::kCacheFull);
       dynamic_get_active_.fetch_add(1, std::memory_order_relaxed);
       dynamic_get_bytes_active_.fetch_add(state.lease.size(),
                                           std::memory_order_relaxed);
@@ -2349,26 +2528,24 @@ void RdmaServer::Serve(
                          target_capacity, &output, &output_len, &value_len);
       if (status != Status::kOk) {
         state.Reset();
-        encode_status(status, 0, fields.length == 0 ? 0 : value_len);
-        reply->first_len = response_prefix;
-        return true;
+        return current_status(status, fields.length == 0 ? 0 : value_len);
       }
       // Old RDMA zero-capacity GET cannot return a nonempty remainder. The
       // full length came from this authoritative read, not a racy lookup.
       if (fields.length == 0 && fields.offset < value_len) {
         state.Reset();
-        return invalid_reply();
+        return current_status(Status::kInvalid);
       }
       if (output_len > target_capacity || output_len > fields.length ||
           output_len > value_len ||
           (output_len != 0 && output == nullptr)) {
         state.Reset();
-        return invalid_reply();
+        return current_status(Status::kInvalid);
       }
       if (output_len != 0 && output != target)
         std::memmove(target, output, output_len);
       return publish_pull(send_slot, slot, request, target, output_len,
-                          value_len, PreparedRead{}, 0.0, reply);
+                          value_len, PreparedRead{}, 0.0, reply, previous);
     }
 
     if (fields.op == static_cast<uint8_t>(WireOp::kLeasePut)) {
@@ -2541,8 +2718,30 @@ void RdmaServer::Serve(
     return true;
   };
 
+  auto complete_fused_invalidation = [&](size_t slot) -> bool {
+    if (!fused_pending.active || fused_pending.pull_slot != slot ||
+        !pull_slots[slot].revoking)
+      return false;
+    // A second CQE for the retired transaction finds no active pending and
+    // fails closed before Quarantine/Reset/generation can run a second time.
+    FusedPending& pending = fused_pending;
+    // This is the sole fused retirement point: actual invalidation CQE first,
+    // then quarantine/Reset/generation, then lookup, then any READY SEND.
+    retire_windowed(slot);
+    pending.reply = Reply{};
+    if (!build_reply(pending.send_slot, pending.request, &pending.reply,
+                     &pending.control, pending.uring, pending.sequence))
+      return false;
+    if (pending.reply.deferred) return false;
+    pending.active = false;
+    return true;
+  };
+
   auto post_reply = [&](size_t send_slot, const Reply& reply) -> bool {
-    return ep.PostSend(send_slot, reply.first_len);
+    if (reply.drain_after_send) stopped_fused_replies[send_slot] = true;
+    if (ep.PostSend(send_slot, reply.first_len)) return true;
+    if (reply.drain_after_send) stopped_fused_replies[send_slot] = false;
+    return false;
   };
 
   // Replies preserve receive order because the client binds destinations by
@@ -2596,8 +2795,8 @@ void RdmaServer::Serve(
       const bool received = wc.opcode == IBV_WC_RECV ||
                             wc.opcode == IBV_WC_RECV_RDMA_WITH_IMM;
       if (wc.status == IBV_WC_SUCCESS && received &&
-          (pending_recv_count != 0 || free_send.empty() ||
-           waits_for_revocation(wc))) {
+          (fused_pending.active || pending_recv_count != 0 ||
+           free_send.empty() || waits_for_revocation(wc))) {
         if (pending_recv_count == K) return false;
         pending_recv[(pending_recv_head + pending_recv_count) % K] = wc;
         ++pending_recv_count;
@@ -2605,7 +2804,8 @@ void RdmaServer::Serve(
         return false;
       }
     }
-    while (pending_recv_count != 0 && !free_send.empty() &&
+    while (pending_recv_count != 0 && !fused_pending.active &&
+           !free_send.empty() &&
            !waits_for_revocation(pending_recv[pending_recv_head])) {
       if (!process_wc(pending_recv[pending_recv_head])) return false;
       pending_recv_head = (pending_recv_head + 1) % K;
@@ -2653,8 +2853,10 @@ void RdmaServer::Serve(
     for (size_t i = 0; i < K && !view.holding; ++i)
       view.holding = pull_slots[i].busy || lease_put[i].active ||
                      multi_put[i].active;
+    const bool stopped_reply = has_stopped_fused_reply();
+    view.holding = view.holding || stopped_reply;
     holding_grants.store(view.holding, std::memory_order_release);
-    if (view.holding && !server_work && grant_ms >= 0) {
+    if (view.holding && !server_work && !stopped_reply && grant_ms >= 0) {
       const uint64_t since = std::max<uint64_t>(
           ep.last_active_us_.load(std::memory_order_relaxed),
           last_grant_sent_us);
@@ -2777,6 +2979,7 @@ void RdmaServer::Serve(
       kInflight,
       kComplete,
       kSyncFallback,
+      kReleaseWait,
     };
     struct Queued {
       uint64_t sequence = 0;
@@ -2869,7 +3072,26 @@ void RdmaServer::Serve(
         note_completion_error(wc, "uring", posted_sends);
         return false;
       }
-      if ((wc.wr_id & kMwWrTag) != 0) return false;  // never signalled
+      if ((wc.wr_id & (kMwWrTag | kMwInvalidate | kMwFused)) ==
+          (kMwWrTag | kMwInvalidate | kMwFused)) {
+        if (wc.opcode != IBV_WC_LOCAL_INV || !fused_pending.active ||
+            !fused_pending.uring || wc.wr_id != fused_pending.invalidate_wr_id)
+          return false;
+        const size_t slot = fused_pending.pull_slot;
+        if (!complete_fused_invalidation(slot))
+          return false;
+        const uint64_t sequence = fused_pending.sequence;
+        auto qd = std::find_if(queue.begin(), queue.end(), [&](const Queued& q) {
+          return q.sequence == sequence &&
+                 q.disk_state == DiskState::kReleaseWait;
+        });
+        if (qd == queue.end() || qd->ready) return false;
+        qd->reply = fused_pending.reply;
+        qd->disk_state = DiskState::kComplete;
+        qd->ready = true;
+        return true;
+      }
+      if ((wc.wr_id & kMwWrTag) != 0) return false;  // legacy never signalled
       if (wc.opcode == IBV_WC_SEND) {
         const size_t sid = static_cast<size_t>(wc.wr_id);
         if (sid >= K) return false;
@@ -2989,8 +3211,12 @@ void RdmaServer::Serve(
           has_sync_fallbacks = true;
           qd.request = std::move(request);
         } else {
-          if (!build_reply(qd.send_slot, request, &qd.reply)) return false;
-          qd.ready = true;
+          if (!build_reply(qd.send_slot, request, &qd.reply, nullptr,
+                           /*uring=*/true, qd.sequence))
+            return false;
+          qd.ready = !qd.reply.deferred;
+          if (qd.reply.deferred)
+            qd.disk_state = DiskState::kReleaseWait;
         }
       }
       queue.push_back(std::move(qd));
@@ -3062,9 +3288,16 @@ void RdmaServer::Serve(
           })) return true;
       for (Queued& qd : queue) {
         if (qd.disk_state != DiskState::kSyncFallback) continue;
-        if (!build_reply(qd.send_slot, qd.request, &qd.reply)) return false;
-        qd.disk_state = DiskState::kComplete;
-        qd.ready = true;
+        if (!build_reply(qd.send_slot, qd.request, &qd.reply, nullptr,
+                         /*uring=*/true, qd.sequence))
+          return false;
+        if (qd.reply.deferred) {
+          qd.disk_state = DiskState::kReleaseWait;
+          qd.ready = false;
+        } else {
+          qd.disk_state = DiskState::kComplete;
+          qd.ready = true;
+        }
       }
       has_sync_fallbacks = false;
       return true;
@@ -3181,7 +3414,9 @@ void RdmaServer::Serve(
       bool grant_wait = false;
       const int bound_ms = wait_bound_ms(grants, &grant_wait);
       const int verbs_wait_ms =
-          posted_sends != 0 || reorder_cq_for_test_ ? 1 : bound_ms;
+          posted_sends != 0 || revoking_slots != 0 || reorder_cq_for_test_
+              ? 1
+              : bound_ms;
       const bool disk_wait = ring.inflight() != 0;
       g = ep.WaitComp(wcs.data(), static_cast<int>(K), verbs_wait_ms,
                       disk_wait ? ring.event_fd() : -1);
@@ -3192,7 +3427,9 @@ void RdmaServer::Serve(
         ep.last_active_us_.store(SteadyUs(), std::memory_order_relaxed);
       if (g >= 0 && grant_expired(grants)) break;
       if (g == 0) {
-        if (posted_sends != 0 || grant_wait || disk_wait) continue;
+        if (posted_sends != 0 || revoking_slots != 0 || grant_wait ||
+            disk_wait)
+          continue;
         idle_reclaims_.fetch_add(1, std::memory_order_relaxed);
         break;
       }
@@ -3225,7 +3462,19 @@ sync_serve_loop:;
       note_completion_error(wc, "sync", K - free_send.size());
       return false;
     }
-    if ((wc.wr_id & kMwWrTag) != 0) return false;  // never signalled
+    if ((wc.wr_id & (kMwWrTag | kMwInvalidate | kMwFused)) ==
+        (kMwWrTag | kMwInvalidate | kMwFused)) {
+      if (wc.opcode != IBV_WC_LOCAL_INV || !fused_pending.active ||
+          fused_pending.uring || wc.wr_id != fused_pending.invalidate_wr_id ||
+          !complete_fused_invalidation(fused_pending.pull_slot))
+        return false;
+      if (!post_request_recv(fused_pending.recv_slot) ||
+          !post_reply(fused_pending.send_slot, fused_pending.reply))
+        return false;
+      if (after_reply_post_for_test_) after_reply_post_for_test_();
+      return true;
+    }
+    if ((wc.wr_id & kMwWrTag) != 0) return false;  // legacy never signalled
     if (wc.opcode == IBV_WC_SEND) {
       const size_t sid = static_cast<size_t>(wc.wr_id);
       if (sid >= K) return false;
@@ -3243,6 +3492,7 @@ sync_serve_loop:;
     free_send.pop_back();
     Reply reply;
     if (!build_reply(s, request, &reply)) return false;
+    if (reply.deferred) return true;  // LOCAL_INV CQE owns rearm and SEND
     if (!post_request_recv(r)) return false;
     if (!post_reply(s, reply)) return false;
     if (after_reply_post_for_test_) after_reply_post_for_test_();
@@ -3253,16 +3503,19 @@ sync_serve_loop:;
     // grant waits for the client. Requests are served synchronously here:
     // A window's invalidation/RELEASE reply is also work we owe the peer,
     // not evidence that the server has nothing left to do.
-    const bool has_window_send_work = revoking_slots != 0;
+    const bool has_window_send_work =
+        revoking_slots != 0 || has_stopped_fused_reply();
     const GrantView grants = grant_view(/*server_work=*/has_window_send_work);
     if (fail || (!running_ && !grants.holding)) break;
-    const bool deferred_for_test =
-        reorder_cq_for_test_ &&
-        (free_send.size() != K || has_window_send_work);
+    // A test that defers real CQEs must get a bounded polling turn even after
+    // all ordinary sends drain, so its exact replay is scheduler-independent.
+    const bool deferred_for_test = static_cast<bool>(reorder_cq_for_test_);
     bool grant_wait = false;
     const int bound_ms = wait_bound_ms(grants, &grant_wait);
-    const int wait_ms =
-        pending_recv_count != 0 || deferred_for_test ? 1 : bound_ms;
+    const int wait_ms = pending_recv_count != 0 || deferred_for_test ||
+                                has_window_send_work
+                            ? 1
+                            : bound_ms;
     int g = ep.WaitComp(wcs.data(), static_cast<int>(K), wait_ms);
     if (g >= 0 && reorder_cq_for_test_)
       reorder_cq_for_test_(wcs.data(), &g, K);
@@ -3270,7 +3523,9 @@ sync_serve_loop:;
       ep.last_active_us_.store(SteadyUs(), std::memory_order_relaxed);
     if (g >= 0 && grant_expired(grants)) break;
     if (g == 0) {
-      if (pending_recv_count != 0 || deferred_for_test || grant_wait) continue;
+      if (pending_recv_count != 0 || deferred_for_test ||
+          has_window_send_work || grant_wait)
+        continue;
       idle_reclaims_.fetch_add(1, std::memory_order_relaxed);
       break;
     }
