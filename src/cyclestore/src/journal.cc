@@ -22,6 +22,9 @@ void Put32(Bytes* out, std::uint32_t value) {
 void Put64(Bytes* out, std::uint64_t value) {
   for (int shift = 56; shift >= 0; shift -= 8) out->push_back(static_cast<std::uint8_t>(value >> shift));
 }
+void PutI64(Bytes* out, std::int64_t value) {
+  Put64(out, static_cast<std::uint64_t>(value) ^ (std::uint64_t{1} << 63));
+}
 void PutLP(Bytes* out, const Bytes& value) {
   if (value.size() > std::numeric_limits<std::uint32_t>::max()) return;
   Put32(out, static_cast<std::uint32_t>(value.size()));
@@ -46,6 +49,12 @@ class Cursor {
     if (bytes_.size() - pos_ < 8) return false;
     *value = 0;
     for (int i = 0; i < 8; ++i) *value = (*value << 8) | bytes_[pos_++];
+    return true;
+  }
+  bool I64(std::int64_t* value) {
+    std::uint64_t encoded = 0;
+    if (!U64(&encoded)) return false;
+    *value = static_cast<std::int64_t>(encoded ^ (std::uint64_t{1} << 63));
     return true;
   }
   bool LP(Bytes* value) {
@@ -122,6 +131,10 @@ Bytes EncodeJournalEntry(const JournalEntry& entry) {
   Put64(&out, entry.apply_index);
   Put64(&out, entry.term);
   Put32(&out, entry.command_ordinal);
+  PutI64(&out, entry.authoritative_time_ms);
+  Put32(&out, entry.new_node_count);
+  Put32(&out, entry.new_lease_count);
+  Put64(&out, entry.data_epoch);
   if (entry.command.size() > kMaxJournalPayload) return {};
   PutLP(&out, entry.command);
   Put32(&out, static_cast<std::uint32_t>(entry.mutations.size()));
@@ -150,8 +163,10 @@ bool DecodeJournalEntry(const Bytes& encoded, JournalEntry* entry, std::string* 
   std::uint32_t mutation_count = 0;
   if (!cursor.U32(&version) || version != kJournalSchemaVersion ||
       !cursor.U64(&entry->apply_index) || !cursor.U64(&entry->term) ||
-      !cursor.U32(&entry->command_ordinal) || entry->apply_index == 0 ||
-      entry->command_ordinal == 0 || !cursor.LP(&entry->command) ||
+      !cursor.U32(&entry->command_ordinal) || !cursor.I64(&entry->authoritative_time_ms) ||
+      !cursor.U32(&entry->new_node_count) || !cursor.U32(&entry->new_lease_count) ||
+      !cursor.U64(&entry->data_epoch) ||
+      entry->apply_index == 0 || entry->command_ordinal == 0 || !cursor.LP(&entry->command) ||
       !cursor.Count(&mutation_count)) {
     if (error != nullptr) *error = "malformed journal entry header";
     return false;

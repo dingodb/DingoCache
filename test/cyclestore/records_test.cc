@@ -304,9 +304,8 @@ void TestMalformedAndVersionedDecoding() {
     CHECK(!DecodeFamilyFence(truncated, &decoded, &error));
   }
   OperationRecord operation;
-  const Bytes valid_token = EncodeOperationRecord(operation);
-  Bytes inconsistent = valid_token;
-  inconsistent[9] = static_cast<std::uint8_t>(OperationState::kFinal);
+  operation.state = OperationState::kFinal;
+  const Bytes inconsistent = EncodeOperationRecord(operation);
   OperationRecord decoded_operation;
   CHECK(!DecodeOperationRecord(inconsistent, &decoded_operation, &error));
   FamilyKey decoded_family_key;

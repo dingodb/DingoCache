@@ -3,6 +3,7 @@
 #include "cyclestore/records.h"
 
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -34,10 +35,17 @@ struct RecordMutation {
   Bytes value;
 };
 
+inline constexpr std::int64_t kNoAuthoritativeTime =
+    std::numeric_limits<std::int64_t>::min();
+
 struct JournalEntry {
   std::uint64_t apply_index = 0;
   std::uint64_t term = 0;
   std::uint32_t command_ordinal = 0;
+  std::int64_t authoritative_time_ms = kNoAuthoritativeTime;
+  std::uint32_t new_node_count = 0;
+  std::uint32_t new_lease_count = 0;
+  std::uint64_t data_epoch = 0;  // Zero preserves the previous epoch.
   Bytes command;
   std::vector<RecordMutation> mutations;
 };

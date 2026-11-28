@@ -41,6 +41,12 @@ struct CheckpointInfo {
   Digest canonical_state_digest{};
 };
 
+struct StoredRecord {
+  RecordKind kind = RecordKind::kShardMeta;
+  Bytes key;
+  Bytes value;
+};
+
 // One local RocksDB replica record layer. ApplyLocalBatch is not a client ack
 // and never asserts raft replication; S3 must place it inside on_apply only.
 class Store {
@@ -55,6 +61,7 @@ class Store {
   StoreStatus ApplyLocalBatch(const JournalEntry& entry);
   StoreStatus ReadMeta(ShardMeta* meta) const;
   StoreStatus ReadRecord(RecordKind kind, const Bytes& key, Bytes* value) const;
+  StoreStatus ScanRecords(RecordKind kind, std::vector<StoredRecord>* records) const;
   StoreStatus CanonicalStateDigest(Digest* digest) const;
   StoreStatus CreateCheckpoint(const std::string& destination,
                                CheckpointInfo* info);

@@ -191,6 +191,7 @@ struct CommitReceiptRecord {
 
 struct OperationRecord {
   OperationState state = OperationState::kTokenIssued;
+  TtlClass requested_ttl = TtlClass::kUnspecified;
   Bytes canonical_lookup_token_payload;
   Bytes token_auth;
   std::uint32_t auth_key_id = 0;
