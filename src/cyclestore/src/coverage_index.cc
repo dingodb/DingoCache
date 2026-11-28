@@ -70,24 +70,53 @@ CoverageIndex::SequenceNode* CoverageIndex::sequence(SequenceId node) {
   return sequence_nodes_[node].get();
 }
 
-bool CoverageIndex::contains(NodeId node) const { return get(node) != nullptr; }
+std::size_t CoverageIndex::node_count() const {
+  ReadDomain domain(*this);
+  return domain.valid() ? node_count_ : 0;
+}
+
+std::size_t CoverageIndex::allocated_identity_count() const {
+  ReadDomain domain(*this);
+  return domain.valid() ? nodes_.size() : 0;
+}
+
+bool CoverageIndex::contains(NodeId node) const {
+  ReadDomain domain(*this);
+  return domain.valid() && get(node) != nullptr;
+}
 
 std::uint64_t CoverageIndex::incarnation(NodeId node) const {
+  ReadDomain domain(*this);
+  if (!domain.valid()) {
+    return 0;
+  }
   const Node* value = get(node);
   return value == nullptr ? 0 : value->incarnation;
 }
 
 NodeId CoverageIndex::parent(NodeId node) const {
+  ReadDomain domain(*this);
+  if (!domain.valid()) {
+    return kInvalidNodeId;
+  }
   const Node* value = get(node);
   return value == nullptr ? kInvalidNodeId : value->parent;
 }
 
 std::size_t CoverageIndex::depth(NodeId node) const {
+  ReadDomain domain(*this);
+  if (!domain.valid()) {
+    return 0;
+  }
   const Node* value = get(node);
   return value == nullptr ? 0 : value->depth;
 }
 
 std::size_t CoverageIndex::child_count(NodeId node) const {
+  ReadDomain domain(*this);
+  if (!domain.valid()) {
+    return 0;
+  }
   const Node* value = get(node);
   return value == nullptr ? 0 : value->child_count;
 }
@@ -222,6 +251,10 @@ CoverageIndex::split(SequenceId root, std::size_t left_count) {
 }
 
 LinkResult CoverageIndex::Link(NodeId parent) {
+  WriteDomain domain(*this);
+  if (!domain.valid()) {
+    return {};
+  }
   Node* parent_value = get(parent);
   if (parent_value == nullptr || nodes_.size() >= kInvalidNodeId ||
       sequence_nodes_.size() + 2 >= kInvalidSequenceId) {
@@ -262,6 +295,10 @@ LinkResult CoverageIndex::Link(NodeId parent) {
 }
 
 Cover CoverageIndex::ApplyPathMax(NodeId tip, const PathMark& mark) {
+  WriteDomain domain(*this);
+  if (!domain.valid()) {
+    return {};
+  }
   Node* tip_value = get(tip);
   if (tip_value == nullptr) {
     return {};
@@ -320,10 +357,17 @@ Cover CoverageIndex::subtree_max(NodeId node) const {
   return range_max(sequence_root_, 0, begin, end);
 }
 
-Cover CoverageIndex::PointQuery(NodeId node) const { return subtree_max(node); }
+Cover CoverageIndex::PointQuery(NodeId node) const {
+  ReadDomain domain(*this);
+  return domain.valid() ? subtree_max(node) : Cover{};
+}
 
 std::size_t CoverageIndex::LongestAlivePrefix(NodeId tip,
                                               std::int64_t now) const {
+  ReadDomain domain(*this);
+  if (!domain.valid()) {
+    return 0;
+  }
   const Node* tip_value = get(tip);
   if (tip_value == nullptr) {
     return 0;
@@ -349,8 +393,32 @@ void CoverageIndex::erase_sequence_node(SequenceId node) {
   sequence_root_ = merge(left_and_rest.first, middle_and_right.second);
 }
 
+bool CoverageIndex::ResetRoot(std::uint64_t expected_incarnation) {
+  WriteDomain domain(*this);
+  if (!domain.valid()) {
+    return false;
+  }
+  Node* root_value = get(root());
+  if (node_count_ != 1 || root_value == nullptr ||
+      root_value->child_count != 0 ||
+      root_value->incarnation != expected_incarnation) {
+    return false;
+  }
+  root_value->incarnation = next_incarnation_++;
+  root_value->mark = {};
+  for (SequenceId node = root_value->begin; node != kInvalidSequenceId;) {
+    pull(node);
+    node = sequence(node)->parent;
+  }
+  return true;
+}
+
 bool CoverageIndex::PruneLeaf(NodeId node,
                               std::uint64_t expected_incarnation) {
+  WriteDomain domain(*this);
+  if (!domain.valid()) {
+    return false;
+  }
   Node* value = get(node);
   if (node == root() || value == nullptr || value->child_count != 0 ||
       value->incarnation != expected_incarnation) {
@@ -378,6 +446,12 @@ bool CoverageIndex::validate_treap(SequenceId node, SequenceId expected_parent,
   if (value == nullptr || value->parent != expected_parent) {
     return false;
   }
+  if ((value->left != kInvalidSequenceId &&
+       value->priority < sequence(value->left)->priority) ||
+      (value->right != kInvalidSequenceId &&
+       value->priority < sequence(value->right)->priority)) {
+    return false;
+  }
   if (!validate_treap(value->left, node, inorder)) {
     return false;
   }
@@ -398,6 +472,10 @@ bool CoverageIndex::validate_treap(SequenceId node, SequenceId expected_parent,
 }
 
 bool CoverageIndex::ValidateInvariants() const {
+  ReadDomain domain(*this);
+  if (!domain.valid()) {
+    return false;
+  }
   if (sequence_root_ == kInvalidSequenceId || get(root()) == nullptr ||
       get(root())->parent != kInvalidNodeId || get(root())->depth != 0) {
     return false;
@@ -425,6 +503,21 @@ bool CoverageIndex::ValidateInvariants() const {
         end_value->is_begin || begin_value->owner != node || end_value->owner != node ||
         positions[value->begin] >= positions[value->end]) {
       return false;
+    }
+    if (value->ancestors[0] != value->parent) {
+      return false;
+    }
+    for (std::size_t level = 1; level < kAncestorLevels; ++level) {
+      const NodeId previous = value->ancestors[level - 1];
+      if (previous != kInvalidNodeId && get(previous) == nullptr) {
+        return false;
+      }
+      const NodeId expected = previous == kInvalidNodeId
+                                  ? kInvalidNodeId
+                                  : get(previous)->ancestors[level - 1];
+      if (value->ancestors[level] != expected) {
+        return false;
+      }
     }
     if (node != root()) {
       const Node* parent_value = get(value->parent);
