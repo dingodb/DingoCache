@@ -8,6 +8,11 @@
 #include <utility>
 #include <vector>
 
+#ifdef DFKV_CYCLESTORE_ENFORCE_WRITER_DOMAIN
+#include <atomic>
+#include <thread>
+#endif
+
 namespace dfkv::cyclestore {
 
 using NodeId = std::uint32_t;
@@ -32,22 +37,27 @@ struct LinkResult {
   std::uint64_t incarnation = 0;
 };
 
-// A single-family, single-writer path-coverage index. Nodes have stable online
-// identities; pruned IDs are never reused. Readers may only share an immutable
-// view (no concurrent Link/ApplyPathMax/PruneLeaf).
+// A single-family, single-writer path-coverage index. Pruned non-root IDs are
+// never reused. Debug builds reject cross-writer and read/write-overlap access;
+// all builds require callers not to mutate an immutable published view.
 class CoverageIndex {
  public:
   CoverageIndex();
 
   NodeId root() const { return 0; }
-  std::size_t node_count() const { return node_count_; }
-  std::size_t allocated_identity_count() const { return nodes_.size(); }
+  std::size_t node_count() const;
+  std::size_t allocated_identity_count() const;
 
   LinkResult Link(NodeId parent);
   Cover ApplyPathMax(NodeId tip, const PathMark& mark);
   Cover PointQuery(NodeId node) const;
   std::size_t LongestAlivePrefix(NodeId tip, std::int64_t now) const;
   bool PruneLeaf(NodeId node, std::uint64_t expected_incarnation);
+
+  // The only operation that changes an existing root incarnation. Callers must
+  // already have applied the full family-fence destruction barrier; a root-only
+  // graph receives a fresh incarnation and an empty mark.
+  bool ResetRoot(std::uint64_t expected_incarnation);
 
   std::uint64_t incarnation(NodeId node) const;
   NodeId parent(NodeId node) const;
@@ -62,6 +72,66 @@ class CoverageIndex {
   static constexpr std::size_t kAncestorLevels = 64;
   using SequenceId = std::uint32_t;
   static constexpr SequenceId kInvalidSequenceId = UINT32_MAX;
+
+  class ReadDomain {
+   public:
+    explicit ReadDomain(const CoverageIndex& index) : index_(index) {
+#ifdef DFKV_CYCLESTORE_ENFORCE_WRITER_DOMAIN
+      index_.active_readers_.fetch_add(1, std::memory_order_seq_cst);
+      valid_ = !index_.write_active_.load(std::memory_order_seq_cst);
+      if (!valid_) {
+        index_.active_readers_.fetch_sub(1, std::memory_order_seq_cst);
+      }
+#endif
+    }
+    ~ReadDomain() {
+#ifdef DFKV_CYCLESTORE_ENFORCE_WRITER_DOMAIN
+      if (valid_) {
+        index_.active_readers_.fetch_sub(1, std::memory_order_seq_cst);
+      }
+#endif
+    }
+    bool valid() const { return valid_; }
+
+   private:
+    const CoverageIndex& index_;
+    bool valid_ = true;
+  };
+
+  class WriteDomain {
+   public:
+    explicit WriteDomain(CoverageIndex& index) : index_(index) {
+#ifdef DFKV_CYCLESTORE_ENFORCE_WRITER_DOMAIN
+      if (std::this_thread::get_id() != index_.writer_thread_ ||
+          index_.write_active_.exchange(true, std::memory_order_seq_cst)) {
+        return;
+      }
+      if (index_.active_readers_.load(std::memory_order_seq_cst) != 0) {
+        index_.write_active_.store(false, std::memory_order_seq_cst);
+        return;
+      }
+      acquired_ = true;
+      valid_ = true;
+#endif
+    }
+    ~WriteDomain() {
+#ifdef DFKV_CYCLESTORE_ENFORCE_WRITER_DOMAIN
+      if (acquired_) {
+        index_.write_active_.store(false, std::memory_order_seq_cst);
+      }
+#endif
+    }
+    bool valid() const { return valid_; }
+
+   private:
+    CoverageIndex& index_;
+    bool acquired_ = false;
+#ifdef DFKV_CYCLESTORE_ENFORCE_WRITER_DOMAIN
+    bool valid_ = false;
+#else
+    bool valid_ = true;
+#endif
+  };
 
   struct Node {
     std::uint64_t incarnation = 0;
@@ -118,6 +188,11 @@ class CoverageIndex {
   SequenceId sequence_root_ = kInvalidSequenceId;
   std::size_t node_count_ = 0;
   std::uint64_t next_incarnation_ = 1;
+#ifdef DFKV_CYCLESTORE_ENFORCE_WRITER_DOMAIN
+  const std::thread::id writer_thread_ = std::this_thread::get_id();
+  mutable std::atomic<std::size_t> active_readers_{0};
+  std::atomic<bool> write_active_{false};
+#endif
 };
 
 }  // namespace dfkv::cyclestore

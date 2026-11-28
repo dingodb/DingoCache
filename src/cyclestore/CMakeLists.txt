@@ -1,6 +1,8 @@
 add_library(dfkv_cyclestore_coverage_index STATIC src/coverage_index.cc)
 target_include_directories(dfkv_cyclestore_coverage_index
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(dfkv_cyclestore_coverage_index PUBLIC
+  $<$<CONFIG:Debug>:DFKV_CYCLESTORE_ENFORCE_WRITER_DOMAIN=1>)
 
 if(DFKV_BUILD_TESTS)
   add_executable(cyclestore_coverage_index_test test/coverage_index_test.cc)
@@ -28,5 +30,7 @@ if(DFKV_BUILD_TESTS)
             --binary $<TARGET_FILE:cyclestore_coverage_index_diff>
             --artifacts ${CMAKE_CURRENT_BINARY_DIR}/diff-artifacts
             --summary ${CMAKE_CURRENT_BINARY_DIR}/diff-summary.json)
-  set_tests_properties(cyclestore_s1_differential PROPERTIES LABELS cyclestore_s1)
+  set_tests_properties(cyclestore_s1_differential PROPERTIES
+    LABELS cyclestore_s1
+    ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test/python")
 endif()

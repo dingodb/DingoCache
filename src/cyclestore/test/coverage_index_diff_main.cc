@@ -95,6 +95,21 @@ class NaiveIndex {
     return depth;
   }
 
+  bool ResetRoot(std::uint64_t expected_incarnation) {
+    if (!Active(0) || nodes_[0].incarnation != expected_incarnation ||
+        nodes_[0].child_count != 0) {
+      return false;
+    }
+    for (std::size_t id = 1; id < nodes_.size(); ++id) {
+      if (nodes_[id].active) {
+        return false;
+      }
+    }
+    nodes_[0].incarnation = next_incarnation_++;
+    nodes_[0].mark = {};
+    return true;
+  }
+
   bool Prune(NodeId id, std::uint64_t expected_incarnation) {
     if (id == 0 || !Active(id) ||
         nodes_[id].incarnation != expected_incarnation) {
@@ -206,6 +221,26 @@ class Runner {
         Check(SameCover(actual, expected), seq, "point");
         std::cout << "P " << seq << ' ' << serial << ' '
                   << PrintCover(actual, now) << '\n';
+      } else if (op == "I") {
+        std::uint64_t serial = 0;
+        in >> serial;
+        const NodeId node = Find(serial);
+        Check(node != kInvalidNodeId && index_.contains(node) && naive_.Active(node),
+              seq, "identity-active");
+        const std::uint64_t actual_incarnation = index_.incarnation(node);
+        const NodeId actual_parent = index_.parent(node);
+        const std::size_t actual_depth = index_.depth(node);
+        const std::size_t actual_children = index_.child_count(node);
+        if (node != kInvalidNodeId && naive_.Active(node)) {
+          Check(actual_incarnation == naive_.At(node).incarnation &&
+                    actual_parent == naive_.At(node).parent &&
+                    actual_depth == naive_.At(node).depth &&
+                    actual_children == naive_.At(node).child_count,
+                seq, "identity");
+        }
+        std::cout << "I " << seq << ' ' << serial << ' ' << actual_incarnation
+                  << ' ' << actual_parent << ' ' << actual_depth << ' '
+                  << actual_children << '\n';
       } else if (op == "A") {
         std::uint64_t serial = 0;
         std::int64_t now = 0;
@@ -226,6 +261,15 @@ class Runner {
           by_serial_.erase(serial);
         }
         std::cout << "R " << seq << ' ' << serial << ' ' << actual << '\n';
+      } else if (op == "F") {
+        std::uint64_t expected_previous = 0, expected_new = 0;
+        in >> expected_previous >> expected_new;
+        const bool actual = index_.ResetRoot(expected_previous);
+        const bool expected = naive_.ResetRoot(expected_previous);
+        Check(actual == expected && (!actual || expected_new == index_.incarnation(0)),
+              seq, "root-reset");
+        std::cout << "F " << seq << ' ' << (actual ? 1 : 0) << ' '
+                  << index_.incarnation(0) << '\n';
       } else if (op == "C") {
         std::int64_t now = 0;
         in >> now;
