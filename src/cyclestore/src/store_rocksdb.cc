@@ -338,6 +338,14 @@ StoreStatus Store::ScanRecords(RecordKind kind, std::vector<StoredRecord>* recor
     const rocksdb::Slice value = iterator->value();
     record.key.assign(key.data(), key.data() + key.size());
     record.value.assign(value.data(), value.data() + value.size());
+    if (record.key.empty()) return Failure(StoreError::kCorruption, "record key must not be empty");
+    if (kind == RecordKind::kShardMeta && record.key != EncodeShardMetaKey()) {
+      std::uint64_t snapshot_index = 0;
+      std::string checkpoint_error;
+      if (DecodeCheckpointKey(record.key, &snapshot_index, &checkpoint_error) ||
+          record.key == EncodeCheckpointLatestKey()) continue;
+    }
+    if (kind == RecordKind::kCheckpoint && record.key == EncodeShardMetaKey()) continue;
     if ((kind == RecordKind::kNode && record.key.front() != 'N') ||
         (kind == RecordKind::kNodeUniqueIndex && record.key.front() != 'U')) continue;
     std::string decode_error;
@@ -483,9 +491,18 @@ StoreStatus Store::CanonicalStateDigestUnlocked(Digest* digest) const {
     std::unique_ptr<rocksdb::Iterator> iterator(
         impl_->db->NewIterator(rocksdb::ReadOptions(), impl_->handles[cf]));
     for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
-      canonical.push_back(1);
       const rocksdb::Slice key = iterator->key();
       const rocksdb::Slice value = iterator->value();
+      if (cf == 0) {
+        // Checkpoint descriptors are local snapshot bookkeeping, not replicated
+        // business state. Reserve the complete C namespace for them, including
+        // damaged old values/keys, so replicas with different snapshot history
+        // still hash the same canonical business state.
+        if (key.size() != 0 && key[0] == 'C') continue;
+        if (key.size() != 1 || key[0] != 'S')
+          return Failure(StoreError::kCorruption, "invalid shard meta key in canonical state");
+      }
+      canonical.push_back(1);
       if (key.size() > std::numeric_limits<std::uint32_t>::max() ||
           value.size() > std::numeric_limits<std::uint32_t>::max())
         return Failure(StoreError::kCorruption, "oversized state record");
@@ -503,6 +520,7 @@ StoreStatus Store::CanonicalStateDigestUnlocked(Digest* digest) const {
 
 StoreStatus Store::CreateCheckpoint(const std::string& destination, CheckpointInfo* info) {
   if (info == nullptr) return Failure(StoreError::kInvalidArgument, "null checkpoint output");
+  *info = CheckpointInfo{};
   if (impl_->read_only) return Failure(StoreError::kInvalidArgument, "read-only store cannot checkpoint");
   if (destination.empty()) return Failure(StoreError::kInvalidArgument, "empty checkpoint destination");
   std::error_code filesystem_error;
@@ -527,6 +545,27 @@ StoreStatus Store::CreateCheckpoint(const std::string& destination, CheckpointIn
   descriptor.token_highwater = meta.next_command_ordinal;
   descriptor.receipt_highwater = meta.next_command_ordinal;
   descriptor.index_rebuild_digest = rebuild_digest;
+
+  rocksdb::Checkpoint* raw_checkpoint = nullptr;
+  status = FromRocks(rocksdb::Checkpoint::Create(impl_->db.get(), &raw_checkpoint),
+                     "create RocksDB checkpoint object");
+  std::unique_ptr<rocksdb::Checkpoint> checkpoint(raw_checkpoint);
+  if (!status.ok()) return status;
+  status = FromRocks(checkpoint->CreateCheckpoint(destination, 0), "export RocksDB checkpoint");
+  if (!status.ok()) return status;
+  CheckpointInfo created;
+  status = InspectCheckpointManifest(destination, &created.manifest, &created.manifest_digest);
+  if (!status.ok()) return status;
+  created.descriptor = descriptor;
+  created.descriptor.manifest = created.manifest;
+  status = CanonicalStateDigestUnlocked(&created.canonical_state_digest);
+  if (!status.ok()) return status;
+  status = VerifyCheckpoint(destination, created);
+  if (!status.ok()) return status;
+
+  // C<index> and CLATEST are the online publication markers. Persist both in
+  // one atomic write only after the exported bytes pass complete verification;
+  // failures therefore preserve the previous latest checkpoint (or none).
   const Bytes checkpoint_key = EncodeCheckpointKey(meta.last_applied_index);
   const Bytes descriptor_bytes = EncodeCheckpoint(descriptor);
   rocksdb::WriteBatch descriptor_batch;
@@ -536,23 +575,10 @@ StoreStatus Store::CreateCheckpoint(const std::string& destination, CheckpointIn
   write_options.sync = impl_->sync_writes;
   write_options.disableWAL = false;
   status = FromRocks(impl_->db->Write(write_options, &descriptor_batch),
-                     "persist checkpoint descriptor");
+                     "publish verified checkpoint descriptor");
   if (!status.ok()) return status;
-
-  rocksdb::Checkpoint* raw_checkpoint = nullptr;
-  status = FromRocks(rocksdb::Checkpoint::Create(impl_->db.get(), &raw_checkpoint),
-                     "create RocksDB checkpoint object");
-  std::unique_ptr<rocksdb::Checkpoint> checkpoint(raw_checkpoint);
-  if (!status.ok()) return status;
-  status = FromRocks(checkpoint->CreateCheckpoint(destination, 0), "export RocksDB checkpoint");
-  if (!status.ok()) return status;
-  status = InspectCheckpointManifest(destination, &info->manifest, &info->manifest_digest);
-  if (!status.ok()) return status;
-  info->descriptor = descriptor;
-  info->descriptor.manifest = info->manifest;
-  status = CanonicalStateDigestUnlocked(&info->canonical_state_digest);
-  if (!status.ok()) return status;
-  return VerifyCheckpoint(destination, *info);
+  *info = std::move(created);
+  return {};
 }
 
 StoreStatus Store::InspectCheckpointManifest(
