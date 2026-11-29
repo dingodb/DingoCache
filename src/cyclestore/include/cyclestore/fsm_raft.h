@@ -34,6 +34,12 @@ class CycleRaftFsm final : public braft::StateMachine {
   std::string DebugForTest(const FamilyKey& family,
                            const std::string& operation_id) const;
   std::int64_t SnapshotLoadsForTest() const;
+#ifndef DFKV_CYCLESTORE_STORE_FAULT_API
+#define DFKV_CYCLESTORE_STORE_FAULT_API 0
+#endif
+#if DFKV_CYCLESTORE_STORE_FAULT_API
+  void InjectFailureForTest(StoreFault fault);
+#endif
 
   void on_apply(braft::Iterator& iter) override;
   void on_snapshot_save(braft::SnapshotWriter* writer,

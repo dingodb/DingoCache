@@ -224,6 +224,28 @@ class CycleAdminService final : public control::RaftControl {
                                 std::to_string(request->now_ms()) + "}");
       return;
     }
+#if DFKV_CYCLESTORE_STORE_FAULT_API
+    if (operation == "fault") {
+      StoreFault fault;
+      if (request->payload() == "write") {
+        fault = StoreFault::kWrite;
+      } else if (request->payload() == "read_meta") {
+        fault = StoreFault::kReadMetaAfterWrite;
+      } else if (request->payload() == "derive_link") {
+        fault = StoreFault::kDeriveLink;
+      } else if (request->payload() == "derive_prune") {
+        fault = StoreFault::kDerivePrune;
+      } else {
+        Fail(response, EINVAL, "unknown Store fault");
+        return;
+      }
+      fsm_->InjectFailureForTest(fault);
+      response->set_ok(true);
+      response->set_outcome("OK");
+      response->set_debug_state("{\"fault_armed\":\"" + request->payload() + "\"}");
+      return;
+    }
+#endif
     if (node_->leader_term() < 0) {
       Fail(response, EPERM, "node is not leader");
       return;
@@ -447,6 +469,13 @@ std::int64_t CycleRaftFsm::SnapshotLoadsForTest() const {
   return snapshot_loads_;
 }
 
+#if DFKV_CYCLESTORE_STORE_FAULT_API
+void CycleRaftFsm::InjectFailureForTest(StoreFault fault) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  store_->InjectFailureForTest(fault);
+}
+#endif
+
 void CycleRaftFsm::on_apply(braft::Iterator& iter) {
   std::lock_guard<std::mutex> lock(mutex_);
   for (; iter.valid(); iter.next()) {
@@ -517,8 +546,7 @@ void CycleRaftFsm::on_apply(braft::Iterator& iter) {
           request, iter.index(), iter.term(), frame.now_ms);
       const LookupResult result = command_type == RaftCommandType::kReadBarrier
           ? core_->ReadLookup(command) : core_->IssueLookup(command);
-      if (result.result == FsmResult::kUnavailable &&
-          !core_->LastErrorForTest().empty()) {
+      if (result.result == FsmResult::kUnavailable) {
         butil::Status status(EIO, "lookup storage failure: %s",
                               core_->LastErrorForTest().c_str());
         iter.set_error_and_rollback(1, &status);
@@ -554,8 +582,7 @@ void CycleRaftFsm::on_apply(braft::Iterator& iter) {
       }
       const CommitResult result = core_->ApplyCommit(CommitCommandFromProto(
           request, iter.index(), iter.term(), frame.now_ms));
-      if (result.result == FsmResult::kUnavailable &&
-          !core_->LastErrorForTest().empty()) {
+      if (result.result == FsmResult::kUnavailable) {
         butil::Status status(EIO, "commit storage failure: %s",
                               core_->LastErrorForTest().c_str());
         iter.set_error_and_rollback(1, &status);
@@ -603,8 +630,7 @@ void CycleRaftFsm::on_apply(braft::Iterator& iter) {
       command.term = iter.term();
       command.now_ms = frame.now_ms;
       const FsmResult result = core_->Collect(command);
-      if (result == FsmResult::kUnavailable &&
-          !core_->LastErrorForTest().empty()) {
+      if (result == FsmResult::kUnavailable) {
         butil::Status status(EIO, "GC storage failure: %s",
                               core_->LastErrorForTest().c_str());
         iter.set_error_and_rollback(1, &status);
