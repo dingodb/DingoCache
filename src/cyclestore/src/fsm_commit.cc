@@ -67,16 +67,18 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
           command.canonical_lookup_token) {
     const EvidenceCapabilityRecord& capability = *command.evidence_capability;
     const NodeRefRecord& tip = token.expected_tip;
-    const bool operation_bound_watermark =
-        existing_operation->second.record.final_capability_validated_apply_index != 0 &&
-        existing_operation->second.record.final_capability_validated_apply_index ==
-            capability.validated_apply_index;
-    const bool advanced_read_root =
-        existing_operation->second.record.final_receipt.root_generation !=
-        token.read_root_generation;
+    const Bytes capability_encoding = EncodeEvidenceCapability(capability);
+    bool operation_bound_capability = false;
+    for (const auto& item : operations_) {
+      const OperationRecord& record = item.second.record;
+      if (record.issued_capability_encoding == capability_encoding ||
+          record.final_capability_encoding == capability_encoding) {
+        operation_bound_capability = true;
+        break;
+      }
+    }
     const bool matches_token =
-        (operation_bound_watermark || advanced_read_root) &&
-        capability.schema_version == 1 &&
+        operation_bound_capability && capability.schema_version == 1 &&
         EncodeFamilyKey(capability.family) == EncodeFamilyKey(token.family) &&
         capability.data_epoch == token.data_epoch &&
         capability.family_incarnation == token.family_incarnation &&
@@ -236,6 +238,9 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
     negative_record.has_final_receipt = true;
     negative_record.commit_input_digest = *commit_digest;
     negative_record.commit_input_semantic_v2 = true;
+    if (command.evidence_capability.has_value() && evidence_reused)
+      negative_record.final_capability_encoding =
+          EncodeEvidenceCapability(*command.evidence_capability);
     negative_record.final_receipt = result.receipt;
     negative_record.receipt_final_state_at_ms = command.accepted_at_ms;
     std::int64_t receipt_gc = 0;
@@ -598,8 +603,8 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
     // reaches FINAL replay instead of being rejected as an old watermark.
     committed_capability = *command.evidence_capability;
   }
-  final_operation.final_capability_validated_apply_index =
-      committed_capability.validated_apply_index;
+  final_operation.final_capability_encoding =
+      EncodeEvidenceCapability(committed_capability);
 
   JournalEntry entry;
   entry.apply_index = command.apply_index;

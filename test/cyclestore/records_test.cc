@@ -426,7 +426,7 @@ void TestIndependentValueGoldenRecords() {
       "0000000000000005"            // token_apply_index
       "01"                          // token_expired
       "00"                          // legacy commit input digest semantics
-      "0000000000000000";           // no final capability watermark
+      "0000000000000000";           // empty issued and final capability history
   const Bytes encoded_operation = EncodeOperationRecord(operation);
   CHECK(encoded_operation == BytesFromHex(operation_golden));
   Bytes legacy_operation = encoded_operation;
@@ -435,14 +435,21 @@ void TestIndependentValueGoldenRecords() {
   std::string legacy_error;
   REQUIRE(DecodeOperationRecord(legacy_operation, &decoded_legacy, &legacy_error));
   CHECK(!decoded_legacy.commit_input_semantic_v2);
-  CHECK(decoded_legacy.final_capability_validated_apply_index == 0);
+  CHECK(decoded_legacy.issued_capability_encoding.empty());
+  CHECK(decoded_legacy.final_capability_encoding.empty());
   operation.commit_input_semantic_v2 = true;
-  operation.final_capability_validated_apply_index = 15;
-  OperationRecord decoded_watermark;
+  EvidenceCapabilityRecord capability;
+  capability.schema_version = 1;
+  capability.validated_apply_index = 15;
+  capability.expected_tip.depth = 0;
+  capability.page_count = 1;
+  operation.final_capability_encoding = EncodeEvidenceCapability(capability);
+  OperationRecord decoded_history;
   REQUIRE(DecodeOperationRecord(EncodeOperationRecord(operation),
-                                &decoded_watermark, &legacy_error));
-  CHECK(decoded_watermark.commit_input_semantic_v2);
-  CHECK(decoded_watermark.final_capability_validated_apply_index == 15);
+                                &decoded_history, &legacy_error));
+  CHECK(decoded_history.commit_input_semantic_v2);
+  CHECK(decoded_history.final_capability_encoding ==
+        operation.final_capability_encoding);
 }
 
 void TestFieldLevelEvidenceMutation() {

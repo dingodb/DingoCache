@@ -201,10 +201,11 @@ struct OperationRecord {
   // Absent in legacy values (false). New FINAL records bind the compact digest
   // independently of transport form, preserving genuine mutation conflicts.
   bool commit_input_semantic_v2 = false;
-  // Zero means no same-generation operation-bound capability watermark.
-  // This optional trailing field authenticates exact FINAL retries without
-  // consulting a newer value in the mutable per-path capability slot.
-  std::uint64_t final_capability_validated_apply_index = 0;
+  // Canonical values issued with this operation's token or returned/persisted
+  // with its FINAL. They retain historical replay identity independently of
+  // the mutable latest-value capability slot. Empty means absent.
+  Bytes issued_capability_encoding;
+  Bytes final_capability_encoding;
   bool has_final_receipt = false;
   CommitReceiptRecord final_receipt;
   std::int64_t receipt_final_state_at_ms = 0;

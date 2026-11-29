@@ -985,6 +985,8 @@ LookupResult CycleStateMachine::IssueLookup(LookupCommand command) {
     capability.page_count = static_cast<std::uint32_t>(command.path.pages.size());
     issued_capability = std::move(capability);
   }
+  if (issued_capability.has_value())
+    operation.issued_capability_encoding = EncodeEvidenceCapability(*issued_capability);
   JournalEntry entry;
   entry.apply_index = command.apply_index;
   entry.term = command.term;

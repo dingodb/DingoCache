@@ -592,7 +592,7 @@ Bytes EncodeOperationRecord(const OperationRecord& r) {
   w.Bool(r.has_final_receipt); if (r.has_final_receipt) WriteReceipt(&w, r.final_receipt);
   w.I64(r.receipt_final_state_at_ms); w.I64(r.receipt_gc_at_ms); w.U64(r.token_apply_index);
   w.Bool(r.token_expired); w.Bool(r.commit_input_semantic_v2);
-  w.U64(r.final_capability_validated_apply_index); return w.Finish();
+  w.LP(r.issued_capability_encoding); w.LP(r.final_capability_encoding); return w.Finish();
 }
 bool DecodeOperationRecord(const Bytes& encoded, OperationRecord* out, std::string* error) {
   Reader r(encoded); if (!BeginValue(&r, error)) return false; std::uint8_t state = 0;
@@ -602,7 +602,8 @@ bool DecodeOperationRecord(const Bytes& encoded, OperationRecord* out, std::stri
       !r.DigestValue(&out->commit_input_digest) || !r.Bool(&out->has_final_receipt))
     return Fail(error, "malformed operation record");
   out->commit_input_semantic_v2 = false;
-  out->final_capability_validated_apply_index = 0;
+  out->issued_capability_encoding.clear();
+  out->final_capability_encoding.clear();
   out->state = static_cast<OperationState>(state);
   if (out->has_final_receipt && !ReadReceipt(&r, &out->final_receipt))
     return Fail(error, "malformed final receipt");
@@ -615,8 +616,15 @@ bool DecodeOperationRecord(const Bytes& encoded, OperationRecord* out, std::stri
     return Fail(error, "token operation has premature receipt");
   if (!r.End() && !r.Bool(&out->commit_input_semantic_v2))
     return Fail(error, "malformed operation input version");
-  if (!r.End() && !r.U64(&out->final_capability_validated_apply_index))
-    return Fail(error, "malformed final capability watermark");
+  if (!r.End() && (!r.LP(&out->issued_capability_encoding) ||
+                   !r.LP(&out->final_capability_encoding)))
+    return Fail(error, "malformed operation capability history");
+  EvidenceCapabilityRecord capability;
+  if ((!out->issued_capability_encoding.empty() &&
+       !DecodeEvidenceCapability(out->issued_capability_encoding, &capability, error)) ||
+      (!out->final_capability_encoding.empty() &&
+       !DecodeEvidenceCapability(out->final_capability_encoding, &capability, error)))
+    return Fail(error, "malformed operation capability history");
   return EndValue(r, error);
 }
 
