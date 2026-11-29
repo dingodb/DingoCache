@@ -436,6 +436,14 @@ class RdmaTransportTestPeer {
     return transport->Acquire(node, RdmaTransport::Lane::kData, options).conn;
   }
 
+  static RdmaTransport::AcquireResult AcquireDataResult(
+      RdmaTransport* transport, const std::string& node,
+      bool force_new = false) {
+    RdmaTransport::AcquireOptions options;
+    options.force_new = force_new;
+    return transport->Acquire(node, RdmaTransport::Lane::kData, options);
+  }
+
   // A confirming dial (ConfirmRefusal's Acquire) on `rail`.
   static RdmaTransport::Conn* AcquireRefusalCheck(RdmaTransport* transport,
                                                   const std::string& node,
@@ -2379,6 +2387,41 @@ PeerTopology PublishedPeer(const std::string& address,
 }
 
 }  // namespace
+
+TEST(RdmaLoopback, FreshAcquireResultRetainsMetadataAndOwnership) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+  ScopedEnv tiers("DFKV_RDMA_RAIL_TIERS", nullptr);
+  ScopedEnv keepalive("DFKV_RDMA_KEEPALIVE_MS", "0");
+  ScopedEnv idle_reaper("DFKV_RDMA_IDLE_MS", "0");
+  RdmaNode node("acquire-result");
+  ASSERT_FALSE(node.rsrv->DeviceNames().empty());
+  RdmaTransport transport(kMaxMsg, node.rsrv->DeviceNames().front());
+  RdmaTransportTestPeer::StopMaintenance(&transport);
+  transport.OnPeerTopology(PublishedPeer(node.addr, "acquire-result-peer"));
+  const auto resources_before =
+      RdmaTransportTestPeer::UsedResources(transport);
+
+  {
+    const auto acquired =
+        RdmaTransportTestPeer::AcquireDataResult(&transport, node.addr);
+    ASSERT_NE(acquired.conn, nullptr);
+    EXPECT_FALSE(acquired.from_pool);
+    EXPECT_EQ(acquired.attempted_rail, std::optional<size_t>{0});
+    EXPECT_EQ(acquired.failure, decltype(acquired.failure)::kNone);
+    // Status is consumed only on failure; success retains its initializer.
+    EXPECT_EQ(acquired.status, Status::kIOError);
+    EXPECT_FALSE(acquired.device_frame_closed);
+    RdmaTransportTestPeer::ReleaseData(&transport, node.addr, acquired.conn);
+  }
+
+  EXPECT_EQ(RdmaTransportTestPeer::DataPoolSize(&transport, node.addr), 1u);
+  EXPECT_EQ(RdmaTransportTestPeer::DropAllPooled(&transport), 1u);
+  const auto resources_after = RdmaTransportTestPeer::UsedResources(transport);
+  EXPECT_EQ(resources_after.endpoints, resources_before.endpoints);
+  EXPECT_EQ(resources_after.qps, resources_before.qps);
+  EXPECT_EQ(resources_after.wr_slots, resources_before.wr_slots);
+  EXPECT_EQ(resources_after.registered_bytes, resources_before.registered_bytes);
+}
 
 TEST(RdmaLoopback, BurstPoolRetainsRecurringConcurrency) {
   if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
@@ -7881,6 +7924,61 @@ TEST(RdmaLoopback, PutPostedOnAProvenPooledConnectionIsNotSentAgain) {
   for (const auto& item : batch) EXPECT_EQ(node.CacheDirectCalls(item.key), 1u);
   EXPECT_EQ(counter("dfkv_rdma_client_stale_pool_retries_total"), 0);
   EXPECT_EQ(counter("dfkv_rdma_client_stale_pool_connections_total"), 0);
+}
+
+// CacheFromMulti preserves progress made before a later one-segment item's
+// posted WRITE fails: the error does not reset the first item's completion
+// or replay either item on a new connection. Each item is exactly 4 KiB and
+// therefore inline at the explicit threshold, so no lease READY reply shifts
+// the completion-fault window numbers.
+TEST(RdmaLoopback,
+     CacheFromMultiKeepsEarlierSuccessAfterPostedFailureWithoutReplay) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+  ScopedEnv keepalive("DFKV_RDMA_KEEPALIVE_MS", "0");
+  ScopedEnv rail_tiers("DFKV_RDMA_RAIL_TIERS", nullptr);
+  ScopedEnv inline_threshold("DFKV_RDMA_INLINE_PUT_MAX_BYTES", "4096");
+  ScopedEnv local_fault("DFKV_RDMA_TEST_COMPLETION_FAULT", nullptr);
+  ScopedEnv endpoint_fault("DFKV_RDMA_TEST_ENDPOINT_COMPLETION_FAULT",
+                           nullptr);
+  const std::string rail = SingleTestRail();
+  if (rail.empty()) GTEST_SKIP() << "no ACTIVE RDMA device";
+  ScopedEnv one_rail("DFKV_RDMA_DEV", rail.c_str());
+  RdmaNode node("sg-posted-failure");
+  RdmaTransport rt(kMaxMsg, rail);
+  const std::string first = PatternValue(4096, 7);
+  const std::string second = PatternValue(4096, 11);
+  const auto key = [](const std::string& name) {
+    return ToBlockKey(SelfHdr(), name);
+  };
+  const std::vector<CacheSrcMulti> batch = {
+      {key("sg-posted-0"), {{first.data(), first.size()}}},
+      {key("sg-posted-1"), {{second.data(), second.size()}}}};
+  const auto counter = [&](const std::string& name) {
+    return CounterVal(rt.MetricsText(), name);
+  };
+  const long opened = counter("dfkv_rdma_client_conns_opened_total");
+  const long writes = counter("dfkv_rdma_client_v2_put_writes_total");
+  const long retries = counter("dfkv_rdma_client_stale_pool_retries_total");
+
+  std::vector<Status> statuses;
+  {
+    ScopedEnv fault("DFKV_RDMA_TEST_ENDPOINT_COMPLETION_FAULT", "1:1:2");
+    statuses = rt.CacheFromMulti(node.addr, batch);
+  }
+  EXPECT_EQ(statuses,
+            (std::vector<Status>{Status::kOk, Status::kIOError}));
+  EXPECT_EQ(node.CacheDirectCalls(batch[0].key), 1u);
+  EXPECT_EQ(node.CacheDirectCalls(batch[1].key), 1u)
+      << "the failed item's WRITE was posted before the injected completion";
+  EXPECT_EQ(counter("dfkv_rdma_client_conns_opened_total"), opened + 1);
+  EXPECT_EQ(counter("dfkv_rdma_client_v2_put_writes_total"), writes + 2)
+      << "neither posted item was sent again";
+  EXPECT_EQ(counter("dfkv_rdma_client_stale_pool_retries_total"), retries);
+
+  std::string out(first.size(), '\0');
+  EXPECT_EQ(rt.Range(node.addr, batch[0].key, 0, first.size(), &out),
+            Status::kOk);
+  EXPECT_EQ(out, first);
 }
 
 // Polls until the counter has reached at least `at_least`.
