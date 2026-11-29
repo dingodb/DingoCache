@@ -451,7 +451,7 @@ def main():
         negative_restored = cluster.wait_debug(
             "negative-restart", require_snapshot_load=follower)
         assert all(state["receipt"]["outcome"] == 11 and
-                   state["receipt"]["apply_index"] == negative_apply_index
+                   integer(state["receipt"]["apply_index"]) == integer(negative_apply_index)
                    for state in negative_restored.values())
         assert after_tail[leader]["receipt"]["lease_expire_at_ms"] == t0 + 701000
         follower_log = "\n".join(path.read_text(errors="replace")
