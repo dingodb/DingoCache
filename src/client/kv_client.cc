@@ -4135,11 +4135,17 @@ void KVClient::RetainNode(const std::string& node, uint64_t tenant,
   for (size_t begin = 0; begin < idx.size(); begin += kRetainMaxKeys) {
     const size_t n = std::min(kRetainMaxKeys, idx.size() - begin);
     std::vector<BlockKey> chunk(n);
-    for (size_t m = 0; m < n; ++m) chunk[m] = bkeys[idx[begin + m]];
+    uint32_t touched_shards = 0;
+    for (size_t m = 0; m < n; ++m) {
+      chunk[m] = bkeys[idx[begin + m]];
+      touched_shards |= uint32_t{1} <<
+                        (chunk[m].digest_lo % kRetainDebounceShards);
+    }
     std::string payload(RetainPayloadBytes(n), '\0');
     EncodeRetainPayload(&payload[0], req.ttl_s, req.mode, chunk.data(), n);
-    uint64_t epochs[kRetainDebounceShards];
+    uint64_t epochs[kRetainDebounceShards] = {};
     for (size_t sh = 0; sh < kRetainDebounceShards; ++sh) {
+      if ((touched_shards & (uint32_t{1} << sh)) == 0) continue;
       std::lock_guard<std::mutex> lk(retain_debounce_[sh].mu);
       epochs[sh] = retain_debounce_[sh].forget_epoch;
     }
