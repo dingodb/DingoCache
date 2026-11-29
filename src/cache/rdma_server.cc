@@ -256,6 +256,10 @@ RdmaServer::RdmaServer(Handler handler, size_t max_msg,
   dev_name_ = anchor_devs_.front();
   session_fd_enabled_ =
       config_dump::EnvBool("DFKV_RDMA_SESSION_FD", false);
+  fused_pull_release_offered_ =
+      config_dump::EnvBool("DFKV_RDMA_FUSED_PULL_RELEASE", false);
+  config_dump::RecordResolved("DFKV_RDMA_FUSED_PULL_RELEASE",
+                              fused_pull_release_offered_ ? "1" : "0");
   const RdmaServerMwSettings mw = RdmaServerMwFromEnv();
   mw_enabled_ = mw.enabled;
   mw_floor_us_ = mw.floor_ms * 1000;

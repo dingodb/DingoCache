@@ -52,6 +52,12 @@ struct RdmaTransport::Conn {
   // Off for pooled conns predating the opt-in and for peers without support.
   bool leased_put = false;
   bool leased_put_supported = false;
+  // Explicitly negotiated same-slot FPR3; pending grants are per pull slot
+  // and remain owned by this QP until a later compound response or teardown.
+  bool fused_pull_release = false;
+  bool fused_pull_release_supported = false;
+  std::vector<rdma::DynamicPullReady> fused_grants;
+  std::vector<bool> fused_pending;
   bool active_counted = false;
   bool live_counted = false;
   bool visited = true;  // guarded by RdmaTransport::mu_ while idle

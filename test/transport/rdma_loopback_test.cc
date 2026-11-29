@@ -14371,6 +14371,195 @@ bool PrepareWindowed(RdmaNode& node, PinnedPullPeer& peer, const BlockKey& key,
   return false;
 }
 
+void ExerciseActualFusedClient(bool use_uring) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+#ifndef DFKV_WITH_URING
+  if (use_uring) GTEST_SKIP() << "io_uring not compiled";
+#endif
+  ScopedEnv mw("DFKV_RDMA_SERVER_MW", "1");
+  ScopedEnv quarantine_ms("DFKV_RDMA_SERVER_MW_QUARANTINE_MS", "1");
+  ScopedEnv quarantine_max_ms("DFKV_RDMA_SERVER_MW_QUARANTINE_MAX_MS", "1");
+  ScopedEnv uring("DFKV_SERVER_URING", use_uring ? "1" : "0");
+  ScopedEnv depth("DFKV_RDMA_DEPTH", "1");
+  ScopedEnv opt_in("DFKV_RDMA_FUSED_PULL_RELEASE", "1");
+  SmallRamTier ram_env;
+  ScopedEnv fused_ram_bytes{"DFKV_RAM_TIER_BYTES", "2097152"};
+  RdmaNode node(use_uring ? "fused-client-uring" : "fused-client-sync",
+                kMaxMsg, false, /*prepare_reads=*/use_uring);
+  if (MwMode(*node.rsrv) != 1) GTEST_SKIP() << kNoWindows;
+  ASSERT_EQ(node.rsrv->UseUringPath(), use_uring);
+  const BlockKey first_key = ToBlockKey(SelfHdr(), "fused-client-first");
+  const BlockKey second_key = ToBlockKey(SelfHdr(), "fused-client-second");
+  const BlockKey missing_key = ToBlockKey(SelfHdr(), "fused-client-missing");
+  const std::string first = PatternValue(100003, 207);
+  const std::string second = PatternValue(120007, 231);
+  ASSERT_TRUE(KvNodeServerTestPeer::Promote(*node.srv, first_key, first));
+
+  // Prove both values really have registered MW grants before measuring the
+  // real RdmaTransport. In particular this is not an exact-MR fallback test.
+  PinnedPullPeer warmup;
+  ASSERT_TRUE(warmup.Open(node, 1, false, kMaxMsg,
+                         rdma::kDevFrameRequestFusedPullRelease));
+  rdma::DynamicPullReady old;
+  std::string out;
+  ASSERT_TRUE(PrepareWindowed(node, warmup, first_key, 0, first.size(), &old));
+  ASSERT_TRUE(warmup.Read(old, &out));
+  EXPECT_EQ(out, first);
+  ASSERT_TRUE(KvNodeServerTestPeer::Promote(*node.srv, second_key, second));
+  ASSERT_TRUE(warmup.Release(first_key, old));
+  ASSERT_TRUE(PrepareWindowed(node, warmup, second_key, 0, second.size(),
+                             &old));
+  ASSERT_TRUE(warmup.Read(old, &out));
+  EXPECT_EQ(out, second);
+  ASSERT_TRUE(warmup.Release(second_key, old));
+  RdmaServerTestPeer::MwReleaseQuarantine(node.rsrv.get());
+  EXPECT_EQ(RdmaServerTestPeer::MwQuarantinedBytes(*node.rsrv), 0u);
+
+  RdmaTransport rt(kMaxMsg);
+  rt.OnPeerTopology(PublishedPeer(node.addr, "fused-client"));
+  const long invalid_before = MwCounter(*node.rsrv, "dfkv_rdma_server_mw_invalidations_total");
+  const long fallback_before =
+      MwCounter(*node.rsrv, "dfkv_rdma_server_mw_fallback_grants_total");
+  const size_t exact_before = rdma::RcEndpoint::LeaseReadMrActive();
+  const long standalone_releases_before = CounterVal(
+      rt.MetricsText(), "dfkv_rdma_client_pull_releases_total");
+  const long pull_reads_before =
+      CounterVal(rt.MetricsText(), "dfkv_rdma_client_pull_reads_total");
+  const uint64_t uring_replies_before = node.rsrv->UringRepliesPosted();
+  auto fused_metric = [&](const char* name) {
+    return CounterVal(rt.MetricsText(), name);
+  };
+  auto pull = [&](const BlockKey& key, const std::string& expected,
+                  Status expected_status) {
+    std::string value(expected.size(), '\0');
+    std::vector<uint64_t> lens;
+    const auto statuses = rt.RangeInto(node.addr, {key},
+                                       {{value.data(), value.size()}}, &lens);
+    EXPECT_EQ(statuses.size(), 1u);
+    if (!statuses.empty()) EXPECT_EQ(statuses[0], expected_status);
+    if (expected_status == Status::kOk) EXPECT_EQ(value, expected);
+  };
+  ASSERT_EQ(fused_metric("dfkv_rdma_client_fused_pull_connections_total"), 0);
+
+  pull(first_key, first, Status::kOk);
+  // The first negotiated grant remains pending on this actual transport QP;
+  // no separate legacy release is sent and no exact-MR fallback is needed.
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_connections_total"), 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_prepare_requests_total"), 0);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_ready_responses_total"), 0);
+  EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_pull_releases_total"),
+            standalone_releases_before);
+  EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_invalidations_total"),
+            invalid_before);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), exact_before);
+  EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_pull_reads_total"),
+            pull_reads_before + 1);
+
+  const long binds_first = MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total");
+  pull(second_key, second, Status::kOk);
+  // On the second pull the real client sends previous slot+generation and
+  // consumes the compound response, then retains the new grant exactly once.
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_prepare_requests_total"), 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_ready_responses_total"), 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 1);
+  EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_invalidations_total"),
+            invalid_before + 1);
+  EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total"), binds_first + 1);
+  EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_fallback_grants_total"),
+            fallback_before);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), exact_before);
+  EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_pull_releases_total"),
+            standalone_releases_before);
+  EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_pull_reads_total"),
+            pull_reads_before + 2);
+
+  const long binds_second = MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total");
+  pull(missing_key, second, Status::kNotFound);
+  // Status-only FPR3 retires the previous grant without inventing a new bind.
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_prepare_requests_total"), 2);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_ready_responses_total"), 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_status_responses_total"), 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 0);
+  EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_invalidations_total"),
+            invalid_before + 2);
+  EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total"), binds_second);
+  EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_fallback_grants_total"),
+            fallback_before);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_release_rejections_total"), 0);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), exact_before);
+  EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_pull_releases_total"),
+            standalone_releases_before);
+  EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_pull_reads_total"),
+            pull_reads_before + 2);
+
+  // A named publication must make each replacement QP a true capability
+  // cache hit. Its second pull on that same QP proves compound generations;
+  // a third QP repeats that cold-then-compound sequence for status-only.
+  ASSERT_TRUE(RdmaTransportTestPeer::HasCapabilities(&rt, node.addr));
+  const long probes_before_cached =
+      CounterVal(rt.MetricsText(), "dfkv_rdma_client_v2_probe_attempts_total");
+  const long connections_before_cached =
+      fused_metric("dfkv_rdma_client_fused_pull_connections_total");
+  const long prepares_before_cached =
+      fused_metric("dfkv_rdma_client_fused_prepare_requests_total");
+  const long ready_before_cached =
+      fused_metric("dfkv_rdma_client_fused_ready_responses_total");
+  const long statuses_before_cached =
+      fused_metric("dfkv_rdma_client_fused_status_responses_total");
+  ASSERT_EQ(RdmaTransportTestPeer::DropAllPooled(&rt), 1u);
+  EXPECT_TRUE(RdmaTransportTestPeer::HasCapabilities(&rt, node.addr));
+  pull(first_key, first, Status::kOk);
+  // A fresh QP has no previous grant to fuse yet.
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_connections_total"),
+            connections_before_cached + 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_prepare_requests_total"),
+            prepares_before_cached);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_ready_responses_total"),
+            ready_before_cached);
+  pull(second_key, second, Status::kOk);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_prepare_requests_total"),
+            prepares_before_cached + 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_ready_responses_total"),
+            ready_before_cached + 2);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 1);
+  EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_v2_probe_attempts_total"),
+            probes_before_cached);
+  ASSERT_EQ(RdmaTransportTestPeer::DropAllPooled(&rt), 1u);
+  EXPECT_TRUE(RdmaTransportTestPeer::HasCapabilities(&rt, node.addr));
+  pull(first_key, first, Status::kOk);
+  pull(missing_key, second, Status::kNotFound);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_connections_total"),
+            connections_before_cached + 2);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_prepare_requests_total"),
+            prepares_before_cached + 2);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_ready_responses_total"),
+            ready_before_cached + 2);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_status_responses_total"),
+            statuses_before_cached + 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 0);
+  EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_v2_probe_attempts_total"),
+            probes_before_cached);
+  EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_fallback_grants_total"),
+            fallback_before);
+  EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), exact_before);
+  EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_pull_releases_total"),
+            standalone_releases_before);
+  if (use_uring) {
+    EXPECT_EQ(node.rsrv->UringInitFallbacks(), 0u);
+    EXPECT_GT(node.rsrv->UringRepliesPosted(), uring_replies_before);
+  }
+}
+
+TEST(RdmaFusedClient, CompoundPullRetiresAcrossPendingGenerationsSync) {
+  ExerciseActualFusedClient(false);
+}
+
+TEST(RdmaFusedClient, CompoundPullRetiresAcrossPendingGenerationsUring) {
+  ExerciseActualFusedClient(true);
+}
+
 // Withholds an actually polled LOCAL_INV completion, rather than delaying a
 // fake clock or pretending a posted WR completed. Replay returns that exact WC.
 struct HeldInvalidateCqe {

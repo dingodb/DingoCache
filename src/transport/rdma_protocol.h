@@ -588,17 +588,21 @@ inline size_t EncodeV2DynamicOnlyReadiness(
 // granted it. Byte 0 must be 1 plus only bits the client asked for.
 inline bool DecodeV2DynamicOnlyReadiness(
     const char* in, size_t bytes, RecvSegmentInfo* info,
-    bool* session_fd = nullptr, bool* read_depth = nullptr) {
+    bool* session_fd = nullptr, bool* read_depth = nullptr,
+    bool* fused_pull_release = nullptr) {
   if (bytes != kV2DynamicOnlyReadinessBytes) return false;
   const uint8_t flags = static_cast<uint8_t>(in[0]);
   const uint8_t allowed =
       1 | (session_fd ? kV2ReadinessSessionFd : 0) |
-      (read_depth ? kV2ReadinessReadDepth : 0);
+      (read_depth ? kV2ReadinessReadDepth : 0) |
+      (fused_pull_release ? kV2ReadinessFusedPullRelease : 0);
   if ((flags & 1) == 0 || (flags & ~allowed) != 0) return false;
   if (session_fd != nullptr)
     *session_fd = (flags & kV2ReadinessSessionFd) != 0;
   if (read_depth != nullptr)
     *read_depth = (flags & kV2ReadinessReadDepth) != 0;
+  if (fused_pull_release != nullptr)
+    *fused_pull_release = (flags & kV2ReadinessFusedPullRelease) != 0;
   return DecodeRecvSegmentInfo(in + 1, info);
 }
 

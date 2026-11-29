@@ -544,5 +544,36 @@ TEST(RdmaFusedProtocol, EncoderRejectsEveryInvalidCombination) {
   reject(value, "encoder status-only with rejected release");
 }
 
+TEST(RdmaFusedProtocol, ProductionReadinessRequiresExplicitFusedAck) {
+  const RecvSegmentInfo info{0x1000, 7, 2 * kV2DataOffset};
+  char probe[kV2ProbeReplyBytes];
+  EncodeV2ProbeReply(probe, kV2ProbeCapFusedPullRelease);
+  char request[kDevNameBytes];
+  EncodeDevFrame("ib0", 4096 | kDevFrameRequestFusedPullRelease, request);
+  char acked[kV2DynamicOnlyReadinessBytes];
+  EncodeV2DynamicOnlyReadiness(info, acked);
+  acked[0] = static_cast<char>(static_cast<uint8_t>(acked[0]) |
+                               kV2ReadinessFusedPullRelease);
+  RecvSegmentInfo out;
+  bool fused_ack = false;
+  // A legacy consumer refuses an unrequested new bit; an opted-in client
+  // accepts it only after the full probe/request/readiness phase all agrees.
+  EXPECT_FALSE(DecodeV2DynamicOnlyReadiness(acked, sizeof(acked), &out));
+  ASSERT_TRUE(DecodeV2DynamicOnlyReadiness(acked, sizeof(acked), &out, nullptr,
+                                           nullptr, &fused_ack));
+  EXPECT_TRUE(fused_ack);
+  EXPECT_TRUE(V2FusedPullReleaseNegotiated(
+      true, probe, request, static_cast<uint8_t>(acked[0])));
+  acked[0] = static_cast<char>(static_cast<uint8_t>(acked[0]) &
+                               ~kV2ReadinessFusedPullRelease);
+  fused_ack = true;
+  ASSERT_TRUE(DecodeV2DynamicOnlyReadiness(acked, sizeof(acked), &out, nullptr,
+                                           nullptr, &fused_ack));
+  EXPECT_FALSE(fused_ack);
+  EXPECT_FALSE(V2FusedPullReleaseNegotiated(
+      true, probe, request, static_cast<uint8_t>(acked[0])));
+  EXPECT_FALSE(V2FusedPullReleaseNegotiated(false, probe, request, true));
+}
+
 }  // namespace
 }  // namespace dfkv::rdma

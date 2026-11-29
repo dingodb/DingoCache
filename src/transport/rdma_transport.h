@@ -407,7 +407,9 @@ class RdmaTransport : public Transport {
                       bool* leased_put_supported = nullptr,
                       int connect_ms = 0, int io_ms = 0,  // 0: defaults
                       bool* session_fd_supported = nullptr,
-                      bool* read_depth_supported = nullptr) const;
+                      bool* read_depth_supported = nullptr,
+                      bool* fused_pull_release_supported = nullptr,
+                      char* fused_probe_reply = nullptr) const;
   // A buffer of the caller could not be registered on `c`. Marks the
   // connection so that its teardown charges neither rail nor peer.
   void NoteLocalRegistrationFailure(Conn* c, size_t bytes);
@@ -425,6 +427,9 @@ class RdmaTransport : public Transport {
     bool leased_put = false;
     bool session_fd = false;
     bool read_depth = false;
+    bool fused_pull_release = false;
+    // Exact validated eight-byte V2 probe reply, not a simulated capability.
+    uint64_t fused_probe_reply = 0;
   };
   std::unordered_map<std::string, PeerCapability> peer_capabilities_;
   void InvalidateCapabilities(const std::string& node,
@@ -513,6 +518,8 @@ class RdmaTransport : public Transport {
   // retry exhaustion. One more descriptor per pooled connection.
   bool session_fd_enabled_ = false;
   bool pipelined_reads_ = false;  // DFKV_RDMA_PIPELINED_READS
+  // Opt-in FPR3 and retained same-slot grants; default remains PPR2/DPR2.
+  bool allow_opt_in_pending_ = false;
   // Pooled connections dropped before reuse because the server had closed
   // their session channel.
   std::atomic<uint64_t> session_closed_reaps_{0};
@@ -680,6 +687,11 @@ class RdmaTransport : public Transport {
   std::atomic<uint64_t> pull_failures_{0};
   std::atomic<uint64_t> pull_releases_{0};
   std::atomic<uint64_t> pull_release_failures_{0};
+  std::atomic<uint64_t> fused_pull_conns_{0};
+  std::atomic<uint64_t> fused_prepare_requests_{0};
+  std::atomic<uint64_t> fused_ready_responses_{0};
+  std::atomic<uint64_t> fused_status_responses_{0};
+  std::atomic<uint64_t> fused_release_rejections_{0};
   std::atomic<uint64_t> keepalive_attempts_{0};
   std::atomic<uint64_t> keepalive_successes_{0};
   std::atomic<uint64_t> keepalive_failures_{0};
