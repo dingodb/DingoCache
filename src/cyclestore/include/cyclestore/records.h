@@ -251,6 +251,9 @@ struct FinalFenceResetGuard {
 Digest Sha256(const std::uint8_t* data, std::size_t size);
 Digest Sha256(const Bytes& data);
 std::string HexDigest(const Digest& digest);
+std::optional<Digest> ComputeFamilyId(const FamilyKey& family);
+std::optional<Digest> ComputeNodePathDigest(const Digest& parent_path_digest,
+                                            const Bytes& page_hash);
 
 Bytes EncodeFamilyKey(const FamilyKey& family);
 bool DecodeFamilyKey(const Bytes& encoded, FamilyKey* family, std::string* error);
