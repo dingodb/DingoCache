@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -111,6 +112,7 @@ struct EpochCommand {
 struct GcCommand {
   FamilyKey family;
   bool drop_fence = false;
+  std::uint32_t batch_limit = 64;
   std::uint64_t apply_index = 0;
   std::uint64_t term = 0;
   std::int64_t now_ms = 0;
@@ -173,6 +175,8 @@ class CycleStateMachine {
   ShardMeta MetaForTest() const;
   const std::string& LastErrorForTest() const;
   FsmProjection ProjectionForTest(const FamilyKey& family) const;
+  StoreStatus ReadExpiryForTest(std::int64_t now_ms, std::size_t limit,
+                                std::vector<StoredRecord>* records) const;
   StoreStatus CheckpointForTest(const std::string& path, CheckpointInfo* info);
   // Explicit differential-fault injection, mirroring S0's direct del nodes[path].
   StoreStatus CorruptDeleteNodeForTest(const FamilyKey& family, const Bytes& page_hash);
@@ -220,6 +224,8 @@ class CycleStateMachine {
   bool ValidateEvidence(const FamilyKey& family, const PathEvidenceRecord& path,
                         Digest* path_digest, Digest* evidence_digest,
                         LookupResult* failure) const;
+  bool NodeMatchesPath(const FamilyState& family, const NodeState& node,
+                       const PathEvidenceRecord& path, std::size_t depth) const;
   int32_t AliveDepth(FamilyState* family, const PathEvidenceRecord& path,
                      std::int64_t now, NodeId* deepest_existing);
   NodeId FindOnlineNode(const FamilyState& family, const Bytes& page_hash) const;
@@ -229,12 +235,21 @@ class CycleStateMachine {
   void AddIndexMutation(std::vector<RecordMutation>* mutations, const ExpiryIndexKey& key,
                         std::uint64_t generation, std::uint64_t epoch,
                         std::uint64_t apply_index);
+  bool AddFenceExpiry(const FamilyKey& family, FamilyFence* fence,
+                      std::vector<RecordMutation>* mutations,
+                      std::uint64_t apply_index);
   StoreStatus Persist(JournalEntry entry);
 
   std::unique_ptr<Store> store_;
   FsmConfig config_;
   ShardMeta meta_;
   bool clock_healthy_ = true;
+  bool recovery_required_ = false;  // Latched only after durable-but-underived apply.
+  std::map<std::string, std::set<Bytes>> expiry_keys_by_family_;
+  std::map<std::string, std::size_t> operation_counts_by_family_;
+  Bytes gc_cursor_;  // Performance-only scan cursor; records remain the durable truth.
+  std::vector<Bytes> pending_index_writes_;
+  std::vector<Bytes> pending_index_erases_;
   std::string last_error_;
   std::map<std::string, FamilyState> families_;
   std::map<std::string, OperationStateValue> operations_;

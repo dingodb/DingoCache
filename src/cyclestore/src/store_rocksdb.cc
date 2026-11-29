@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -44,6 +45,17 @@ std::size_t ColumnFamilyIndex(RecordKind kind) {
 
 rocksdb::Slice Slice(const Bytes& bytes) {
   return rocksdb::Slice(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
+std::string HexForLog(const Bytes& bytes) {
+  static const char digits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (const std::uint8_t byte : bytes) {
+    out.push_back(digits[byte >> 4]);
+    out.push_back(digits[byte & 15]);
+  }
+  return out;
 }
 
 StoreStatus Failure(StoreError error, std::string detail) {
@@ -183,6 +195,7 @@ struct Store::Impl {
   std::unique_ptr<rocksdb::DB> db;
   std::vector<rocksdb::ColumnFamilyHandle*> handles;
   mutable std::mutex apply_mutex;
+  std::atomic<StoreFault> pending_fault{StoreFault::kNone};
 
   ~Impl() {
     for (rocksdb::ColumnFamilyHandle* handle : handles) delete handle;
@@ -276,6 +289,9 @@ StoreStatus Store::Open(const OpenStoreOptions& options, std::unique_ptr<Store>*
 
 StoreStatus Store::ReadMeta(ShardMeta* meta) const {
   if (meta == nullptr) return Failure(StoreError::kInvalidArgument, "null shard meta output");
+  StoreFault expected = StoreFault::kReadMetaAfterWrite;
+  if (impl_->pending_fault.compare_exchange_strong(expected, StoreFault::kNone))
+    return Failure(StoreError::kIoError, "injected Store fault: ReadMeta after successful Write");
   std::string raw;
   const rocksdb::Status status = impl_->db->Get(rocksdb::ReadOptions(), impl_->handles[0],
                                                  Slice(EncodeShardMetaKey()), &raw);
@@ -335,13 +351,61 @@ StoreStatus Store::ScanRecords(RecordKind kind, std::vector<StoredRecord>* recor
   return {};
 }
 
+StoreStatus Store::ReadExpiryDueBatch(std::int64_t now_ms, std::size_t limit,
+                                      std::vector<StoredRecord>* records,
+                                      const Bytes* after_key, Bytes* next_key) const {
+  if (records == nullptr) return Failure(StoreError::kInvalidArgument, "null expiry batch output");
+  records->clear();
+  if (next_key != nullptr) next_key->clear();
+  if (limit == 0 || limit > 4096)
+    return Failure(StoreError::kInvalidArgument, "expiry batch limit must be in [1,4096]");
+  std::lock_guard<std::mutex> lock(impl_->apply_mutex);
+  std::unique_ptr<rocksdb::Iterator> iterator(
+      impl_->db->NewIterator(rocksdb::ReadOptions(), impl_->handles[5]));
+  std::vector<StoredRecord> selected;
+  selected.reserve(limit);
+  if (after_key != nullptr && !after_key->empty()) {
+    iterator->Seek(Slice(*after_key));
+    if (iterator->Valid() && iterator->key().compare(Slice(*after_key)) == 0) iterator->Next();
+  } else {
+    iterator->SeekToFirst();
+  }
+  for (; iterator->Valid() && selected.size() < limit; iterator->Next()) {
+    ExpiryIndexKey key;
+    std::string decode_error;
+    const rocksdb::Slice raw_key = iterator->key();
+    const Bytes key_bytes(raw_key.data(), raw_key.data() + raw_key.size());
+    if (!DecodeExpiryIndexKey(key_bytes, &key, &decode_error))
+      return Failure(StoreError::kCorruption, decode_error);
+    // Retention covers the complete retry window; its exact endpoint is not
+    // yet collectable. This also agrees with S0's strict gc_at < now rule.
+    if (key.gc_at_ms >= now_ms) break;
+    ExpiryIndex value;
+    const rocksdb::Slice raw_value = iterator->value();
+    const Bytes value_bytes(raw_value.data(), raw_value.data() + raw_value.size());
+    if (!DecodeExpiryIndex(value_bytes, &value, &decode_error))
+      return Failure(StoreError::kCorruption, decode_error);
+    selected.push_back(StoredRecord{RecordKind::kExpiryIndex, std::move(key_bytes),
+                                    std::move(value_bytes)});
+  }
+  if (next_key != nullptr && selected.size() == limit && iterator->Valid())
+    *next_key = selected.back().key;
+  if (!iterator->status().ok()) return FromRocks(iterator->status(), "bounded expiry scan");
+  *records = std::move(selected);
+  return {};
+}
+
 StoreStatus Store::ApplyLocalBatch(const JournalEntry& entry) {
   if (impl_->read_only) return Failure(StoreError::kInvalidArgument, "read-only store cannot apply");
   if (entry.apply_index == 0 || entry.command_ordinal == 0)
     return Failure(StoreError::kInvalidArgument, "apply index and command ordinal must be nonzero");
   std::lock_guard<std::mutex> lock(impl_->apply_mutex);
+  // ReadMeta-after-write faults belong to the next caller read, not this
+  // mandatory pre-write sequencing read. Keep one-shot injection pending.
+  const StoreFault injected = impl_->pending_fault.exchange(StoreFault::kNone);
   ShardMeta meta;
   StoreStatus status = ReadMeta(&meta);
+  impl_->pending_fault.store(injected);
   if (!status.ok()) return status;
   if (entry.apply_index != meta.last_applied_index + 1)
     return Failure(StoreError::kApplyIndexConflict,
@@ -351,8 +415,11 @@ StoreStatus Store::ApplyLocalBatch(const JournalEntry& entry) {
   for (const auto& mutation : entry.mutations) {
     Bytes mutation_key{static_cast<std::uint8_t>(mutation.kind)};
     mutation_key.insert(mutation_key.end(), mutation.key.begin(), mutation.key.end());
-    if (!mutation_keys.insert(std::move(mutation_key)).second)
-      return Failure(StoreError::kInvalidArgument, "duplicate record key in atomic batch");
+    if (!mutation_keys.insert(mutation_key).second) {
+      return Failure(StoreError::kInvalidArgument,
+                     "duplicate record key in atomic batch: kind=" +
+                         std::to_string(static_cast<unsigned>(mutation.kind)) + " hex=" + HexForLog(mutation_key));
+    }
     const std::size_t cf = ColumnFamilyIndex(mutation.kind);
     if (cf == kColumnFamilyCount || mutation.kind == RecordKind::kShardMeta ||
         mutation.kind == RecordKind::kCheckpoint)
@@ -391,10 +458,13 @@ StoreStatus Store::ApplyLocalBatch(const JournalEntry& entry) {
                                        static_cast<std::uint64_t>(entry.command_ordinal) + 1);
   const Bytes meta_value = EncodeShardMeta(meta);
   batch.Put(impl_->handles[0], Slice(EncodeShardMetaKey()), Slice(meta_value));
+  if (ConsumeFailureForTest(StoreFault::kWrite))
+    return Failure(StoreError::kIoError, "injected Store fault: RocksDB Write failed");
   rocksdb::WriteOptions write_options;
   write_options.sync = impl_->sync_writes;
   write_options.disableWAL = false;
-  return FromRocks(impl_->db->Write(write_options, &batch), "atomic local business batch");
+  return FromRocks(impl_->db->Write(write_options, &batch),
+                   "atomic local business batch");
 }
 
 StoreStatus Store::CanonicalStateDigest(Digest* digest) const {
@@ -561,6 +631,12 @@ StoreStatus Store::VerifyCheckpoint(const std::string& path, const CheckpointInf
 
 const std::string& Store::path() const { return impl_->path; }
 bool Store::read_only() const { return impl_->read_only; }
+void Store::InjectFailureForTest(StoreFault fault) { impl_->pending_fault.store(fault); }
+bool Store::ConsumeFailureForTest(StoreFault fault) {
+  if (fault == StoreFault::kNone) return false;
+  StoreFault expected = fault;
+  return impl_->pending_fault.compare_exchange_strong(expected, StoreFault::kNone);
+}
 
 const char* StoreErrorName(StoreError error) {
   switch (error) {
