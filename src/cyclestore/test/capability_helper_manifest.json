@@ -2,10 +2,11 @@
   "schema": "cyclestore-capability-helper-closure-v1",
   "origin": {
     "worktree": "cyclestore-pr634-main-reviewfix-GxAsgC",
-    "source_head": "c06848f8d40fc7b5b13e0bfca285a693cf011ca4",
+    "source_head": "384106e52cae51a4f2902b2d0b7cda75cdfaa9b1",
     "integration_preview": "92032bb957e68c5a9e368508107b2d563481398d",
+    "actual_merged_main": "1df1493f145ff5ddf408a60a7aa067d7fc865a4f",
     "base_path": "src/cyclestore/test",
-    "prepared_only": true
+    "prepared_only": false
   },
   "runtime_verified_files": {
     "raft_integration_test.py": "c689404406df25fbac16292b4aebbf27d8b5bef67cbaf62dbb41617bc9153ff9",
@@ -16,5 +17,5 @@
     "persistent_cycle_client.cc": "2d9d3e60a5fbcd96dd1410edca47b09f44bab29658d446f2efd591ba66ecd36d",
     "store_perf_audit_main.cc": "7579eae0fa889f72202e839a5f2adca98d885dca83f4b0fcc75b4c198182644f"
   },
-  "notes": "Prepared main-relative candidate: source_head is the integration commit immediately before this identity-only manifest update, and integration_preview is the local verified PR631-plus-main preview, not an actual upstream merge. The runtime hashes identify the actual recomposed helpers, including the restored PR631/main evidence assertions and the adapter append-depth repair; they are not claimed to be byte-identical to the old S4 origin. Both C++ hashes likewise identify the exact helper sources in this candidate."
+  "notes": "Main-connected candidate provenance only, not a production-readiness claim. source_head is the validated source parent before the actual-main connection and this provenance update. actual_merged_main is the observed upstream PR631 merge; integration_preview has exactly the same tree as that merge. The runtime hashes identify the actual recomposed helpers, including the restored PR631/main evidence assertions, deterministic malformed-RPC coverage, and the adapter append-depth repair; they are not claimed to be byte-identical to the old S4 origin. Both C++ hashes likewise identify the exact helper sources in this candidate."
 }
