@@ -3,6 +3,7 @@
 
 import base64
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,11 @@ def b64(value):
 
 
 class BusinessCluster(Cluster):
+    def __init__(self, binary, scenario, snapshot_evidence_binary=None):
+        super().__init__(binary, scenario)
+        self.snapshot_evidence_binary = (
+            snapshot_evidence_binary or Path(self.binary).with_name("raft_snapshot_evidence"))
+
     def start(self, index):
         data = self.root / f"replica-{index}"
         data.mkdir(parents=True, exist_ok=True)
@@ -51,7 +57,7 @@ class BusinessCluster(Cluster):
             env={**os.environ, "HISTFILE": "/dev/null"})
         self.processes[index] = process
         self.observe("business_process_start", replica=index, pid=process.pid,
-                     log=log_path)
+                     log=log_path, command=command)
 
     def record_call(self, command, started, completed):
         record = {
@@ -116,6 +122,24 @@ class BusinessCluster(Cluster):
                      name=name, response=completed.stdout.strip())
         return response
 
+    def verify_actual_snapshot_identity(self, index):
+        snapshot_root = self.root / f"replica-{index}" / "snapshot"
+        snapshots = sorted(snapshot_root.glob("snapshot_[0-9]*"))
+        assert snapshots, f"no completed snapshot directory under {snapshot_root}"
+        for snapshot in snapshots:
+            command = [str(self.snapshot_evidence_binary), str(snapshot)]
+            started = time.time()
+            completed = subprocess.run(command, text=True, capture_output=True, timeout=20)
+            with self.command_log.open("a") as output:
+                output.write(json.dumps({
+                    "time_unix_ms": int(started * 1000), "scenario": self.root.name,
+                    "command": command, "returncode": completed.returncode,
+                    "stdout": completed.stdout, "stderr": completed.stderr,
+                }, sort_keys=True) + "\n")
+            self.observe("actual_snapshot_identity", replica=index,
+                         snapshot=snapshot, response=completed.stdout.strip())
+            assert completed.returncode == 0, completed.stderr
+
     def set_clocks(self, now_ms, indexes=(0, 1, 2)):
         for index in indexes:
             if self.processes[index] is not None and self.processes[index].poll() is None:
@@ -131,7 +155,7 @@ class BusinessCluster(Cluster):
                 latest = {index: self.debug(index, operation_id) for index in indexes}
                 ok = True
                 for state in latest.values():
-                    if not state["invariants"]:
+                    if not state["invariants"] or not state["canonical_state_ok"]:
                         ok = False
                     if not state["token"].get("found", False):
                         ok = False
@@ -144,6 +168,10 @@ class BusinessCluster(Cluster):
                               for state in latest.values()}) == 1
                 if ok and len({json.dumps(state["meta"], sort_keys=True)
                                for state in latest.values()}) == 1:
+                    if len({json.dumps(state["fence"], sort_keys=True)
+                            for state in latest.values()}) != 1:
+                        ok = False
+                if ok:
                     self.observe("business_debug_match", operation=operation_id,
                                  replicas=list(indexes))
                     return latest
@@ -240,6 +268,7 @@ def main():
 
         cold_lookup = cluster.business(leader, "lookup", lookup_request("cold"), "cold-lookup")
         assert cold_lookup["result"] == RESULT["ok"]
+        assert cold_lookup["payload"]["requestedTtl"] == "TTL_5M"
         assert cold_lookup["payload"]["intent"] == "CREATE_NEXT_ROOT"
         assert integer(cold_lookup["payload"]["aliveDepth"], -1) == -1
         assert cold_lookup["payload"]["readRootGeneration"] == "0"
@@ -258,6 +287,11 @@ def main():
             leader, "commit", commit_request(cold_lookup, t0), "cold-commit-replay")
         assert cold_replay["receipt"] == cold_receipt
         assert cold_replay["receiptReplayed"] is True
+        positive_only_fence = cluster.wait_debug("cold")[leader]["fence"]
+        assert positive_only_fence["receipt_barrier_highwater_ms"] == t0 + 300000
+        cluster.observe("CHECK", case="positive_only_receipt_barrier",
+                        accepted_at_ms=t0,
+                        receipt_barrier=positive_only_fence["receipt_barrier_highwater_ms"])
 
         cluster.set_clocks(t0 + 1000)
         renew_lookup = cluster.business(leader, "lookup", lookup_request("renew"), "renew-lookup")
@@ -284,6 +318,24 @@ def main():
                         replayed=True, wrong_path=RESULT["op_conflict"])
         passed += 1
 
+        cluster.set_clocks(t0 + 200000)
+        negative_lookup = cluster.business(
+            leader, "lookup", lookup_request("negative-restart"),
+            "negative-restart-lookup")
+        cluster.set_clocks(t0 + 320001)
+        negative_commit = cluster.business(
+            leader, "commit", commit_request(negative_lookup, t0 + 200000),
+            "negative-restart-commit")
+        assert negative_commit["receipt"]["outcome"] == "EXPIRED"
+        assert negative_commit["receipt"]["logicalCommitApplied"] is False
+        assert negative_commit["transportError"] == "RESULT_UNSPECIFIED"
+        negative_apply_index = negative_commit["receipt"]["applyIndex"]
+        negative_fence = cluster.wait_debug("negative-restart")[leader]["fence"]
+        assert negative_fence["receipt_barrier_highwater_ms"] == t0 + 620001
+        cluster.observe("CHECK", case="persisted_negative_final_receipt",
+                        outcome="EXPIRED", apply_index=negative_apply_index,
+                        receipt_barrier=negative_fence["receipt_barrier_highwater_ms"])
+
         cluster.set_clocks(t0 + 400000)
         next_lookup = cluster.business(
             leader, "lookup", lookup_request("next-cycle"), "next-cycle-lookup")
@@ -303,6 +355,24 @@ def main():
                         generation_after=2, renewed=True)
         passed += 1
 
+        clock_unknown_lookup = cluster.business(
+            leader, "lookup", lookup_request("clock-unknown"),
+            "clock-unknown-lookup")
+        cluster.set_clocks(t0 + 300000)
+        unknown = cluster.business(
+            leader, "commit", commit_request(clock_unknown_lookup, t0 + 400000),
+            "clock-unknown-commit")
+        assert unknown["transportError"] == RESULT["unavailable"]
+        assert "receipt" not in unknown
+        cluster.set_clocks(t0 + 400000)
+        resolved = cluster.business(
+            leader, "commit", commit_request(clock_unknown_lookup, t0 + 400000),
+            "clock-resolved-final-commit")
+        assert resolved["transportError"] == "RESULT_UNSPECIFIED"
+        assert resolved["receipt"]["rootGeneration"] == "2"
+        assert resolved["receipt"]["logicalCommitApplied"] is True
+        cluster.observe("CHECK", case="final_receipt_exclusivity",
+                        unknown_has_receipt=False, final_has_receipt=True)
         old = leader
         old_status = cluster.status(old)
         cluster.pause(old)
@@ -335,8 +405,45 @@ def main():
                         old_read_write="UNAVAILABLE", token_unchanged=True)
         passed += 1
 
-        saved = cluster.admin(leader, "snapshot", "next-cycle")
+        concurrent_request = lookup_request("concurrent-first")
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            futures = [executor.submit(cluster.business, leader, "lookup",
+                                       concurrent_request, f"concurrent-first-{index}")
+                       for index in range(8)]
+            concurrent_results = [future.result() for future in futures]
+        assert all(result["result"] == RESULT["ok"] for result in concurrent_results)
+        canonical_tokens = {result["token"]["canonicalPayload"]
+                            for result in concurrent_results}
+        assert len(canonical_tokens) == 1
+        assert all(result["payload"]["requestedTtl"] == "TTL_5M"
+                   for result in concurrent_results)
+        concurrent_debug = cluster.wait_debug("concurrent-first")
+        applied_positions = {integer(state["meta"]["last_applied_index"])
+                             for state in concurrent_debug.values()}
+        # wait_debug has already required one equal durable position, token,
+        # receipt, fence and canonical metadata projection on every replica.
+        assert all(position > 0 for position in applied_positions)
+        cluster.observe("CHECK", case="concurrent_first_apply_boundaries",
+                        successful_responses=len(concurrent_results),
+                        canonical_tokens=len(canonical_tokens),
+                        last_applied_indices=sorted(applied_positions))
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            during_write = executor.submit(
+                cluster.business, leader, "lookup",
+                lookup_request("save-concurrent"), "save-concurrent-lookup")
+            saved = cluster.admin(leader, "snapshot", "next-cycle")
+            during_result = during_write.result()
         assert saved["ok"], saved
+        cluster.verify_actual_snapshot_identity(leader)
+        assert during_result["result"] == RESULT["ok"]
+        concurrent_commit = cluster.business(
+            leader, "commit", commit_request(during_result, t0 + 400000),
+            "save-concurrent-commit")
+        assert concurrent_commit["receipt"]["logicalCommitApplied"] is True
+        concurrent_committed = cluster.wait_debug("save-concurrent")
+        assert all(state["receipt"]["found"] for state in concurrent_committed.values())
+        cluster.observe("CHECK", case="snapshot_concurrent_write_binding",
+                        immediate_snapshot=True, concurrent_write=RESULT["ok"])
         follower = next(index for index in range(3) if index != leader)
         cluster.kill(follower)
         data = cluster.root / f"replica-{follower}"
@@ -355,6 +462,7 @@ def main():
         # the retained prefix from index 1.
         saved_again = cluster.admin(leader, "snapshot", "next-cycle")
         assert saved_again["ok"], saved_again
+        cluster.verify_actual_snapshot_identity(leader)
         cluster.set_clocks(t0 + 402000, indexes=tuple(i for i in range(3) if i != follower))
         tail_lookup = cluster.business(
             leader, "lookup", lookup_request("after-second-snapshot"),
@@ -370,6 +478,20 @@ def main():
         assert after_tail[follower]["meta"] == after_tail[leader]["meta"]
         second_tail = cluster.wait_debug("after-second-snapshot", require_snapshot_load=follower)
         assert second_tail[follower]["receipt"]["logical_commit_applied"] is True
+        assert second_tail[leader]["receipt"]["lease_expire_at_ms"] == t0 + 702000
+        expected_fence = after_tail[leader]["fence"]
+        assert expected_fence["root_expire_at_highwater_ms"] == t0 + 702000
+        assert expected_fence["current_root_generation"] == 2
+        assert expected_fence["current_root_locked_ttl"] == 1
+        assert expected_fence["current_root_locked_ttl_ms"] == 300000
+        assert expected_fence["prune_barrier_highwater_ms"] == t0 + 822000
+        assert expected_fence["token_barrier_highwater_ms"] == t0 + 822000
+        assert expected_fence["receipt_barrier_highwater_ms"] == t0 + 702000
+        negative_restored = cluster.wait_debug(
+            "negative-restart", require_snapshot_load=follower)
+        assert all(state["receipt"]["outcome"] == 11 and
+                   integer(state["receipt"]["apply_index"]) == integer(negative_apply_index)
+                   for state in negative_restored.values())
         assert after_tail[leader]["receipt"]["lease_expire_at_ms"] == t0 + 701000
         follower_log = "\n".join(path.read_text(errors="replace")
                                  for path in (cluster.root / "logs").glob(
@@ -379,7 +501,7 @@ def main():
         cluster.observe("PASS", case="business_snapshot_token_receipt_fence_recovery",
                         follower=follower, snapshot_loads=before_tail[follower]["snapshot_loads"],
                         token_equal=True, receipt_equal=True,
-                        fence_highwater=after_tail[leader]["receipt"]["lease_expire_at_ms"],
+                        fence_highwater=expected_fence["root_expire_at_highwater_ms"],
                         log_tail_replayed=True)
         passed += 1
 
@@ -397,6 +519,16 @@ def main():
             "old-token-after-incarnation")
         assert stale["receipt"]["outcome"] == RESULT["stale"]
         assert stale["receipt"]["logicalCommitApplied"] is False
+        hour_request = lookup_request("ttl-hour")
+        hour_request["requestedTtl"] = "TTL_1H"
+        hour_lookup = cluster.business(
+            leader, "lookup", hour_request, "ttl-hour-lookup")
+        assert hour_lookup["payload"]["requestedTtl"] == "TTL_1H"
+        hour_commit = cluster.business(
+            leader, "commit", commit_request(hour_lookup, gc_time), "ttl-hour-commit")
+        assert hour_commit["receipt"]["outcome"] == RESULT["create"]
+        assert hour_commit["receipt"]["lockedTtl"] == "TTL_1H"
+        assert integer(hour_commit["receipt"]["leaseExpireAtMs"]) == gc_time + 3600000
         cluster.observe("PASS", case="fence_drop_incarnation_stale_token",
                         family_incarnation=2, gc="FenceDropped",
                         old_token=RESULT["stale"])
