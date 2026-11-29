@@ -7345,6 +7345,61 @@ TEST(RdmaLoopback, PutPostedOnAProvenPooledConnectionIsNotSentAgain) {
   EXPECT_EQ(counter("dfkv_rdma_client_stale_pool_connections_total"), 0);
 }
 
+// CacheFromMulti preserves progress made before a later one-segment item's
+// posted WRITE fails: the error does not reset the first item's completion
+// or replay either item on a new connection. Each item is exactly 4 KiB and
+// therefore inline at the explicit threshold, so no lease READY reply shifts
+// the completion-fault window numbers.
+TEST(RdmaLoopback,
+     CacheFromMultiKeepsEarlierSuccessAfterPostedFailureWithoutReplay) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+  ScopedEnv keepalive("DFKV_RDMA_KEEPALIVE_MS", "0");
+  ScopedEnv rail_tiers("DFKV_RDMA_RAIL_TIERS", nullptr);
+  ScopedEnv inline_threshold("DFKV_RDMA_INLINE_PUT_MAX_BYTES", "4096");
+  ScopedEnv local_fault("DFKV_RDMA_TEST_COMPLETION_FAULT", nullptr);
+  ScopedEnv endpoint_fault("DFKV_RDMA_TEST_ENDPOINT_COMPLETION_FAULT",
+                           nullptr);
+  const std::string rail = SingleTestRail();
+  if (rail.empty()) GTEST_SKIP() << "no ACTIVE RDMA device";
+  ScopedEnv one_rail("DFKV_RDMA_DEV", rail.c_str());
+  RdmaNode node("sg-posted-failure");
+  RdmaTransport rt(kMaxMsg, rail);
+  const std::string first = PatternValue(4096, 7);
+  const std::string second = PatternValue(4096, 11);
+  const auto key = [](const std::string& name) {
+    return ToBlockKey(SelfHdr(), name);
+  };
+  const std::vector<CacheSrcMulti> batch = {
+      {key("sg-posted-0"), {{first.data(), first.size()}}},
+      {key("sg-posted-1"), {{second.data(), second.size()}}}};
+  const auto counter = [&](const std::string& name) {
+    return CounterVal(rt.MetricsText(), name);
+  };
+  const long opened = counter("dfkv_rdma_client_conns_opened_total");
+  const long writes = counter("dfkv_rdma_client_v2_put_writes_total");
+  const long retries = counter("dfkv_rdma_client_stale_pool_retries_total");
+
+  std::vector<Status> statuses;
+  {
+    ScopedEnv fault("DFKV_RDMA_TEST_ENDPOINT_COMPLETION_FAULT", "1:1:2");
+    statuses = rt.CacheFromMulti(node.addr, batch);
+  }
+  EXPECT_EQ(statuses,
+            (std::vector<Status>{Status::kOk, Status::kIOError}));
+  EXPECT_EQ(node.CacheDirectCalls(batch[0].key), 1u);
+  EXPECT_EQ(node.CacheDirectCalls(batch[1].key), 1u)
+      << "the failed item's WRITE was posted before the injected completion";
+  EXPECT_EQ(counter("dfkv_rdma_client_conns_opened_total"), opened + 1);
+  EXPECT_EQ(counter("dfkv_rdma_client_v2_put_writes_total"), writes + 2)
+      << "neither posted item was sent again";
+  EXPECT_EQ(counter("dfkv_rdma_client_stale_pool_retries_total"), retries);
+
+  std::string out(first.size(), '\0');
+  EXPECT_EQ(rt.Range(node.addr, batch[0].key, 0, first.size(), &out),
+            Status::kOk);
+  EXPECT_EQ(out, first);
+}
+
 // Polls until the counter has reached at least `at_least`.
 bool WaitForCounter(const RdmaTransport& rt, const std::string& name,
                     long at_least, int timeout_ms = 5000) {
