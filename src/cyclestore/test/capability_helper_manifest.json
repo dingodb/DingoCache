@@ -1,18 +1,20 @@
 {
   "schema": "cyclestore-capability-helper-closure-v1",
   "origin": {
-    "worktree": "cyclestore-s4",
-    "source_head": "2e07182444f6bea6c0463380aff0e49e713335bf",
-    "base_path": "src/cyclestore/test"
+    "worktree": "cyclestore-pr634-main-reviewfix-GxAsgC",
+    "source_head": "c06848f8d40fc7b5b13e0bfca285a693cf011ca4",
+    "integration_preview": "92032bb957e68c5a9e368508107b2d563481398d",
+    "base_path": "src/cyclestore/test",
+    "prepared_only": true
   },
   "runtime_verified_files": {
-    "raft_integration_test.py": "853270ed516236661ad9b0db5db4f69ec74fa71d6a02995f332ecbb9d2ed8856",
-    "raft_business_integration_test.py": "8a2514586b79768f9f54b7c4243767a222aba6f7a178d74b2760fbb295837d67",
-    "raft_business_perf_test.py": "abd15a4f5a6b851c9ef13f4dfca7162a4feb891b3e8da881388c34a9e0d5555c"
+    "raft_integration_test.py": "c689404406df25fbac16292b4aebbf27d8b5bef67cbaf62dbb41617bc9153ff9",
+    "raft_business_integration_test.py": "412dd853f3090d6ef1b8ce817384edd4ce8d4a53e79e4dcbc628d37f422c24bd",
+    "raft_business_perf_test.py": "55fc4d493a8626fe8dcafc9a5cbff64e8fa9d904b80059ebd79caf87ee7ef322"
   },
   "compiled_helper_origins": {
-    "persistent_cycle_client.cc": "a0c5a66e16863bc9757f4d0b74ccc26e0b6bcd1a2a8736bb60574ed1925aca65",
-    "store_perf_audit_main.cc": "08bae74f86231a2d2a1c21680f76261f3f562a20550edc83d4b909b2f22dbf75"
+    "persistent_cycle_client.cc": "2d9d3e60a5fbcd96dd1410edca47b09f44bab29658d446f2efd591ba66ecd36d",
+    "store_perf_audit_main.cc": "7579eae0fa889f72202e839a5f2adca98d885dca83f4b0fcc75b4c198182644f"
   },
-  "notes": "The three Python helpers are byte-identical and runtime hash checked. C++ helpers retain their origin hashes; capability fallback and audit counters are local reviewed changes."
+  "notes": "Prepared main-relative candidate: source_head is the integration commit immediately before this identity-only manifest update, and integration_preview is the local verified PR631-plus-main preview, not an actual upstream merge. The runtime hashes identify the actual recomposed helpers, including the restored PR631/main evidence assertions and the adapter append-depth repair; they are not claimed to be byte-identical to the old S4 origin. Both C++ hashes likewise identify the exact helper sources in this candidate."
 }
