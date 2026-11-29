@@ -97,45 +97,26 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
       evidence_reused = true;
     }
   }
-  LookupResult evidence_failure;
-  if (!evidence_reused &&
-      !ResolveEvidence(token.family, command.evidence_capability, command.accepted_at_ms,
-                       &command.path, &path_digest, &evidence_digest, &evidence_reused,
-                       &evidence_failure)) {
-    result.result = FsmResult::kInvalidEvidence;
-    result.detail = evidence_failure.detail;
-    result.evidence_fallback_required = evidence_failure.evidence_fallback_required;
-    result.receipt.outcome = static_cast<std::uint32_t>(result.result);
-    result.receipt.apply_index = command.apply_index;
-    return result;
-  }
-  const std::optional<Digest> commit_digest = ComputeCommitInputDigest(
-      command.canonical_lookup_token, path_digest, evidence_digest,
-      command.prefill_completed_at_ms);
-  if (!commit_digest) {
-    result.result = FsmResult::kInvalidEvidence;
-    result.detail = "commit input encoding failed";
-    result.receipt.outcome = static_cast<std::uint32_t>(result.result);
-    return result;
-  }
-  if (existing_operation != operations_.end() && existing_operation->second.record.has_final_receipt) {
+  auto finish_final_replay = [&](const std::optional<Digest>& candidate) {
     FsmResult replay_result = static_cast<FsmResult>(existing_operation->second.record.final_receipt.outcome);
     CommitReceiptRecord replay_receipt = existing_operation->second.record.final_receipt;
-    bool identical_input = existing_operation->second.record.commit_input_digest == *commit_digest;
+    bool identical_input = candidate &&
+        existing_operation->second.record.commit_input_digest == *candidate;
     if (!identical_input && !evidence_reused) {
       const auto legacy = ComputeCommitInputDigest(
           command.canonical_lookup_token, command.path, command.prefill_completed_at_ms);
       identical_input = legacy && existing_operation->second.record.commit_input_digest == *legacy;
     }
+    CommitResult replay;
     if (!identical_input && evidence_reused &&
         !existing_operation->second.record.commit_input_semantic_v2) {
       // Legacy v1 records commit prefill only inside a hash of the complete
       // page vector. Without that vector we cannot prove identical replay;
       // require the caller's full evidence instead of a false terminal conflict.
-      result.result = FsmResult::kInvalidEvidence;
-      result.evidence_fallback_required = true;
-      result.detail = "legacy FINAL replay requires complete page evidence";
-      return result;
+      replay.result = FsmResult::kInvalidEvidence;
+      replay.evidence_fallback_required = true;
+      replay.detail = "legacy FINAL replay requires complete page evidence";
+      return replay;
     }
     if (!identical_input || replay_result == FsmResult::kEvidenceConflict) {
       replay_result = FsmResult::kOperationIdConflict;
@@ -151,18 +132,60 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
     entry.term = command.term;
     const StoreStatus status = Persist(std::move(entry));
     if (!status.ok()) {
-      result.result = FsmResult::kUnavailable;
-      result.receipt.outcome = static_cast<std::uint32_t>(result.result);
-      result.detail = status.detail;
-      return result;
+      replay.result = FsmResult::kUnavailable;
+      replay.receipt.outcome = static_cast<std::uint32_t>(replay.result);
+      replay.detail = status.detail;
+      return replay;
     }
-    result.receipt = replay_receipt;
-    result.result = replay_result;
-    result.receipt_replayed = replay_result != FsmResult::kOperationIdConflict;
+    replay.receipt = replay_receipt;
+    replay.result = replay_result;
+    replay.receipt_replayed = replay_result != FsmResult::kOperationIdConflict;
     if (replay_result == FsmResult::kOperationIdConflict)
-      result.detail = "final receipt exists with different full commit input";
+      replay.detail = "final receipt exists with different full commit input";
     else if (evidence_reused)
-      result.evidence_capability = command.evidence_capability;
+      replay.evidence_capability = command.evidence_capability;
+    return replay;
+  };
+  const bool replay_full_final = existing_operation != operations_.end() &&
+      existing_operation->second.record.has_final_receipt &&
+      (!command.evidence_capability.has_value() || !command.path.pages.empty());
+  if (replay_full_final) {
+    // Complete-evidence retries retain the original idempotent conflict
+    // semantics: token/path binding is compared before current live coverage.
+    // Malformed or cross-generation full input cannot fabricate a replacement
+    // receipt for a durable FINAL operation.
+    const auto canonical = ComputeCanonicalPathDigest(command.path);
+    const auto complete = ComputeCompletePageEvidenceDigest(command.path);
+    std::optional<Digest> full_digest;
+    if (canonical && complete) {
+      path_digest = *canonical;
+      evidence_digest = *complete;
+      full_digest = ComputeCommitInputDigest(command.canonical_lookup_token,
+          path_digest, evidence_digest, command.prefill_completed_at_ms);
+    }
+    return finish_final_replay(full_digest);
+  }
+  LookupResult evidence_failure;
+  if (!evidence_reused &&
+      !ResolveEvidence(token.family, command.evidence_capability, command.accepted_at_ms,
+                       &command.path, &path_digest, &evidence_digest, &evidence_reused,
+                       &evidence_failure)) {
+    result.result = FsmResult::kInvalidEvidence;
+    result.detail = evidence_failure.detail;
+    result.evidence_fallback_required = evidence_failure.evidence_fallback_required;
+    result.receipt.outcome = static_cast<std::uint32_t>(result.result);
+    result.receipt.apply_index = command.apply_index;
+    return result;
+  }
+  const std::optional<Digest> commit_digest = ComputeCommitInputDigest(
+      command.canonical_lookup_token, path_digest, evidence_digest,
+      command.prefill_completed_at_ms);
+  if (existing_operation != operations_.end() && existing_operation->second.record.has_final_receipt)
+    return finish_final_replay(commit_digest);
+  if (!commit_digest) {
+    result.result = FsmResult::kInvalidEvidence;
+    result.detail = "commit input encoding failed";
+    result.receipt.outcome = static_cast<std::uint32_t>(result.result);
     return result;
   }
   result.receipt.outcome = static_cast<std::uint32_t>(FsmResult::kUnavailable);

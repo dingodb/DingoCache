@@ -306,6 +306,40 @@ void TestDeadlinesNegativeReceiptAndMutationFence() {
   CHECK(original.receipt.apply_index == 2);
 }
 
+void TestMalformedFullReplayCannotReplaceFinalReceipt() {
+  Fixture fixture;
+  const auto path = Path({"root", "a"});
+  const auto lookup = fixture.Lookup("full-final-conflict", path, 0);
+  REQUIRE(lookup.result == FsmResult::kOk);
+  const auto original = fixture.Commit(lookup.token, path, 0, 0);
+  REQUIRE(original.result == FsmResult::kRootCycleCreated);
+
+  PathEvidenceRecord wrong_root = path;
+  wrong_root.pages.front().page_hash = Label("wrong-root");
+  PathEvidenceRecord non_contiguous = path;
+  non_contiguous.pages.back().depth = 7;
+  for (const PathEvidenceRecord* malformed :
+       {static_cast<const PathEvidenceRecord*>(nullptr), &wrong_root, &non_contiguous}) {
+    const PathEvidenceRecord empty;
+    const PathEvidenceRecord& input = malformed == nullptr ? empty : *malformed;
+    const auto conflict = fixture.Commit(lookup.token, input, 0, 700000);
+    CHECK(conflict.result == FsmResult::kOperationIdConflict);
+    CHECK(!conflict.receipt_replayed);
+    CHECK(!conflict.evidence_fallback_required);
+    bool found = false;
+    const auto durable = fixture.machine->ReceiptForTest(
+        TestFamily(), "full-final-conflict", &found);
+    REQUIRE(found);
+    CHECK(durable.receipt_digest == original.receipt.receipt_digest);
+    CHECK(durable.logical_commit_applied);
+    const auto replay = fixture.Commit(lookup.token, path, 0, 700001);
+    CHECK(replay.result == FsmResult::kRootCycleCreated);
+    CHECK(replay.receipt_replayed);
+    CHECK(replay.receipt.receipt_digest == original.receipt.receipt_digest);
+  }
+  CHECK(fixture.machine->ValidateInvariantsForTest());
+}
+
 void TestIllegalPrefillProducesStableFinal() {
   Fixture fixture;
   const auto path = Path({"root", "a"});
@@ -1084,6 +1118,7 @@ int main() {
   test::suite.Case("BranchesLateRenewAndCreateRace", TestBranchesLateRenewAndCreateRace);
   test::suite.Case("TwoCreatorsOneWinner", TestTwoCreatorsOneWinner);
   test::suite.Case("DeadlinesNegativeReceiptAndMutationFence", TestDeadlinesNegativeReceiptAndMutationFence);
+  test::suite.Case("MalformedFullReplayCannotReplaceFinalReceipt", TestMalformedFullReplayCannotReplaceFinalReceipt);
   test::suite.Case("IllegalPrefillProducesStableFinal", TestIllegalPrefillProducesStableFinal);
   test::suite.Case("SameHashDifferentParentNeverBorrowsCoverage", TestSameHashDifferentParentNeverBorrowsCoverage);
   test::suite.Case("UnknownFamilyFinalRestartAndTokenState", TestUnknownFamilyFinalRestartAndTokenState);
