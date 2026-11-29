@@ -2865,20 +2865,25 @@ struct PinnedPullPeer {
     last_exchange_stage = 0;
     const uint64_t ordinal = exchange_ordinal++;
     const unsigned op = static_cast<unsigned char>(ep.sbuf(0)[1]);
-    const bool recv_posted = ep.PostRecv(1);
-    std::cout << "TRN14_CLIENT_POST ordinal=" << ordinal << " op=" << op
-              << " local_qp=" << ep.Local().qpn << " peer_qp=" << peer_qpn
-              << " recv_slot=1 send_slot=0 recv_posted=" << recv_posted
-              << '\n';
+    const bool trace_exchange =
+        fused && std::getenv("DFKV_TRN14_QP_DIAG") != nullptr;
+    last_response_slot = trace_exchange ? 1 : 0;
+    const bool recv_posted = ep.PostRecv(last_response_slot);
+    if (trace_exchange)
+      std::cout << "TRN14_CLIENT_POST ordinal=" << ordinal << " op=" << op
+                << " local_qp=" << ep.Local().qpn << " peer_qp=" << peer_qpn
+                << " recv_slot=" << last_response_slot
+                << " send_slot=0 recv_posted=" << recv_posted << '\n';
     if (!recv_posted) {
       last_exchange_stage = 1;
       return false;
     }
     const bool send_posted = ep.PostSend(0, request_bytes);
-    std::cout << "TRN14_CLIENT_POST ordinal=" << ordinal << " op=" << op
-              << " local_qp=" << ep.Local().qpn << " peer_qp=" << peer_qpn
-              << " send_posted=" << send_posted
-              << " request_bytes=" << request_bytes << '\n';
+    if (trace_exchange)
+      std::cout << "TRN14_CLIENT_POST ordinal=" << ordinal << " op=" << op
+                << " local_qp=" << ep.Local().qpn << " peer_qp=" << peer_qpn
+                << " send_posted=" << send_posted
+                << " request_bytes=" << request_bytes << '\n';
     if (!send_posted) {
       last_exchange_stage = 2;
       return false;
@@ -2888,14 +2893,15 @@ struct PinnedPullPeer {
       ibv_wc wc{};
       const int wait_result = ep.WaitComp(&wc, 1, 10000);
       last_prepare_wait_result = wait_result;
-      std::cout << "TRN14_CLIENT_WC ordinal=" << ordinal << " op=" << op
-                << " local_qp=" << ep.Local().qpn << " peer_qp=" << peer_qpn
-                << " wait_result=" << wait_result << " wr_id=" << wc.wr_id
-                << " qp_num=" << wc.qp_num << " status=" << wc.status
-                << " vendor_error=" << wc.vendor_err
-                << " byte_len=" << wc.byte_len
-                << " opcode_raw_provider=" << wc.opcode
-                << " sent=" << sent << " received=" << received << '\n';
+      if (trace_exchange)
+        std::cout << "TRN14_CLIENT_WC ordinal=" << ordinal << " op=" << op
+                  << " local_qp=" << ep.Local().qpn << " peer_qp=" << peer_qpn
+                  << " wait_result=" << wait_result << " wr_id=" << wc.wr_id
+                  << " qp_num=" << wc.qp_num << " status=" << wc.status
+                  << " vendor_error=" << wc.vendor_err
+                  << " byte_len=" << wc.byte_len
+                  << " opcode_raw_provider=" << wc.opcode
+                  << " sent=" << sent << " received=" << received << '\n';
       if (wait_result != 1 || wc.status != IBV_WC_SUCCESS) {
         last_prepare_wc_status = wc.status;
         last_prepare_wc_opcode = wc.opcode;
@@ -2905,7 +2911,8 @@ struct PinnedPullPeer {
       }
       if (wc.opcode == IBV_WC_RECV) {
         if (wc.byte_len < kRespPrefix ||
-            !DecodeRespVersion(ep.rbuf(1), kNativeProtoRdmaV2, status, bytes) ||
+            !DecodeRespVersion(ep.rbuf(last_response_slot), kNativeProtoRdmaV2,
+                               status, bytes) ||
             wc.byte_len != kRespPrefix + *bytes) {
           last_exchange_stage = 4;
           return false;
@@ -2932,10 +2939,11 @@ struct PinnedPullPeer {
     if (last_prepare_exchanged && status == Status::kOk &&
         bytes == rdma::kDynamicPullReadyBytes) {
       last_prepare_decoded = rdma::DecodeDynamicPullReady(
-          ep.rbuf(1) + kRespPrefix, ready);
+          ep.rbuf(last_response_slot) + kRespPrefix, ready);
     }
     return last_prepare_decoded;
   }
+  size_t last_response_slot = 0;
   bool last_prepare_exchanged = false;
   Status last_prepare_status = Status::kIOError;
   uint64_t last_prepare_body_bytes = 0;
@@ -2960,7 +2968,8 @@ struct PinnedPullPeer {
       return false;
     last_fused_response_bytes = kRespPrefix + bytes;
     return rdma::DecodeFusedPullPrepareResponse(
-        ep.rbuf(1), last_fused_response_bytes, control, response);
+        ep.rbuf(last_response_slot), last_fused_response_bytes, control,
+        response);
   }
   size_t last_fused_response_bytes = 0;
   bool Read(const rdma::DynamicPullReady& ready, std::string* out) {
