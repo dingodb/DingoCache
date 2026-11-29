@@ -2859,7 +2859,15 @@ struct PinnedPullPeer {
   uint64_t legacy_token = 0;
   rdma::RecvSegmentInfo resident;  // this connection's slots, as granted
   bool Exchange(size_t request_bytes, Status* status, uint64_t* bytes) {
-    if (!ep.PostRecv(0) || !ep.PostSend(0, request_bytes)) return false;
+    last_exchange_stage = 0;
+    if (!ep.PostRecv(0)) {
+      last_exchange_stage = 1;
+      return false;
+    }
+    if (!ep.PostSend(0, request_bytes)) {
+      last_exchange_stage = 2;
+      return false;
+    }
     bool sent = false, received = false;
     while (!sent || !received) {
       ibv_wc wc{};
@@ -2869,12 +2877,16 @@ struct PinnedPullPeer {
         last_prepare_wc_status = wc.status;
         last_prepare_wc_opcode = wc.opcode;
         last_prepare_wc_vendor_error = wc.vendor_err;
+        last_exchange_stage = 3;
         return false;
       }
       if (wc.opcode == IBV_WC_RECV) {
         if (wc.byte_len < kRespPrefix ||
             !DecodeRespVersion(ep.rbuf(0), kNativeProtoRdmaV2, status, bytes) ||
-            wc.byte_len != kRespPrefix + *bytes) return false;
+            wc.byte_len != kRespPrefix + *bytes) {
+          last_exchange_stage = 4;
+          return false;
+        }
         received = true;
       } else {
         sent = true;
@@ -2893,9 +2905,13 @@ struct PinnedPullPeer {
                                       &status, &bytes);
     last_prepare_status = status;
     last_prepare_body_bytes = bytes;
-    return last_prepare_exchanged && status == Status::kOk &&
-        bytes == rdma::kDynamicPullReadyBytes &&
-        rdma::DecodeDynamicPullReady(ep.rbuf(0) + kRespPrefix, ready);
+    last_prepare_decoded = false;
+    if (last_prepare_exchanged && status == Status::kOk &&
+        bytes == rdma::kDynamicPullReadyBytes) {
+      last_prepare_decoded = rdma::DecodeDynamicPullReady(
+          ep.rbuf(0) + kRespPrefix, ready);
+    }
+    return last_prepare_decoded;
   }
   bool last_prepare_exchanged = false;
   Status last_prepare_status = Status::kIOError;
@@ -2904,6 +2920,8 @@ struct PinnedPullPeer {
   int last_prepare_wc_status = -1;
   int last_prepare_wc_opcode = -1;
   uint32_t last_prepare_wc_vendor_error = 0;
+  int last_exchange_stage = -1;
+  bool last_prepare_decoded = false;
   bool PrepareFused(const BlockKey& key, size_t offset, size_t length,
                     const rdma::DynamicPullReady& previous,
                     rdma::FusedPullPrepareResponse* response) {
@@ -14273,6 +14291,8 @@ bool PrepareWindowed(RdmaNode& node, PinnedPullPeer& peer, const BlockKey& key,
               << " wc_status=" << peer.last_prepare_wc_status
               << " wc_opcode=" << peer.last_prepare_wc_opcode
               << " vendor_error=" << peer.last_prepare_wc_vendor_error
+              << " exchange_stage=" << peer.last_exchange_stage
+              << " decoded=" << peer.last_prepare_decoded
               << " range_calls=" << node.RangeDirectCalls(key)
               << " uring_reads=" << node.rsrv->UringReads()
               << " uring_replies=" << node.rsrv->UringRepliesPosted()
