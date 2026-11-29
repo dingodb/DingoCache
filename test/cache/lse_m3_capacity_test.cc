@@ -3665,6 +3665,47 @@ TEST(LseM3Quality, PreregisteredVerdictNegativeControls) {
             std::string::npos);
   EXPECT_TRUE(QualityFinalStatsClean(EngineKind::kLog, true_zero));
 
+  // A live engine with no admitted payload has a known zero denominator, not a
+  // measured zero ratio and not unavailable storage. Check both zero and
+  // nonzero relocation numerators so neither can be converted into 0 or Inf.
+  QualityFinalStats zero_denominator = true_zero;
+  std::ostringstream zero_denominator_json;
+  zero_denominator_json << "{\"control\":true";
+  QualityRelocationJson(&zero_denominator_json, EngineKind::kLog,
+                        zero_denominator, 0);
+  zero_denominator_json << '}';
+  EmitStdout("control_stats_available_admitted_zero=" + zero_denominator_json.str());
+  EXPECT_NE(zero_denominator_json.str().find("\"log_relocated_bytes\":0"),
+            std::string::npos);
+  EXPECT_NE(zero_denominator_json.str().find("\"admitted_payload_bytes\":0"),
+            std::string::npos);
+  EXPECT_NE(zero_denominator_json.str().find(
+                "\"relocated_bytes_per_admitted_payload_byte\":null"),
+            std::string::npos);
+  EXPECT_NE(zero_denominator_json.str().find(
+                "\"relocation_ratio_status\":\"UNKNOWN_ZERO_ADMITTED_PAYLOAD\""),
+            std::string::npos);
+  EXPECT_EQ(zero_denominator_json.str().find(
+                "\"relocated_bytes_per_admitted_payload_byte\":0"),
+            std::string::npos);
+  EXPECT_EQ(zero_denominator_json.str().find("\"relocation_ratio_status\":\"MEASURED\""),
+            std::string::npos);
+  zero_denominator.log_records_relocated = 1;
+  zero_denominator.log_relocated_bytes = 4096;
+  std::ostringstream nonzero_numerator_zero_denominator;
+  nonzero_numerator_zero_denominator << "{\"control\":true";
+  QualityRelocationJson(&nonzero_numerator_zero_denominator, EngineKind::kLog,
+                        zero_denominator, 0);
+  nonzero_numerator_zero_denominator << '}';
+  EmitStdout("control_nonzero_numerator_admitted_zero=" +
+             nonzero_numerator_zero_denominator.str());
+  EXPECT_NE(nonzero_numerator_zero_denominator.str().find(
+                "\"relocated_bytes_per_admitted_payload_byte\":null"),
+            std::string::npos);
+  EXPECT_NE(nonzero_numerator_zero_denominator.str().find(
+                "UNKNOWN_ZERO_ADMITTED_PAYLOAD"),
+            std::string::npos);
+
   auto nonfinite = all_pass;
   nonfinite[0].log = std::numeric_limits<double>::quiet_NaN();
   const auto nonfinite_comparison = CompareQualityPairs(nonfinite, true);
