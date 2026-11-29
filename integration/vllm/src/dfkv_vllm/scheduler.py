@@ -106,7 +106,9 @@ class DfkvStoreScheduler:
             vllm_config.kv_transfer_config.kv_connector_extra_config
         )
         self._prefill_hook_unavailable = False
-        if vllm_config.kv_transfer_config.kv_connector == "MultiConnector":
+        if getattr(
+            vllm_config.kv_transfer_config, "kv_connector", None
+        ) == "MultiConnector":
             from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
                 MultiConnector,
             )
@@ -178,6 +180,11 @@ class DfkvStoreScheduler:
         try:
             operation = shadow.build_operation(
                 request, token_len, alignment_tokens)
+            if getattr(self, "_prefill_hook_unavailable", False):
+                # Freeze reason at first admission, before any async physical
+                # lookup or finish-time publication can mask it with a generic
+                # pending/transport state. It never grants a logical Commit.
+                shadow.degrade_attempt(request.request_id, "unsupported_prefill_hook")
             return shadow.begin_or_replay(request.request_id, operation)
         except Exception as error:
             logger.warning(

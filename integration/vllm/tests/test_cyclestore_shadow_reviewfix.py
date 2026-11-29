@@ -102,7 +102,7 @@ def test_upstream_missing_multi_hook_is_explicitly_unsupported_not_commit(monkey
     # None-valued override produces the same shape on a companion-equipped core.
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
     if getattr(MultiConnector, "on_prefill_executed", None) is not None:
-        MultiConnector.on_prefill_executed = None
+        monkeypatch.setattr(MultiConnector, "on_prefill_executed", None)
     monkeypatch.setattr(
         scheduler_module, "LookupKeyClient",
         lambda _config: SimpleNamespace(
@@ -144,6 +144,87 @@ def test_upstream_missing_multi_hook_is_explicitly_unsupported_not_commit(monkey
         assert envelope["commit_projection"] is None
 
 
+def _build_actual_multi_parent(monkeypatch):
+    from _cache_api import cache_group, full_attention_spec
+    from dfkv_vllm import scheduler as scheduler_module
+    from dfkv_vllm.cyclestore_multi_connector import DfkvMultiConnector
+    import torch
+    from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+    from vllm.config import CacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    # Do not hand-set either parent or child method: use actual factory/wrapper
+    # config. The dfkv child still receives its own connector name.
+    monkeypatch.setattr(
+        scheduler_module, "LookupKeyClient",
+        lambda _config: SimpleNamespace(
+            lookup=lambda *args, **kwargs: (0, 0),
+            discard=lambda _request_id: None,
+        ),
+    )
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    nested = [{"kv_connector": "MockConnector", "kv_role": "kv_both"},
+              {"kv_connector": "DfkvStoreConnector", "kv_role": "kv_both",
+               "kv_connector_module_path": "dfkv_vllm.connector"}]
+    outer_config = {
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"connectors": nested},
+    }
+    from vllm.config import KVTransferConfig
+    outer = KVTransferConfig(**outer_config)
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from tests.v1.kv_connector.unit import test_multi_connector as mock_module
+    del mock_module  # register built-in MockConnector through this import
+    from dfkv_vllm.cyclestore_multi_connector import apply_prefill_hook_support
+    del apply_prefill_hook_support
+    from dfkv_vllm.connector import DfkvStoreConnector
+    del DfkvStoreConnector
+    config = SimpleNamespace(
+        cache_config=CacheConfig(block_size=64, prefix_caching_hash_algo="sha256"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        kv_transfer_config=outer, kv_events_config=None,
+        num_hash_lookahead_tokens=0,
+    )
+    spec = full_attention_spec(
+        block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8, kv_cache_tensors=[],
+        kv_cache_groups=[cache_group(["layer"], spec)],
+    )
+    return DfkvMultiConnector(config, KVConnectorRole.SCHEDULER, kv_cache_config)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_actual_parent_wrapper_propagates_prefill_support(monkeypatch, missing):
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+    if missing:
+        monkeypatch.setattr(MultiConnector, "on_prefill_executed", None)
+    parent = _build_actual_multi_parent(monkeypatch)
+    dfkv_child = parent._connectors[-1]
+    assert dfkv_child._kv_transfer_config.kv_connector == "DfkvStoreConnector"
+    scheduler = dfkv_child.connector_scheduler
+    assert scheduler._prefill_hook_unavailable is missing
+    coordinator = scheduler.cyclestore_shadow
+    if missing:
+        # No real class/socket/model: actual coordinator hook evidence only.
+        with _coordinator() as (shadow, client):
+            scheduler.cyclestore_shadow = shadow
+            first = scheduler.get_num_new_matched_tokens(_request(), 64)
+            assert first in ((0, False), (None, False))
+            if first[0] is None:
+                early = shadow.request_finished("attempt-1")
+                assert early["reason"] == "unsupported_prefill_hook"
+            assert shadow.wait_for_idle()
+            if first[0] is None:
+                assert scheduler.get_num_new_matched_tokens(_request(), 64) == (0, False)
+            assert shadow.request_finished("attempt-1")["reason"] == "unsupported_prefill_hook"
+            assert client.commit_calls == []
+    else:
+        assert coordinator is None
+
+
 def test_direct_connector_prefill_hook_stays_noop_not_missing():
     class DirectNoop:
         calls = 0
@@ -154,6 +235,48 @@ def test_direct_connector_prefill_hook_stays_noop_not_missing():
     request = _request()
     assert forward_prefill_executed(direct, request, _stats()) is True
     assert direct.calls == 1
+
+
+def test_legacy_absent_connector_name_preserves_existing_retain(monkeypatch):
+    from _cache_api import cache_group, full_attention_spec
+    from dfkv_vllm import scheduler as scheduler_module
+    import torch
+    from vllm.config import CacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    monkeypatch.setattr(
+        scheduler_module, "LookupKeyClient",
+        lambda _config: SimpleNamespace(
+            lookup=lambda *args, **kwargs: (64, 300),
+            discard=lambda _request_id: None,
+        ),
+    )
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        cache_config=CacheConfig(block_size=64, prefix_caching_hash_algo="sha256"),
+        # Legacy fixtures carry roles and extras, not kv_connector by name.
+        kv_transfer_config=SimpleNamespace(
+            kv_role="kv_both", kv_connector_extra_config={"load_async": False}),
+        kv_events_config=None, num_hash_lookahead_tokens=0,
+    )
+    spec = full_attention_spec(
+        block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    groups = [cache_group(["layer"], spec)]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups)
+    with _coordinator() as (shadow, _):
+        scheduler = scheduler_module.DfkvStoreScheduler(vllm_config, kv_cache_config)
+        scheduler.cyclestore_shadow = shadow
+        assert scheduler._prefill_hook_unavailable is False
+        request = _request()
+        first = scheduler.get_num_new_matched_tokens(request, 0)
+        assert first in ((None, False), (64, False))
+        assert shadow.wait_for_idle()
+        if first[0] is None:
+            assert scheduler.get_num_new_matched_tokens(request, 0) == (64, False)
+        assert scheduler._retention["attempt-1"] == (300, 300, 64)
+        assert len(scheduler.load_specs) == 1
 
 
 def test_m2_restart_id_reuse_rejects_before_rpc_and_same_operation_replays():
