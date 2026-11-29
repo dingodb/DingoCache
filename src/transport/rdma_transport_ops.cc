@@ -1,4 +1,5 @@
 #include "transport/rdma_transport.h"
+#include "utils/log.h"
 
 #include <limits>
 #include <string>
@@ -205,6 +206,32 @@ void RdmaTransport::NoteNegotiatedDepth(const std::string& node, Lane lane,
       lane == Lane::kControl ? learned_control_depth_ : learned_data_depth_;
   const auto it = map.find(node);
   if (it == map.end() || remote_depth < it->second) map[node] = remote_depth;
+}
+
+// Records n as a high-water candidate and reports whether it exceeds the
+// logical safety declaration. Physical connection slots use ConnectionBound,
+// so a rare large object no longer inflates every data connection.
+bool RdmaTransport::NoteBlock(size_t n) const {
+  uint64_t prev = max_block_seen_.load(std::memory_order_relaxed);
+  while (n > prev &&
+         !max_block_seen_.compare_exchange_weak(prev, n, std::memory_order_relaxed)) {
+  }
+  if (n > prev) {  // new high-water mark: the number needed to size the declaration
+    DFKV_LOG_INFO("rdma: max block observed " + std::to_string(n) + "B (" +
+                  std::to_string(n / 1024) + " KiB); declared bound " +
+                  std::to_string(OpBound()) + "B");
+  }
+  // Lease sizing changes physical residency, never the operator's explicit
+  // logical safety ceiling shared by PUT and GET.
+  const size_t bound = OpBound();
+  if (n <= bound) return false;
+  const uint64_t k = oversize_rejects_.fetch_add(1, std::memory_order_relaxed);
+  if (k == 0 || (k & 0x3FFu) == 0)  // first, then every 1024th
+    DFKV_LOG_WARN("rdma: block " + std::to_string(n) + "B exceeds the declared bound " +
+                  std::to_string(bound) + "B -> kInvalid, which reads as a cache MISS "
+                  "upstream (not an error). Raise DFKV_RDMA_MAX_BLOCK_BYTES. rejects=" +
+                  std::to_string(k + 1));
+  return true;
 }
 
 }  // namespace dfkv
