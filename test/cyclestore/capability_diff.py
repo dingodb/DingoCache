@@ -137,6 +137,7 @@ class Oracle:
         self.bootstrap()
         self.expect("CAP_LOOKUP expired cold 300000 301000 0", result="invalid_evidence",
                     fallback_required="true")
+        self.expect(f"LOOKUP replay {ROOT} 300000 1000 1 1 0", result="ok")
         self.expect(f"LOOKUP next {ROOT} 300000 301000 1 1 0", result="ok")
         self.generation_commit_index = self.expect(
             f"COMMIT next {ROOT} 301000 301000", result="root_cycle_created",
@@ -147,12 +148,19 @@ class Oracle:
         self.expect("CAP_LOOKUP fresh next 300000 302000 0", result="ok",
                     capability_root_generation=2)
         self.generation_lookup_replay_index = self.expect(
-            "CAP_LOOKUP next cold 300000 302000 1", result="ok",
-            capability_root_generation=1)
+            "CAP_LOOKUP replay replay 300000 302000 1", result="ok",
+            capability_root_generation=1, capability_validated_apply_index=3)
         self.generation_commit_replay_index = self.expect(
-            "CAP_COMMIT replay cold next 301000 302000", receipt_replayed="true",
+            "CAP_COMMIT commit_replay cold next 301000 302000", receipt_replayed="true",
             result="root_cycle_created", fallback_required="false",
             **{"receipt.root_generation": 2, "receipt.accepted_at_ms": 301000})
+        self.expect("RECOVER", result="recovered", capability_count=1)
+        self.expect("CAP_LOOKUP replay replay 300000 302000 1", result="ok",
+                    capability_root_generation=1, capability_validated_apply_index=3)
+        self.expect("CAP_MUTATE replay validated_apply_index", result="capability_mutated")
+        self.generation_forged_lookup_replay_index = self.expect(
+            "CAP_LOOKUP replay replay 300000 302000 1", result="invalid_evidence",
+            fallback_required="true", has_capability="false")
 
         self.case("semantic-v2-replay-negative-controls")
         self.bootstrap()
@@ -217,13 +225,19 @@ class Oracle:
                      "stale_root_replay_returns_original_receipt",
                      {"original": original_commit, "replay": replayed_commit})
         original_operation = next(op for op in original_commit["state"]["operations"]
-                                  if op["operation_id"] == "next")
+                                  if op["operation_id"] == "replay")
         replayed_lookup = self.replies[self.generation_lookup_replay_index]
         lookup_operation = next(op for op in replayed_lookup["state"]["operations"]
-                                if op["operation_id"] == "next")
+                                if op["operation_id"] == "replay")
         self.require(original_operation == lookup_operation,
                      "stale_root_lookup_replays_original_operation",
                      {"original": original_operation, "replay": lookup_operation})
+        forged_lookup = self.replies[self.generation_forged_lookup_replay_index]
+        forged_operation = next(op for op in forged_lookup["state"]["operations"]
+                                if op["operation_id"] == "replay")
+        self.require(original_operation == forged_operation,
+                     "unissued_capability_cannot_mutate_replayed_operation",
+                     {"original": original_operation, "forged": forged_lookup})
 
         for full_index, short_index in self.semantic_pairs:
             full = self.replies[full_index]
@@ -277,6 +291,7 @@ class Oracle:
                 "prune_gc_restart_snapshot_restore_recreate", "old_final_revocation",
                 "legacy_final_full_fallback_not_operation_conflict",
                 "optional_tail_recovery", "unknown_digest_fallback_without_counterfeit_final",
+                "duplicate_lookup_persisted_capability_origin_cached_and_recovered",
             ],
         }
 

@@ -142,6 +142,7 @@ def main():
     profile = {"requested": args.profile, "status": "not_requested"}
     profiler = None
     started_ns = completed_ns = None
+    expected_graph = 0
     expected_leases = 0
     try:
         leader, _ = cluster.start_all()
@@ -156,6 +157,7 @@ def main():
             cluster.cycle(leader, family, paths[mode], f"{mode}-cold",
                           f"{mode}-cold", 1000000, "ROOT_CYCLE_CREATED", args.pages,
                           kind="setup", sample_class="setup")
+            expected_graph += len(paths[mode]["pages"])
             expected_leases += 1
             # One warm-up is deliberately outside measurement.
             lookup, commit, pair = cluster.cycle(
@@ -210,6 +212,7 @@ def main():
             setup_lookup, setup_commit, _ = cluster.cycle(
                 leader, family, side_path, f"{mode}-side-cold", f"{mode}-side-cold",
                 1000000, "PATH_COVERAGE_CREATED", 1, kind="setup", sample_class="setup")
+            expected_graph += len(side_path["pages"]) - (len(paths[mode]["pages"]) - 1)
             expected_leases += 1
             if mode == "full":
                 full_cycle(cluster, leader, family, side_path, "full-side-hot",
@@ -238,10 +241,29 @@ def main():
 
             # Delta=1 and create-next-root always use complete evidence.
             appended = appended_path(paths[mode], roots[mode], b"delta", 1, "one")
-            full_cycle(cluster, leader, family, appended, f"{mode}-delta-one",
-                       f"{mode}-delta-one", 1000000,
-                       outcome="PATH_COVERAGE_CREATED", new_nodes=1)
+            appended_lookup, _, _ = full_cycle(
+                cluster, leader, family, appended, f"{mode}-delta-one",
+                f"{mode}-delta-one", 1000000,
+                outcome="PATH_COVERAGE_CREATED", new_nodes=1)
+            expected_graph += len(appended["pages"]) - len(paths[mode]["pages"])
             expected_leases += 1
+            # Replaying the appended operation with the same tip but a changed
+            # non-root ancestor must conflict without another lease or node.
+            wrong_ancestor_path = copy.deepcopy(appended)
+            wrong_ancestor_path["pages"][-2] = path_for(
+                roots[mode], f"same-seed-{mode}".encode(), pages=1,
+                branch="wrong-ancestor", start=len(appended["pages"]) - 2)["pages"][0]
+            wrong_ancestor = cluster.business(
+                leader, "commit",
+                {"token": copy.deepcopy(appended_lookup["response"]["token"]),
+                 "path": wrong_ancestor_path, "prefillCompletedAtMs": "1000000"},
+                f"{mode}-wrong-appended-ancestor", kind="correctness_conflict",
+                sample_class="correctness")
+            cluster.check(wrong_ancestor["response"]["receipt"].get("outcome") ==
+                          "OPERATION_ID_CONFLICT", "wrong_side_ancestor_conflict")
+            cluster.check(wrong_ancestor["response"]["receipt"].get("logicalCommitApplied") is False,
+                          "wrong_side_ancestor_no_positive_effect")
+            cluster.correctness["intentional_conflicts"] += 1
             if mode == "capability":
                 stale = copy.deepcopy(capability)
                 stale["validatedApplyIndex"] = "1"
@@ -311,10 +333,12 @@ def main():
             completed_ns = time.perf_counter_ns()
         cluster.cleanup()
         # Counts are independently scanned from every replica's persisted CFs.
-        cluster.audit_stores(cluster.current_ms, require_no_pruning=True)
+        cluster.audit_stores(cluster.current_ms, expected_graph=expected_graph,
+                             expected_leases=expected_leases, require_no_pruning=True)
         summary = summarize(cluster, args.root, args.source_head, profile,
                             started_ns, completed_ns)
         summary["store_audits"] = cluster.audits
+        summary["expected_graph_highwater"] = expected_graph
         summary["expected_positive_leases"] = expected_leases
         summary["status"] = ("MEASURED_WITH_CORRECTNESS_ASSERTIONS_PASS"
                              if not cluster.exceptions else "MEASURED_WITH_EXCEPTIONS")

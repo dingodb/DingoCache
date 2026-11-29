@@ -238,6 +238,8 @@ class CycleStateMachine {
                        std::int64_t authoritative_now_ms, PathEvidenceRecord* path,
                        Digest* path_digest, Digest* evidence_digest, bool* reused,
                        LookupResult* failure);
+  static bool HasOperationCapabilityEncoding(const OperationRecord& operation,
+                                             const Bytes& capability_encoding);
   void TrackCapability(const EvidenceCapabilityRecord& capability);
   void EraseCapabilitiesForTip(const FamilyKey& family, const Id128& tip,
                                std::vector<RecordMutation>* mutations,

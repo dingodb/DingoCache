@@ -524,6 +524,12 @@ const CycleStateMachine::FamilyState* CycleStateMachine::FindFamily(const Family
   const auto iterator = families_.find(FamilyMapKey(family));
   return iterator == families_.end() ? nullptr : &iterator->second;
 }
+bool CycleStateMachine::HasOperationCapabilityEncoding(
+    const OperationRecord& operation, const Bytes& capability_encoding) {
+  return !capability_encoding.empty() &&
+      (operation.issued_capability_encoding == capability_encoding ||
+       operation.final_capability_encoding == capability_encoding);
+}
 std::map<std::string, CycleStateMachine::FamilyState>::iterator
 CycleStateMachine::RequireFamily(const FamilyKey& family) {
   return families_.try_emplace(FamilyMapKey(family), family).first;
@@ -1075,10 +1081,15 @@ LookupResult CycleStateMachine::ReadLookup(LookupCommand command) {
   }
   Digest path_digest{}, evidence_digest{};
   bool evidence_reused = false;
+  bool capability_history_required = false;
+  bool operation_bound_capability = false;
   if (command.evidence_capability.has_value() && command.path.pages.empty() &&
       existing->second.record.canonical_lookup_token_payload ==
           EncodeLookupToken(existing->second.token)) {
+    capability_history_required = true;
     const EvidenceCapabilityRecord& capability = *command.evidence_capability;
+    operation_bound_capability = HasOperationCapabilityEncoding(
+        existing->second.record, EncodeEvidenceCapability(capability));
     const LookupToken& token = existing->second.token;
     const NodeRefRecord& tip = token.expected_tip;
     const bool matches_token =
@@ -1101,10 +1112,11 @@ LookupResult CycleStateMachine::ReadLookup(LookupCommand command) {
     const auto replay_digest = matches_token ? ComputeLookupInputDigest(
         command.family, command.operation_id, capability.canonical_path_digest,
         capability.complete_page_evidence_digest, command.requested_ttl) : std::nullopt;
-    // Read replay is authorized by the existing operation's semantic-v2 input,
-    // not by whether its historical capability still fits the current root.
+    // Read replay is authorized by this operation's exact persisted
+    // capability history, not its mutable latest-value capability slot.
     if (replay_digest && *replay_digest == existing->second.record.lookup_input_digest &&
-        existing->second.record.requested_ttl == command.requested_ttl) {
+        existing->second.record.requested_ttl == command.requested_ttl &&
+        operation_bound_capability) {
       path_digest = capability.canonical_path_digest;
       evidence_digest = capability.complete_page_evidence_digest;
       evidence_reused = true;
@@ -1128,6 +1140,15 @@ LookupResult CycleStateMachine::ReadLookup(LookupCommand command) {
       existing->second.token.canonical_path_digest == path_digest &&
       existing->second.token.complete_page_evidence_digest == evidence_digest &&
       existing->second.record.requested_ttl == command.requested_ttl;
+  if (capability_history_required && evidence_reused && same_token_evidence &&
+      !operation_bound_capability) {
+    result.result = FsmResult::kInvalidEvidence;
+    result.evidence_fallback_required = true;
+    result.has_token = false;
+    result.detail = "evidence capability rejected (operation_capability_origin); "
+                    "retry with complete page evidence";
+    return result;
+  }
   if ((!same_input && !(evidence_reused && same_token_evidence)) || !same_token_evidence) {
     result.result = FsmResult::kOperationIdConflict;
     result.detail = "lookup retry has different input";

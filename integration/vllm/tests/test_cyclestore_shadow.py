@@ -464,11 +464,16 @@ def test_contradictory_transport_and_receipt_is_unknown():
         coordinator.on_prefill_executed(
             request.request_id, _stats(), prefill_completed_at_ms=299_500)
         assert coordinator.wait_for_idle()
+        op = coordinator._operations[coordinator._attempts[request.request_id]]
+        assert op.commit_response["transportError"] == "UNAVAILABLE"
+        assert "clientError" not in op.commit_response
         envelope = coordinator.request_finished(request.request_id)
         assert envelope["result"] == "degraded"
         assert envelope["reason"] == "invalid_commit_envelope"
         assert envelope["cycle_state"] == "unknown"
+        assert envelope["commit_projection"]["transport_error"] == "UNAVAILABLE"
         assert envelope["commit_projection"]["logical_commit_applied"] is False
+        assert len(client.commit_calls) == 1
 
 
 def test_duplicate_scheduler_prefill_keeps_first_timestamp_without_degrading():

@@ -458,7 +458,7 @@ int Run() {
       else if (field == "data_epoch") ++value.data_epoch;
       else if (field == "family_incarnation") ++value.family_incarnation;
       else if (field == "root_locked_ttl") value.root_locked_ttl = TtlClass::k1h;
-      else if (field == "validated_apply_index") value.validated_apply_index = 1;
+      else if (field == "validated_apply_index") --value.validated_apply_index;
       else if (field == "future_apply_index") value.validated_apply_index = ~std::uint64_t{};
       else if (field == "page_count") ++value.page_count;
       else if (field == "tip_page_hash") value.expected_tip.page_hash[0] ^= 1;

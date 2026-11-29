@@ -383,7 +383,8 @@ def _authoritative_receipt(response: Mapping[str, Any]) -> Mapping[str, Any] | N
     return receipt
 
 
-def _allowlisted_final(response: Mapping[str, Any], operation: Mapping[str, Any]):
+def _allowlisted_final(response: Mapping[str, Any], operation: Mapping[str, Any],
+                       prefill_completed_at_ms: int | None):
     def invalid(reason):
         return None, reason
 
@@ -392,7 +393,13 @@ def _allowlisted_final(response: Mapping[str, Any], operation: Mapping[str, Any]
         return invalid("invalid_commit_envelope")
     outcome = receipt["outcome"]
     if outcome in POSITIVE_OUTCOMES:
-        if _integer(receipt.get("acceptedAtMs")) is None:
+        accepted = _integer(receipt.get("acceptedAtMs"))
+        if accepted is None:
+            return invalid("invalid_commit_envelope")
+        if (prefill_completed_at_ms is not None and
+                accepted < prefill_completed_at_ms):
+            # The RPC completed: contradictory evidence is a terminal invalid
+            # envelope, not a transport unknown to hide behind another Commit.
             return invalid("invalid_commit_envelope")
         if (_integer(receipt.get("applyIndex")) is None or
                 receipt.get("lockedTtl") not in ("TTL_5M", "TTL_1H")):
@@ -453,7 +460,8 @@ def validate_publication(envelope: Mapping[str, Any],
         commit = envelope["commit_projection"]
         accepted = _integer(commit.get("accepted_at_ms"))
         prefill = _integer(envelope.get("prefill_completed_at_ms"))
-        if accepted is not None and prefill is not None and accepted < prefill:
+        if (commit.get("envelope_valid") is True and accepted is not None and
+                prefill is not None and accepted < prefill):
             raise ValueError("replicated accepted_at precedes engine prefill completion")
 
 
@@ -995,7 +1003,8 @@ class CycleShadowCoordinator:
             else:
                 if op.publication is None:
                     response = op.commit_response or {}
-                    receipt, invalid_reason = _allowlisted_final(response, op.operation)
+                    receipt, invalid_reason = _allowlisted_final(
+                        response, op.operation, op.prefill_completed_at_ms)
                     if receipt and receipt.get("outcome") in POSITIVE_OUTCOMES:
                         self._publish_locked(op, "shadow_success", "replicated_receipt")
                     elif response.get("receipt") is not None:
@@ -1196,7 +1205,8 @@ class CycleShadowCoordinator:
         op.commit_done = True
         op.commit_response = copy.deepcopy(response)
         raw_receipt = response.get("receipt")
-        receipt = _allowlisted_final(response, op.operation)[0]
+        receipt = _allowlisted_final(
+            response, op.operation, op.prefill_completed_at_ms)[0]
         if op.publication is not None and raw_receipt is not None:
             logical_applied = bool(receipt and receipt.get("logicalCommitApplied"))
             op.late_applied = logical_applied
@@ -1254,8 +1264,9 @@ class CycleShadowCoordinator:
         payload = op.payload or {}
         response = op.commit_response or {}
         receipt = response.get("receipt") or {}
-        authoritative_receipt = (_allowlisted_final(response, operation)[0]
-                                 if response else None)
+        authoritative_receipt = (
+            _allowlisted_final(response, operation, op.prefill_completed_at_ms)[0]
+            if response else None)
         physical = copy.deepcopy(op.physical_stats) if op.physical_stats is not None else {
             "prompt_tokens": None, "cached_tokens": None, "computed_tokens": None,
         }

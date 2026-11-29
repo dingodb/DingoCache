@@ -70,9 +70,7 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
     const Bytes capability_encoding = EncodeEvidenceCapability(capability);
     bool operation_bound_capability = false;
     for (const auto& item : operations_) {
-      const OperationRecord& record = item.second.record;
-      if (record.issued_capability_encoding == capability_encoding ||
-          record.final_capability_encoding == capability_encoding) {
+      if (HasOperationCapabilityEncoding(item.second.record, capability_encoding)) {
         operation_bound_capability = true;
         break;
       }

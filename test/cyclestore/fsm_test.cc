@@ -125,6 +125,21 @@ struct Fixture {
     next_index = machine->MetaForTest().last_applied_index + 1;
     return result;
   }
+  LookupResult ReadCapability(const std::string& operation,
+                              const EvidenceCapabilityRecord& capability,
+                              std::int64_t now, TtlClass ttl = TtlClass::k5m) {
+    LookupCommand command;
+    command.family = capability.family;
+    command.operation_id = operation;
+    command.evidence_capability = capability;
+    command.requested_ttl = ttl;
+    command.apply_index = next_index;
+    command.term = 7;
+    command.issued_at_ms = now;
+    command.linearizable = true;
+    command.leader_known = true;
+    return machine->ReadLookup(command);
+  }
   CommitResult CommitCapability(const LookupToken& token,
                                 const EvidenceCapabilityRecord& capability,
                                 std::uint64_t prefill, std::int64_t accepted) {
@@ -934,6 +949,8 @@ void TestCapabilityRejectsForgeryAndStaleGeneration() {
             .evidence_fallback_required);
   const auto next = fixture.Lookup("cap-next-root", path, 301000);
   REQUIRE(next.result == FsmResult::kOk);
+  REQUIRE(next.evidence_capability.has_value());
+  const auto replay_capability = *next.evidence_capability;
   const auto next_commit = fixture.Commit(next.token, path, 301000, 301000);
   REQUIRE(next_commit.result == FsmResult::kRootCycleCreated);
   CHECK(next_commit.receipt.new_node_count == 0);
@@ -948,10 +965,34 @@ void TestCapabilityRejectsForgeryAndStaleGeneration() {
   CHECK(old_commit.receipt.accepted_at_ms == next_commit.receipt.accepted_at_ms);
   CHECK(old_commit.receipt.apply_index == next_commit.receipt.apply_index);
   CHECK(!old_commit.evidence_fallback_required);
-  const auto old_lookup = fixture.LookupCapability("cap-next-root", original, 302000);
+  const auto old_lookup = fixture.ReadCapability("cap-next-root", replay_capability, 302000);
   REQUIRE(old_lookup.result == FsmResult::kOk);
   CHECK(EncodeLookupToken(old_lookup.token) == EncodeLookupToken(next.token));
+  REQUIRE(old_lookup.evidence_capability.has_value());
+  CHECK(SameEvidenceCapability(*old_lookup.evidence_capability, replay_capability));
   CHECK(!old_lookup.evidence_fallback_required);
+
+  auto changed_read = replay_capability;
+  --changed_read.validated_apply_index;
+  const auto forged_cached_lookup = fixture.ReadCapability(
+      "cap-next-root", changed_read, 302000);
+  CHECK(forged_cached_lookup.result == FsmResult::kInvalidEvidence);
+  CHECK(forged_cached_lookup.evidence_fallback_required);
+  CHECK(!forged_cached_lookup.has_token);
+  CHECK(!forged_cached_lookup.evidence_capability.has_value());
+
+  fixture.Restart();
+  const auto recovered_old_lookup = fixture.ReadCapability(
+      "cap-next-root", replay_capability, 302000);
+  REQUIRE(recovered_old_lookup.result == FsmResult::kOk);
+  CHECK(EncodeLookupToken(recovered_old_lookup.token) == EncodeLookupToken(next.token));
+  REQUIRE(recovered_old_lookup.evidence_capability.has_value());
+  CHECK(SameEvidenceCapability(*recovered_old_lookup.evidence_capability, replay_capability));
+  const auto forged_recovered_lookup = fixture.ReadCapability(
+      "cap-next-root", changed_read, 302000);
+  CHECK(forged_recovered_lookup.result == FsmResult::kInvalidEvidence);
+  CHECK(forged_recovered_lookup.evidence_fallback_required);
+  CHECK(!forged_recovered_lookup.has_token);
 
   auto changed_validation = original;
   --changed_validation.validated_apply_index;
@@ -972,7 +1013,7 @@ void TestCapabilityRejectsForgeryAndStaleGeneration() {
   CHECK(bad_replay.result == FsmResult::kInvalidEvidence);
   CHECK(bad_replay.evidence_fallback_required);
   CHECK(!bad_replay.receipt_replayed);
-  const auto bad_lookup = fixture.LookupCapability("cap-next-root", wrong_digest, 302000);
+  const auto bad_lookup = fixture.ReadCapability("cap-next-root", wrong_digest, 302000);
   CHECK(bad_lookup.result == FsmResult::kInvalidEvidence);
   CHECK(bad_lookup.evidence_fallback_required);
   CHECK(!bad_lookup.has_token);
@@ -986,7 +1027,7 @@ void TestCapabilityRejectsForgeryAndStaleGeneration() {
       next.token, *other_commit.evidence_capability, 301000, 302000);
   CHECK(crossed_replay.result == FsmResult::kOperationIdConflict);
   CHECK(!crossed_replay.receipt_replayed);
-  const auto crossed_lookup = fixture.LookupCapability(
+  const auto crossed_lookup = fixture.ReadCapability(
       "cap-next-root", *other_commit.evidence_capability, 302000);
   CHECK(crossed_lookup.result == FsmResult::kOperationIdConflict);
   CHECK(!crossed_lookup.has_token);
@@ -1022,6 +1063,8 @@ void TestCapabilityLegacyFinalRequiresFullReplay() {
   REQUIRE(operation != nullptr);
   operation->commit_input_digest = *legacy_digest;
   operation->commit_input_semantic_v2 = false;
+  operation->issued_capability_encoding.clear();
+  operation->final_capability_encoding.clear();
   JournalEntry rewrite;
   rewrite.apply_index = fixture.next_index;
   rewrite.term = 7;
@@ -1031,6 +1074,13 @@ void TestCapabilityLegacyFinalRequiresFullReplay() {
       false, EncodeOperationRecord(*operation)});
   REQUIRE(StoreOk(fixture.fault_store->ApplyLocalBatch(rewrite)));
   fixture.Restart();
+  const auto legacy_short_read = fixture.ReadCapability("legacy-final", capability, 1000);
+  CHECK(legacy_short_read.result == FsmResult::kInvalidEvidence);
+  CHECK(legacy_short_read.evidence_fallback_required);
+  CHECK(!legacy_short_read.has_token);
+  const auto legacy_full_read = fixture.Read("legacy-final", path, 1000);
+  REQUIRE(legacy_full_read.result == FsmResult::kOk);
+  CHECK(EncodeLookupToken(legacy_full_read.token) == EncodeLookupToken(initial.token));
   const auto short_replay = fixture.CommitCapability(initial.token, capability, 0, 1000);
   CHECK(short_replay.result == FsmResult::kInvalidEvidence);
   CHECK(short_replay.evidence_fallback_required);
