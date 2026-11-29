@@ -727,11 +727,14 @@ struct RdmaNode {
         [this](const BlockKey& key, uint64_t off, uint64_t len,
                char* io_buf, size_t cap, const char** out_data,
                size_t* out_len, size_t* value_len) {
-          if (range_error != Status::kOk && key == range_error_key)
-            return range_error;
           size_t call = 0;
           {
+            // The test thread changes the injected key/error pair while the
+            // server thread resolves this fault and records the observation.
+            // Preserve the same error path and counter, with one lock section.
             std::lock_guard<std::mutex> lock(observation_mu);
+            if (range_error != Status::kOk && key == range_error_key)
+              return range_error;
             call = ++range_direct_calls[key.Filename()];
           }
           if (before_range) before_range(call);
@@ -3398,11 +3401,17 @@ void ExerciseFusedCacheFullAndInvalid(bool use_uring) {
   EXPECT_EQ(rdma::RcEndpoint::LeaseReadMrActive(), 0u);
   rdma::DynamicPullReady before_io_error;
   ASSERT_TRUE(peer.Prepare(small_key, 0, small.size(), &before_io_error));
-  node.range_error_key = small_key;
-  node.range_error = Status::kIOError;
+  {
+    std::lock_guard<std::mutex> lock(node.observation_mu);
+    node.range_error_key = small_key;
+    node.range_error = Status::kIOError;
+  }
   ASSERT_TRUE(peer.PrepareFused(small_key, 0, 1, before_io_error, &response));
-  node.range_error = Status::kOk;
-  node.range_error_key = BlockKey{};
+  {
+    std::lock_guard<std::mutex> lock(node.observation_mu);
+    node.range_error = Status::kOk;
+    node.range_error_key = BlockKey{};
+  }
   EXPECT_EQ(response.release_result, rdma::FusedPullReleaseResult::kAccepted);
   EXPECT_EQ(response.prepare_kind, rdma::FusedPullPrepareKind::kStatusOnly);
   EXPECT_EQ(response.prepare_status, Status::kIOError);
