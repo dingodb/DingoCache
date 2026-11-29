@@ -133,6 +133,55 @@ struct Fixture {
 
 void CheckToken(const LookupResult& lookup) { CHECK(lookup.has_token); CHECK(lookup.shadow_only); CHECK(lookup.no_replication); }
 
+void TestMissingTtlIsBusinessInvalid() {
+  Fixture fixture;
+  const auto path = Path({"root", "a"});
+  const auto missing = fixture.Lookup("required-ttl", path, 0, TtlClass::kUnspecified);
+  CHECK(missing.result == FsmResult::kInvalidEvidence);
+  CHECK(!missing.has_token);
+  CHECK(missing.detail == "requested TTL must be explicitly supported");
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 0);
+  CHECK(!fixture.machine->ProjectionForTest(TestFamily()).present);
+
+  const auto valid = fixture.Lookup("required-ttl", path, 0);
+  REQUIRE(valid.result == FsmResult::kOk);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 1);
+  const auto missing_duplicate = fixture.Read("required-ttl", path, 0, TtlClass::kUnspecified);
+  CHECK(missing_duplicate.result == FsmResult::kInvalidEvidence);
+  CHECK(!missing_duplicate.has_token);
+  const auto duplicate = fixture.Read("required-ttl", path, 0);
+  REQUIRE(duplicate.result == FsmResult::kOk);
+  CHECK(EncodeLookupToken(duplicate.token) == EncodeLookupToken(valid.token));
+  REQUIRE(fixture.Commit(valid.token, path, 0, 0).result == FsmResult::kRootCycleCreated);
+  CHECK(fixture.machine->ValidateInvariantsForTest());
+}
+
+void TestDuplicatePersistentUniqueKeyIsInvalidBeforeProduce() {
+  Fixture fixture;
+  const auto duplicate_path = Path({"root", "x", "x"});
+  const auto invalid = fixture.Lookup("duplicate-key", duplicate_path, 0);
+  CHECK(invalid.result == FsmResult::kInvalidEvidence);
+  CHECK(!invalid.has_token);
+  CHECK(invalid.detail == "path contains a duplicate persistent unique-index key");
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 0);
+  CHECK(!fixture.machine->ProjectionForTest(TestFamily()).present);
+
+  const auto valid_path = Path({"root", "x"});
+  const auto valid = fixture.Lookup("valid-after-duplicate", valid_path, 0);
+  REQUIRE(valid.result == FsmResult::kOk);
+  REQUIRE(fixture.Commit(valid.token, valid_path, 0, 0).result == FsmResult::kRootCycleCreated);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).operations.size() == 1);
+  CHECK(!fixture.machine->LookupForTest(TestFamily(), "duplicate-key").has_token);
+  std::vector<StoredRecord> unique_records;
+  REQUIRE(StoreOk(fixture.fault_store->ScanRecords(
+      RecordKind::kNodeUniqueIndex, &unique_records)));
+  CHECK(unique_records.size() == 2);
+  fixture.Restart();
+  REQUIRE(fixture.machine != nullptr);
+  CHECK(fixture.machine->ValidateInvariantsForTest());
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).operations.size() == 1);
+}
+
 void TestBootstrapDuplicateReadAndRecovery() {
   Fixture fixture;
   const auto path = Path({"root", "a"});
@@ -741,6 +790,8 @@ void TestFamilyDropRejectsOldIncarnation() {
 
 int main() {
   using namespace dfkv::cyclestore;
+  test::suite.Case("MissingTtlIsBusinessInvalid", TestMissingTtlIsBusinessInvalid);
+  test::suite.Case("DuplicatePersistentUniqueKeyIsInvalidBeforeProduce", TestDuplicatePersistentUniqueKeyIsInvalidBeforeProduce);
   test::suite.Case("BootstrapDuplicateReadAndRecovery", TestBootstrapDuplicateReadAndRecovery);
   test::suite.Case("BranchesLateRenewAndCreateRace", TestBranchesLateRenewAndCreateRace);
   test::suite.Case("TwoCreatorsOneWinner", TestTwoCreatorsOneWinner);

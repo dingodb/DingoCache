@@ -536,12 +536,18 @@ bool CycleStateMachine::ValidateEvidence(const FamilyKey& family,
     failure->detail = "empty path";
     return false;
   }
+  std::set<Bytes> unique_keys;
   for (std::size_t index = 0; index < path.pages.size(); ++index) {
     const auto& page = path.pages[index];
     if (page.depth != index || page.page_hash.empty() ||
         (index == 0 && page.page_hash != family.family_root_hash)) {
       failure->result = FsmResult::kInvalidEvidence;
       failure->detail = "non-contiguous path or wrong root evidence";
+      return false;
+    }
+    if (!unique_keys.insert(EncodeNodeUniqueKey(NodeUniqueKey{family, page.page_hash})).second) {
+      failure->result = FsmResult::kInvalidEvidence;
+      failure->detail = "path contains a duplicate persistent unique-index key";
       return false;
     }
   }
@@ -671,6 +677,11 @@ LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
     result.detail = "fresh token requires linearizable leader apply";
     return result;
   }
+  if (TtlMillis(command.requested_ttl) == 0) {
+    result.result = FsmResult::kInvalidEvidence;
+    result.detail = "requested TTL must be explicitly supported";
+    return result;
+  }
   if (!clock_healthy_ || command.issued_at_ms < 0 || command.issued_at_ms < meta_.last_accepted_wall_time_ms) {
     result.result = FsmResult::kClockUnavailable;
     result.detail = "authoritative time is behind the shard highwater";
@@ -690,8 +701,7 @@ LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
 
   Digest path_digest{}, evidence_digest{};
   if (command.operation_id.empty() ||
-      !ValidateEvidence(command.family, command.path, &path_digest, &evidence_digest, &result) ||
-      TtlMillis(command.requested_ttl) == 0) {
+      !ValidateEvidence(command.family, command.path, &path_digest, &evidence_digest, &result)) {
     if (command.operation_id.empty()) result.result = FsmResult::kInvalidEvidence;
     return result;
   }
@@ -865,6 +875,11 @@ LookupResult CycleStateMachine::ReadLookup(const LookupCommand& command) {
   }
   if (!command.linearizable || !command.leader_known) {
     result.detail = "duplicate lookup lacks a leader read barrier";
+    return result;
+  }
+  if (TtlMillis(command.requested_ttl) == 0) {
+    result.result = FsmResult::kInvalidEvidence;
+    result.detail = "requested TTL must be explicitly supported";
     return result;
   }
   if (!clock_healthy_ || command.issued_at_ms < meta_.last_accepted_wall_time_ms) {
