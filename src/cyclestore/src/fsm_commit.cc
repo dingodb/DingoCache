@@ -59,7 +59,9 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
   const std::uint64_t observed_generation = family == nullptr ? 0 : family->fence.current_root_generation;
   Digest path_digest{}, evidence_digest{};
   bool evidence_reused = false;
-  if (command.evidence_capability.has_value() && command.path.pages.empty() &&
+  const bool capability_only_request =
+      command.evidence_capability.has_value() && command.path.pages.empty();
+  if (capability_only_request &&
       existing_operation != operations_.end() &&
       existing_operation->second.record.has_final_receipt &&
       existing_operation->second.record.commit_input_semantic_v2 &&
@@ -119,8 +121,7 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
       replay.detail = "legacy FINAL replay requires complete page evidence";
       return replay;
     }
-    if (command.evidence_capability.has_value() && command.path.pages.empty() &&
-        !operation_history_validated) {
+    if (capability_only_request && !operation_history_validated) {
       // Generic live coverage proves neither this operation's capability
       // history nor its token read watermark. Never let it authorize replay
       // of an existing FINAL receipt or echo an unbound capability.

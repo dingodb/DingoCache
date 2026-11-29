@@ -108,17 +108,9 @@ class Oracle:
         short_hot = self.add_delta_zero_pair("short-semantic", capability=True)
         self.semantic_pairs = [(full_hot, short_hot)]
 
-        self.late_final_original_index = short_hot
-        self.late_final_rejected_index = self.expect(
-            "CAP_COMMIT late hot hot 1000 2000", result="invalid_evidence",
-            fallback_required="true", receipt_replayed="false", has_capability="false")
-        self.authentic_hot_replay_index = self.expect(
-            "CAP_COMMIT hot known hot 1000 2000", result="renewed",
-            fallback_required="false", receipt_replayed="true", has_capability="true")
+        self.expect("CAP_COMMIT hot known hot 1000 2000", receipt_replayed="true")
         self.expect("RECOVER", result="recovered", capability_count=1)
-        self.repeated_hot_replay_index = self.expect(
-            "CAP_COMMIT hot known hot 1000 2001", result="renewed",
-            fallback_required="false", receipt_replayed="true", has_capability="true")
+        self.expect("CAP_COMMIT hot known hot 1000 2001", receipt_replayed="true")
         self.expect("CAP_STATE", capability_count=1)
 
         for field in ("canonical_path_digest", "complete_page_evidence_digest",
@@ -188,6 +180,27 @@ class Oracle:
                     result="operation_id_conflict", receipt_replayed="false")
         self.expect("CAP_LOOKUP next other 300000 302000 1", result="operation_id_conflict",
                     has_capability="false")
+
+        self.case("late-final-capability-watermark")
+        self.bootstrap()
+        self.expect(f"LOOKUP hot {ROOT} 300000 1000 1 1 0", result="ok")
+        self.late_original_issued_index = self.expect(
+            "CAP_ALIAS hot_issued hot", result="capability_aliased",
+            has_capability="true", capability_root_generation=1)
+        self.late_final_original_index = self.expect(
+            f"COMMIT hot {ROOT} 1000 1000", result="renewed",
+            **{"receipt.root_generation": 1, "receipt.accepted_at_ms": 1000})
+        self.late_final_rejected_index = self.expect(
+            "CAP_COMMIT late hot hot 1000 2000", result="invalid_evidence",
+            fallback_required="true", receipt_replayed="false", has_capability="false")
+        self.authentic_hot_replay_index = self.expect(
+            "CAP_COMMIT authentic hot_issued hot 1000 2000", result="renewed",
+            fallback_required="false", receipt_replayed="true", has_capability="true",
+            **{"receipt.root_generation": 1, "receipt.accepted_at_ms": 1000})
+        self.repeated_hot_replay_index = self.expect(
+            "CAP_COMMIT repeated hot_issued hot 1000 2001", result="renewed",
+            fallback_required="false", receipt_replayed="true", has_capability="true",
+            **{"receipt.root_generation": 1, "receipt.accepted_at_ms": 1000})
 
         self.case("same-path-live-cross-operation-origin")
         self.bootstrap()

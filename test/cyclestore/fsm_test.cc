@@ -885,14 +885,6 @@ void TestCapabilityHotReuseReplayAndRecovery() {
   const auto duplicate = fixture.LookupCapability("cap-hot", capability, 1001);
   REQUIRE(duplicate.result == FsmResult::kOk);
   CHECK(EncodeLookupToken(duplicate.token) == EncodeLookupToken(hot.token));
-  REQUIRE(renewed.evidence_capability->validated_apply_index > hot.token.read_apply_index);
-  const auto late_replay = fixture.CommitCapability(
-      hot.token, *renewed.evidence_capability, 1000, 2000);
-  CHECK(late_replay.result == FsmResult::kInvalidEvidence);
-  CHECK(late_replay.evidence_fallback_required);
-  CHECK(!late_replay.receipt_replayed);
-  CHECK(!late_replay.evidence_capability.has_value());
-  CHECK(late_replay.receipt.receipt_digest != renewed.receipt.receipt_digest);
   const auto replay = fixture.CommitCapability(hot.token, capability, 1000, 2000);
   CHECK(replay.receipt_replayed);
   CHECK(replay.receipt.receipt_digest == renewed.receipt.receipt_digest);
@@ -925,6 +917,37 @@ void TestCapabilityHotReuseReplayAndRecovery() {
       hot.token, capability, 1001, 3001);
   CHECK(changed_replay.result == FsmResult::kOperationIdConflict);
   CHECK(fixture.machine->ValidateInvariantsForTest());
+
+  Fixture late_fixture;
+  const auto late_cold = late_fixture.Lookup("late-cap-cold", path, 0);
+  REQUIRE(late_cold.result == FsmResult::kOk);
+  REQUIRE(late_fixture.Commit(late_cold.token, path, 0, 0).result ==
+          FsmResult::kRootCycleCreated);
+  const auto late_hot = late_fixture.Lookup("late-cap-hot", path, 1000);
+  REQUIRE(late_hot.result == FsmResult::kOk);
+  REQUIRE(late_hot.evidence_capability.has_value());
+  const auto original_hot_capability = *late_hot.evidence_capability;
+  const auto late_commit = late_fixture.Commit(late_hot.token, path, 1000, 1000);
+  REQUIRE(late_commit.result == FsmResult::kRenewed);
+  REQUIRE(late_commit.evidence_capability.has_value());
+  REQUIRE(late_commit.evidence_capability->validated_apply_index >
+          late_hot.token.read_apply_index);
+  const auto late_replay = late_fixture.CommitCapability(
+      late_hot.token, *late_commit.evidence_capability, 1000, 2000);
+  CHECK(late_replay.result == FsmResult::kInvalidEvidence);
+  CHECK(late_replay.evidence_fallback_required);
+  CHECK(!late_replay.receipt_replayed);
+  CHECK(!late_replay.evidence_capability.has_value());
+  CHECK(late_replay.receipt.receipt_digest != late_commit.receipt.receipt_digest);
+  const auto original_replay = late_fixture.CommitCapability(
+      late_hot.token, original_hot_capability, 1000, 2000);
+  REQUIRE(original_replay.receipt_replayed);
+  CHECK(original_replay.receipt.receipt_digest == late_commit.receipt.receipt_digest);
+  const auto repeated_original_replay = late_fixture.CommitCapability(
+      late_hot.token, original_hot_capability, 1000, 2001);
+  REQUIRE(repeated_original_replay.receipt_replayed);
+  CHECK(repeated_original_replay.receipt.receipt_digest == late_commit.receipt.receipt_digest);
+  CHECK(late_fixture.machine->ValidateInvariantsForTest());
 }
 
 void TestCapabilityRejectsForgeryAndStaleGeneration() {
