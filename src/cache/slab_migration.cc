@@ -759,6 +759,16 @@ std::unique_ptr<SlabSnapshot> SlabSnapshot::Open(const std::string& dir, std::st
     return nullptr;
   }
   impl->state_epoch = net::GetU64(reinterpret_cast<char*>(state.data()) + 8);
+  if (impl->ring && impl->ring_record.slab_epoch != impl->state_epoch) {
+    // Slab restart discards such ambiguous states so that an old home cannot
+    // resurrect removed or overwritten values. Preserve the same invariant
+    // through offline migration; a record-absent legacy snapshot is supported.
+    Fail(error, "ring/slab epoch mismatch: source ring epoch " +
+                    std::to_string(impl->ring_record.slab_epoch) +
+                    " != slab epoch " + std::to_string(impl->state_epoch) +
+                    "; refusing ambiguous migration");
+    return nullptr;
+  }
   impl->extents.reserve(impl->extent_count);
   for (uint32_t i = 0; i < impl->extent_count; ++i) {
     char name[32];

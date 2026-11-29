@@ -449,6 +449,53 @@ TEST_F(SlabMigrationTest, MigratesEveryOrdinaryValueFromReadonlySourceAndReopens
   ExpectRootUnchanged(source_, before);
 }
 
+TEST_F(SlabMigrationTest, MismatchedSlabEpochRejectsOfflinePublication) {
+  const Values values = SampleValues();
+  DiskRingRecord original;
+  {
+    DiskCacheGroup::Options options;
+    options.cache_dirs = {source_.string()};
+    options.capacity_bytes = 32ull << 20;
+    options.engine_factory = [this](const std::string&, uint64_t) {
+      auto slab_options = SourceOptions();
+      slab_options.defer_activation = true;
+      return std::make_unique<DiskSlabStore>(slab_options);
+    };
+    DiskCacheGroup group(std::move(options));
+    ASSERT_TRUE(group.Healthy()) << group.StartupError();
+    for (const auto& item : values)
+      ASSERT_EQ(group.Cache(item.first, item.second.data(), item.second.size()),
+                Status::kOk);
+    ASSERT_TRUE(group.Close().front().clean);
+    original = ReadDiskRingRecord(source_.string());
+  }
+  ASSERT_TRUE(original.valid) << original.error;
+
+  auto state = ReadBytes(source_ / "slab_state");
+  ASSERT_EQ(state.size(), 64u);
+  ASSERT_EQ(dfkv::net::GetU64(reinterpret_cast<const char*>(state.data()) + 8),
+            original.slab_epoch);
+  // Model a newer activation's clean state publication without the matching
+  // final ring-history publication. CRC remains valid; the epoch is ambiguous.
+  const uint64_t state_epoch = original.slab_epoch + 1;
+  dfkv::net::PutU64(reinterpret_cast<char*>(state.data()) + 8, state_epoch);
+  dfkv::net::PutU32(reinterpret_cast<char*>(state.data()) + 60,
+                    dfkv::Crc32(state.data(), 60));
+  WriteBytes(source_ / "slab_state", state);
+  ASSERT_NE(ReadDiskRingRecord(source_.string()).slab_epoch, state_epoch);
+
+  std::string open_error;
+  auto snapshot = SlabSnapshot::Open(source_.string(), &open_error);
+  if (snapshot) {
+    const auto unsafe_result = MigrateToLse(*snapshot, destination_.string());
+    EXPECT_FALSE(unsafe_result.ok);
+    EXPECT_FALSE(unsafe_result.published);
+  } else {
+    EXPECT_NE(open_error.find("epoch"), std::string::npos) << open_error;
+  }
+  EXPECT_FALSE(fs::exists(destination_));
+}
+
 TEST_F(SlabMigrationTest, PreservesDurableRingIdentityAndValues) {
   const Values values = SampleValues();
   DiskRingRecord original;
