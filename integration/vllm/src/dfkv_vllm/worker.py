@@ -120,6 +120,7 @@ from .protocol import (
     _encode_lookup_response,
 )
 from dfkv_common import cabi as dfkv_cabi
+from dfkv_common.replay_trace import ReplayTraceWriter as _ReplayTraceWriter
 
 logger = init_logger(__name__)
 
@@ -940,6 +941,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         queue_capacity: int = DEFAULT_TRANSFER_QUEUE_CAPACITY,
         tp_sharded_groups: frozenset[int] = frozenset(),
         segment_affinity_pages: int = 0,
+        replay_trace: Any | None = None,
     ):
         super().__init__(
             client,
@@ -973,6 +975,10 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self._saved_upto: dict[str, tuple[int, dict[int, int]]] = {}
         self._next_save_generation = 0
         self.enable_kv_event = enable_kv_event
+        # Null unless the operator opted into replay evidence. No producer-side
+        # request identity, parent-key derivation, timing, or file work occurs
+        # on the default path.
+        self._replay_trace = replay_trace
         # Which request _handle_request is executing right now. Published under
         # done_task_lock together with the dequeue gate below, so a request is
         # either dropped at the gate or visibly in flight to
@@ -1193,6 +1199,10 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # A SAVE split by the worker covers only its own groups; the stripe
         # positions above still count every group's chunks.
         save_groups = req_meta.save_groups
+        trace_call = None
+        trace_end = None
+        trace_results = None
+        trace_events_published = False
         try:
             tail_chunks = [
                 chunk
@@ -1513,10 +1523,17 @@ class KVCacheStoreSendingThread(KVTransferThread):
             put_start = time.perf_counter()
             successful_events: list[BlockStored] = []
             try:
+                if self._replay_trace is not None:
+                    trace_call = self._replay_trace.begin_vllm_call()
                 res = self.client.batch_put_sg(
                     keys, descriptor_batch.ptrs, descriptor_batch.sizes,
                     **route_kwargs,
                 )
+                if trace_call is not None:
+                    # End the measured call before any connector result checks,
+                    # logging, RETAIN, or event publication.
+                    trace_end = self._replay_trace.mark()
+                    trace_results = res
                 if len(res) != len(keys):
                     raise RuntimeError(
                         "batch_put_sg returned incomplete per-key results: "
@@ -1597,7 +1614,42 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     )
             if self.enable_kv_event and successful_events:
                 self.update_kv_event(successful_events)
+                trace_events_published = True
         finally:
+            if trace_call is not None:
+                try:
+                    if (trace_end is None or trace_results is None
+                            or len(trace_results) != len(keys)):
+                        raise ValueError("incomplete actual vLLM PUT observation")
+                    event_parents = []
+                    for index in range(len(keys)):
+                        event = (stored_events[index]
+                                 if index < len(stored_events) else None)
+                        if (trace_events_published and event is not None
+                                and trace_results[index] == 0):
+                            parent_hash = parent_hashes[index]
+                            parent_object_key = (
+                                None if parent_hash is None else PoolKey(
+                                    self.token_databases[group_indices[index]].metadata,
+                                    parent_hash.hex(),
+                                ).to_bytes()
+                            )
+                            event_parents.append((
+                                block_hashes[index], parent_hash, parent_object_key))
+                        else:
+                            # Off-grid objects, disabled/unpublished events, and
+                            # failed writes never turn null into a root or infer
+                            # a parent from batch position or hash similarity.
+                            event_parents.append(None)
+                    self._replay_trace.record_vllm_put(
+                        trace_call, trace_end,
+                        request_id=req_meta.req_id,
+                        save_generation=req_meta.save_generation,
+                        keys=keys, results=trace_results,
+                        event_parents=event_parents,
+                    )
+                except Exception:
+                    self._replay_trace.observation_failed()
             with self._active_cv:
                 del self._active_req_ids[worker_id]
                 self._active_cv.notify_all()
@@ -2720,6 +2772,22 @@ class DfkvStoreWorker:
         if kv_event_config and kv_event_config.enable_kv_cache_events:
             self.enable_kv_events = True
 
+        # One exclusive producer-side stream per worker. The C ABI still owns
+        # its independent native stream; this connector record deliberately
+        # does not pretend to carry a native receipt or a user-global call ID.
+        self._replay_trace = None
+        if self.kv_role in ["kv_producer", "kv_both"]:
+            self._replay_trace = _ReplayTraceWriter.from_env(
+                role="connector-vllm", key_namespace=key_namespace,
+                coordinates={
+                    "dp_size": self.dp_size, "dp_rank": self.dp_rank,
+                    "tp_size": self.tp_size, "tp_rank": self.tp_rank,
+                    "pcp_size": self.pcp_size, "pcp_rank": self.pcp_rank,
+                    "dcp_size": self.dcp_size, "dcp_rank": self.dcp_rank,
+                    "pp_size": self.pp_size, "pp_rank": self.pp_rank,
+                    "physical_rank": self.affinity_rank,
+                })
+
         self.kv_send_thread: KVCacheStoreSendingThread | None = None
         self.kv_recv_thread: KVCacheStoreRecvingThread | None = None
         self.finished_store_req: set[str] = set()
@@ -3012,6 +3080,7 @@ class DfkvStoreWorker:
                 segment_affinity_pages=getattr(
                     self, "segment_affinity_pages", 0
                 ),
+                replay_trace=self._replay_trace,
             )
             if self.client_ranks < self.tp_size:
                 # Converged mode: re-stripe stores over the participant set.
@@ -3830,6 +3899,18 @@ class DfkvStoreWorker:
                     errors.append(e)
                 finally:
                     self.lookup_server = None
+
+            # Both workers have stopped, so no connector/native call can still
+            # be observed. Finish this capture with its existing rotation/drop
+            # accounting and final fsync; observation failure cannot change
+            # connector shutdown behavior.
+            if self._replay_trace is not None:
+                try:
+                    self._replay_trace.close()
+                except Exception:
+                    pass
+                finally:
+                    self._replay_trace = None
 
             # Serialize against lazy un-elision. Clear the reference before
             # close so repeated cleanup or DfkvDeviceClient.__del__ cannot

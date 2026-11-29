@@ -130,6 +130,50 @@ root, empty prefix relationship, or historical parent is emitted. Events retain
 the exact ordered path itself, from which later analysis can prove relationships
 that are actually present.
 
+### vLLM SAVE PUT call and published-event observation
+
+A vLLM producer/both worker also reads `DFKV_REPLAY_TRACE_PATH` once and creates
+an independent `connector-vllm` stream. It is disabled with no configuration and
+does not alter access-log defaults, cache calls/results, event enablement, or
+retry policy. `vllm_connector_put` records the completed
+`KVCacheStoreSendingThread._handle_request` → `DfkvDeviceClient.batch_put_sg`
+call, including every actual result item in call order. Its authority boundary
+is deliberately narrow:
+
+| Field | Actual source | Supported meaning |
+|---|---|---|
+| `request.id` / `save_generation` | `ReqMeta.req_id` and the SAVE generation assigned under `done_task_lock` | Real connector request identity and its preemption/fence generation; the latter is not a retry ordinal or global request generation |
+| `local_call.id` / `ordinal` | Capture-local ordinal allocated immediately before the native wrapper invocation | Identifies this connector-native invocation only; prevents repeated request IDs and equal objects from collapsing calls |
+| `request`→native call timing | Existing writer clock at invocation and immediate wrapper return | Measured local call interval, not the later RETAIN, logging, or event queue interval |
+| `items[*].block_key` | Exact object bytes passed by the worker to `batch_put_sg`, projected by `block_key_filename` | Ordered native object identity; no raw PoolKey is emitted |
+| `connector_result_code` / `returned` | Actual `batch_put_sg` result | `0` means connector OK and `1` means connector failure; `dfkv_item_status` stays null because this API does not return `DFKV_ST_*` |
+| `source_kind`, child hash, and parent | Successfully published singleton `BlockStored` created by that same worker call | `vllm_block_event` supports the declared root/parent relation; `parent.native_key` uses the same canonical `PoolKey` metadata and the real preceding block hash |
+| unknown parent | No published event for the item, KV events disabled, an off-grid object, or failed PUT | Explicit `unknown/no_published_vllm_block_event`; null is not promoted to a root |
+
+`local_call.native_receipt` is always `unknown/not_supplied_by_c_abi`, and
+`retry_ordinal` is `unknown/not_supplied`. The connector ID is **not** a native
+receipt, model-global invocation ID, or idempotency key. Repeated calls carrying
+the same request ID or native object remain distinct records. Consumers must not
+drop `local_call.id`, infer retries from ordinal order, or concatenate same-ID
+fragments into a lineage chain; the offline lineage projector's duplicate request
+ID guard remains unchanged.
+
+Only SAVE PUT has this additional request/parent observation. EXIST/RETAIN probes,
+LOAD, stale REMOVE, and other connectors retain their existing native/access-log
+coverage; no request association is inferred for them from time, keys, or batch
+position. The connector and native captures cannot currently be joined by an
+authoritative receipt ID. As with every environment-enabled stream, initial and
+historical inventory remain unknown, so `complete_for_replay` remains false until
+a real explicit inventory exists; these records alone are not a replay-ready
+lineage chain or a native eviction witness.
+
+The same exclusive-open/no-follow path, mode `0600`, size rotation, sequence/drop
+accounting, and final-fsync lifecycle apply. Recording/alignment failures become
+drops and invalidate replay completeness without replacing the cache exception or
+result. Raw request IDs, block hashes, and native BlockKeys are diagnostic
+identities and must be protected as described below; token IDs, PoolKeys, route
+anchors, pointers, and payload bytes are not serialized.
+
 ## Data protection
 
 Records intentionally omit raw namespace/model/tenant/model-revision strings,

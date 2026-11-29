@@ -21,6 +21,7 @@ from .identity import namespace_tenant_hash, pool_key_hash_field
 
 SCHEMA_VERSION = 1
 _BLOCK_KEY = re.compile(r"[0-9a-f]{48}\Z")
+_BLOCK_HASH = re.compile(r"[0-9a-f]{64}\Z")
 _OPERATIONS = {"put", "get", "get_auto", "exist", "retain", "remove"}
 _STATUSES = {
     0: "DFKV_ST_OK", 1: "DFKV_ST_NOT_FOUND", 2: "DFKV_ST_CACHE_FULL",
@@ -75,7 +76,7 @@ class ReplayTraceWriter:
                  max_bytes: int = 64 << 20):
         if not path_prefix:
             raise ValueError("empty replay trace path")
-        if role not in {"native", "connector-prefix", "test"}:
+        if role not in {"native", "connector-prefix", "connector-vllm", "test"}:
             raise ValueError("unsupported replay trace role")
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
             raise ValueError("max_bytes must be a nonnegative integer")
@@ -92,6 +93,7 @@ class ReplayTraceWriter:
             f"{self._capture_wall_ns}-{os.getpid()}-{_next_instance()}")
         self._generation = 0
         self._sequence = 0
+        self._local_call_sequence = 0
         self._fd = None
         self._bytes = 0
         self._paths = []
@@ -283,6 +285,125 @@ class ReplayTraceWriter:
             if result is not None:
                 body["result"] = result
             self._append("prefix_exists", body)
+        except Exception:
+            self.observation_failed()
+
+    def begin_vllm_call(self):
+        """Identify one actual connector-native invocation, not a user request.
+
+        The ordinal is invocation order for this capture only.  It is neither a
+        retry ordinal nor an identifier accepted by the native C ABI.
+        """
+        try:
+            with self._lock:
+                ordinal = self._local_call_sequence
+                self._local_call_sequence += 1
+                return {
+                    "capture_id": self._capture_id,
+                    "ordinal": ordinal,
+                    **self.mark(),
+                }
+        except Exception:
+            self.observation_failed()
+            return None
+
+    def record_vllm_put(self, call, end, *, request_id, save_generation,
+                        keys, results, event_parents):
+        """Record a completed vLLM SAVE PUT and its actually published events.
+
+        ``event_parents[i]`` is ``(child_hash, parent_hash, parent_object_key)``
+        only after that item's ``BlockStored`` event was published.  Otherwise
+        it is ``None`` and parentage remains explicitly unknown.  No raw object,
+        token, route, pointer, or native-status substitute is serialized.
+        """
+        try:
+            if len(keys) != len(results) or len(keys) != len(event_parents):
+                raise ValueError("vLLM PUT keys/results/events differ")
+            if not isinstance(request_id, str) or not request_id:
+                raise ValueError("missing actual vLLM request id")
+            ordinal = call["ordinal"]
+            items = []
+            for index, (key, code, event) in enumerate(
+                    zip(keys, results, event_parents)):
+                if type(code) is not int or code not in (0, 1):
+                    raise ValueError("invalid connector PUT result")
+                if event is None:
+                    source_kind = "connector_put_object"
+                    parent = {
+                        "state": "unknown",
+                        "reason": "no_published_vllm_block_event",
+                        "block_hash_hex": None,
+                        "native_key": None,
+                    }
+                    block_hash_hex = None
+                else:
+                    child_hash, parent_hash, parent_object_key = event
+                    if (not isinstance(child_hash, (bytes, bytearray))
+                            or len(child_hash) != 32):
+                        raise ValueError("invalid published vLLM child hash")
+                    block_hash_hex = bytes(child_hash).hex()
+                    source_kind = "vllm_block_event"
+                    if parent_hash is None:
+                        if parent_object_key is not None:
+                            raise ValueError("vLLM root with a parent key")
+                        parent = {
+                            "state": "root", "reason": None,
+                            "block_hash_hex": None, "native_key": None,
+                        }
+                    else:
+                        if (not isinstance(parent_hash, (bytes, bytearray))
+                                or len(parent_hash) != 32
+                                or not isinstance(parent_object_key, bytes)):
+                            raise ValueError("invalid published vLLM parent")
+                        parent = {
+                            "state": "parent",
+                            "reason": None,
+                            "block_hash_hex": bytes(parent_hash).hex(),
+                            "native_key": block_key_filename(
+                                self._key_namespace, parent_object_key),
+                        }
+                items.append({
+                    "input_index": index,
+                    "block_key": block_key_filename(self._key_namespace, key),
+                    "vllm_block_hash_hex": block_hash_hex,
+                    "output_available": True,
+                    "returned": code == 0,
+                    "connector_result_code": code,
+                    "connector_result_semantics": (
+                        "dfkv_device_client_batch_put_sg_0_ok_1_failed"),
+                    "dfkv_item_status": None,
+                    "source_kind": source_kind,
+                    "parent": parent,
+                })
+            body = {
+                "operation": "batch_put_sg",
+                "source_component": "vllm_save_worker",
+                "request": {
+                    "id": request_id,
+                    "authority": "vllm_req_meta_req_id",
+                    "save_generation": save_generation,
+                    "save_generation_scope": "connector_save_fence_only",
+                },
+                "local_call": {
+                    # The record envelope already supplies capture scope. Keep
+                    # capture identity out of nested semantic comparison data.
+                    "id": f"vllm-put:{ordinal}",
+                    "ordinal": ordinal,
+                    "scope": "connector_capture_local_not_native_receipt",
+                    "native_receipt": {
+                        "state": "unknown", "reason": "not_supplied_by_c_abi"},
+                    "retry_ordinal": {
+                        "state": "unknown", "reason": "not_supplied"},
+                },
+                "wall_start_ns": call["wall_start_ns"],
+                "wall_end_ns": end["wall_start_ns"],
+                "monotonic_start_ns": call["monotonic_start_ns"],
+                "monotonic_end_ns": end["monotonic_start_ns"],
+                "expected_item_count": len(keys),
+                "item_count": len(items),
+                "items": items,
+            }
+            self._append("vllm_connector_put", body)
         except Exception:
             self.observation_failed()
 
@@ -664,6 +785,111 @@ def _validate_prefix(record, errors):
             errors.append("retain_attempt_native_items_mismatch")
 
 
+def _validate_vllm_put(record, errors):
+    if record.get("operation") != "batch_put_sg":
+        errors.append("unknown_vllm_put_operation")
+    if record.get("source_component") != "vllm_save_worker":
+        errors.append("unknown_vllm_put_source")
+    _validate_times(record, errors, "vllm_put_")
+    request = record.get("request")
+    if not isinstance(request, dict):
+        errors.append("invalid_vllm_request")
+    else:
+        if not isinstance(request.get("id"), str) or not request["id"]:
+            errors.append("invalid_vllm_request_id")
+        if request.get("authority") != "vllm_req_meta_req_id":
+            errors.append("invalid_vllm_request_authority")
+        generation = request.get("save_generation")
+        if not _is_uint(generation) or generation == 0:
+            errors.append("invalid_vllm_save_generation")
+        if request.get("save_generation_scope") != "connector_save_fence_only":
+            errors.append("invalid_vllm_save_generation_scope")
+    local = record.get("local_call")
+    local_id = None
+    if not isinstance(local, dict):
+        errors.append("invalid_vllm_local_call")
+    else:
+        ordinal = local.get("ordinal")
+        local_id = local.get("id")
+        if not _is_uint(ordinal) or local_id != f"vllm-put:{ordinal}":
+            errors.append("invalid_vllm_local_call_id")
+        if local.get("scope") != "connector_capture_local_not_native_receipt":
+            errors.append("overclaimed_vllm_local_call_scope")
+        if local.get("native_receipt") != {
+                "state": "unknown", "reason": "not_supplied_by_c_abi"}:
+            errors.append("unverified_vllm_native_receipt")
+        if local.get("retry_ordinal") != {
+                "state": "unknown", "reason": "not_supplied"}:
+            errors.append("unverified_vllm_retry_ordinal")
+
+    items = record.get("items")
+    expected = record.get("expected_item_count")
+    if (not isinstance(items, list) or not _is_uint(expected) or
+            record.get("item_count") != expected or len(items) != expected):
+        errors.append("vllm_put_item_count_mismatch")
+        return local_id
+    indices = []
+    for item in items:
+        if not isinstance(item, dict):
+            errors.append("invalid_vllm_put_item")
+            continue
+        indices.append(item.get("input_index"))
+        if not _is_uint(item.get("input_index")):
+            errors.append("invalid_vllm_put_input_index")
+        if not _is_block_key(item.get("block_key")):
+            errors.append("invalid_vllm_put_block_key")
+        code = item.get("connector_result_code")
+        if type(code) is not int or code not in (0, 1):
+            errors.append("invalid_vllm_connector_result")
+        if item.get("returned") is not (code == 0):
+            errors.append("vllm_connector_result_mismatch")
+        if item.get("output_available") is not True:
+            errors.append("incomplete_vllm_put_output")
+        if item.get("connector_result_semantics") != (
+                "dfkv_device_client_batch_put_sg_0_ok_1_failed"):
+            errors.append("invalid_vllm_connector_result_semantics")
+        if item.get("dfkv_item_status") is not None or "dfkv_item_status" not in item:
+            errors.append("fabricated_vllm_native_item_status")
+        source_kind = item.get("source_kind")
+        parent = item.get("parent")
+        if not isinstance(parent, dict):
+            errors.append("invalid_vllm_parent")
+            continue
+        if source_kind == "vllm_block_event":
+            digest = item.get("vllm_block_hash_hex")
+            if not isinstance(digest, str) or not _BLOCK_HASH.fullmatch(digest):
+                errors.append("invalid_vllm_child_hash")
+            state = parent.get("state")
+            if state not in {"root", "parent"} or parent.get("reason") is not None:
+                errors.append("unverified_published_vllm_parent")
+            elif state == "root":
+                if parent.get("block_hash_hex") is not None or parent.get("native_key") is not None:
+                    errors.append("invalid_vllm_root_parent")
+            else:
+                block_hash = parent.get("block_hash_hex")
+                if (not isinstance(block_hash, str)
+                        or not _BLOCK_HASH.fullmatch(block_hash)
+                        or not _is_block_key(parent.get("native_key"))):
+                    errors.append("invalid_vllm_declared_parent")
+        elif source_kind == "connector_put_object":
+            if item.get("vllm_block_hash_hex") is not None:
+                errors.append("unpublished_vllm_hash_claim")
+            if parent != {
+                    "state": "unknown",
+                    "reason": "no_published_vllm_block_event",
+                    "block_hash_hex": None, "native_key": None}:
+                errors.append("unverified_vllm_unknown_parent")
+        else:
+            errors.append("unknown_vllm_put_source_kind")
+        if any(key in item for key in (
+                "object_key", "parent_object_key", "token_ids", "payload_bytes",
+                "route_key", "pointer", "value")):
+            errors.append("unsafe_vllm_put_item_field")
+    if indices != list(range(expected)):
+        errors.append("original_vllm_put_order_broken")
+    return local_id
+
+
 def _validate_replay_trace(paths):
     """Return validation, ordered records and exact per-input read identities."""
     records = []
@@ -708,6 +934,7 @@ def _validate_replay_trace(paths):
 
     by_sequence = {}
     capture_ids = set()
+    vllm_call_ids = set()
     for record in records:
         if not isinstance(record, dict):
             errors.append("nonobject_record")
@@ -744,6 +971,12 @@ def _validate_replay_trace(paths):
                 _validate_batch(record, errors)
             elif record_type == "prefix_exists":
                 _validate_prefix(record, errors)
+            elif record_type == "vllm_connector_put":
+                local_id = _validate_vllm_put(record, errors)
+                if local_id is not None:
+                    if local_id in vllm_call_ids:
+                        errors.append("duplicate_vllm_local_call_id")
+                    vllm_call_ids.add(local_id)
             elif record_type not in {"start", "rotation", "end"}:
                 errors.append("unknown_record_type")
         except (AttributeError, TypeError, ValueError, IndexError, KeyError,
@@ -863,6 +1096,11 @@ def _validate_replay_trace(paths):
         "rotation_count": len(rotations),
         "drop_count": sum(record.get("record_type") == "drop" for record in ordered),
     }
+    vllm_put_count = sum(
+        record.get("record_type") == "vllm_connector_put" for record in ordered)
+    if vllm_put_count:
+        # Keep the existing validation report shape for every legacy capture.
+        report["vllm_connector_put_count"] = vllm_put_count
     return report, ordered, input_files
 
 
