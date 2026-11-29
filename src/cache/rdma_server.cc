@@ -1752,7 +1752,13 @@ void RdmaServer::Serve(
     return;
   }
   auto post_request_recv = [&](size_t slot) {
-    if (!ep.PostRecv(slot)) return false;
+    const bool posted = ep.PostRecv(slot);
+    DFKV_LOG_WARN("TRN14_SERVER_RECV_POST qp=" +
+                  std::to_string(ep.Local().qpn) + " peer_qp=" +
+                  std::to_string(peer_info.qpn) + " recv_slot=" +
+                  std::to_string(slot) + " post_recv_return=" +
+                  std::to_string(posted));
+    if (!posted) return false;
     if (after_request_rearm_for_test_) after_request_rearm_for_test_(slot);
     return true;
   };
@@ -2118,6 +2124,13 @@ void RdmaServer::Serve(
     PullSlotState& state = pull_slots[slot];
     const uint64_t started_ns = SteadyNs();
     const size_t bytes = std::max<size_t>(len, 1);
+    DFKV_LOG_WARN("TRN14_SERVER_AUTHORIZE enter qp=" +
+                  std::to_string(ep.Local().qpn) + " peer_qp=" +
+                  std::to_string(peer_info.qpn) + " pull_slot=" +
+                  std::to_string(slot) + " len=" + std::to_string(len) +
+                  " pin_bytes=" + std::to_string(pin_bytes) +
+                  " conn_windows=" + std::to_string(conn_windows) +
+                  " in_arena=" + std::to_string(MwInArena(at, bytes)));
     // The cap bounds what the grant retains, including RAM slot padding, not
     // just the requested range bytes. A temporary staging lease released on
     // the arena path is covered conservatively by taking the maximum.
@@ -2135,13 +2148,28 @@ void RdmaServer::Serve(
           MwRailSnapshot(*state.rail_grant_bytes, bytes);
       MwReservation reservation = MwReserveQuarantine(rail_bytes, held);
       ibv_mr* region = MwRegionFor(rail_index, at, bytes);
+      DFKV_LOG_WARN("TRN14_SERVER_REGION qp=" +
+                    std::to_string(ep.Local().qpn) + " pull_slot=" +
+                    std::to_string(slot) + " region=" +
+                    std::to_string(reinterpret_cast<uintptr_t>(region)) +
+                    " reservation_held=" + std::to_string(reservation.held()) +
+                    " rail_bytes=" + std::to_string(rail_bytes) + " held=" +
+                    std::to_string(held));
+      auto post_bind = [&] {
+        const bool posted = ep.PostBindWindow(slot, region, at, bytes,
+                                             kMwWrTag | slot, rkey);
+        DFKV_LOG_WARN("TRN14_SERVER_BIND qp=" +
+                      std::to_string(ep.Local().qpn) + " pull_slot=" +
+                      std::to_string(slot) + " post_bind_return=" +
+                      std::to_string(posted));
+        return posted;
+      };
       if (region == nullptr) {
         if (mw_branch_for_test_) mw_branch_for_test_("region_missing", at);
         mw_fallback_grants_.fetch_add(1, std::memory_order_relaxed);
       } else if (!reservation.held()) {
         mw_quarantine_fallbacks_.fetch_add(1, std::memory_order_relaxed);
-      } else if (ep.PostBindWindow(slot, region, at, bytes, kMwWrTag | slot,
-                                   rkey)) {
+      } else if (post_bind()) {
         state.windowed = true;
         state.window_rail_bytes = rail_bytes;
         state.reservation = std::move(reservation);
@@ -2168,6 +2196,11 @@ void RdmaServer::Serve(
     grant_register_ns_.fetch_add(SteadyNs() - started_ns,
                                  std::memory_order_relaxed);
     grant_registers_.fetch_add(1, std::memory_order_relaxed);
+    DFKV_LOG_WARN("TRN14_SERVER_AUTHORIZE result qp=" +
+                  std::to_string(ep.Local().qpn) + " pull_slot=" +
+                  std::to_string(slot) + " ok=" + std::to_string(ok) +
+                  " windowed=" + std::to_string(state.windowed) +
+                  " exact_mr=" + std::to_string(state.mr != nullptr));
     return ok;
   };
   // A windowed slot's invalidation completed: its range goes into
@@ -2741,7 +2774,14 @@ void RdmaServer::Serve(
 
   auto post_reply = [&](size_t send_slot, const Reply& reply) -> bool {
     if (reply.drain_after_send) stopped_fused_replies[send_slot] = true;
-    if (ep.PostSend(send_slot, reply.first_len)) return true;
+    const bool posted = ep.PostSend(send_slot, reply.first_len);
+    DFKV_LOG_WARN("TRN14_SERVER_REPLY_POST qp=" +
+                  std::to_string(ep.Local().qpn) + " peer_qp=" +
+                  std::to_string(peer_info.qpn) + " send_slot=" +
+                  std::to_string(send_slot) + " bytes=" +
+                  std::to_string(reply.first_len) + " post_send_return=" +
+                  std::to_string(posted));
+    if (posted) return true;
     if (reply.drain_after_send) stopped_fused_replies[send_slot] = false;
     return false;
   };
@@ -2799,7 +2839,11 @@ void RdmaServer::Serve(
       if (wc.status == IBV_WC_SUCCESS && received &&
           (fused_pending.active || pending_recv_count != 0 ||
            free_send.empty() || waits_for_revocation(wc))) {
-        if (pending_recv_count == K) return false;
+        if (pending_recv_count == K) {
+          DFKV_LOG_WARN("TRN14_SERVER_FATAL stage=pending_recv_full qp=" +
+                        std::to_string(ep.Local().qpn));
+          return false;
+        }
         pending_recv[(pending_recv_head + pending_recv_count) % K] = wc;
         ++pending_recv_count;
       } else if (!process_wc(wc)) {
@@ -3076,6 +3120,16 @@ void RdmaServer::Serve(
     };
 
     auto process_wc = [&](const ibv_wc& wc) -> bool {
+      DFKV_LOG_WARN("TRN14_SERVER_PROCESS qp=" +
+                    std::to_string(ep.Local().qpn) + " peer_qp=" +
+                    std::to_string(peer_info.qpn) + " wr_id=" +
+                    std::to_string(wc.wr_id) + " status=" +
+                    std::to_string(wc.status) + " next_sequence=" +
+                    std::to_string(next_sequence) + " next_emit_sequence=" +
+                    std::to_string(next_emit_sequence) + " free_send=" +
+                    std::to_string(free_send.size()) + " pending_recv_count=" +
+                    std::to_string(pending_recv_count) + " posted_sends=" +
+                    std::to_string(posted_sends));
       if (wc.status != IBV_WC_SUCCESS) {
         note_window_failure(wc);
         note_completion_error(wc, "uring", posted_sends);
@@ -3085,7 +3139,7 @@ void RdmaServer::Serve(
           (kMwWrTag | kMwInvalidate | kMwFused)) {
         if (wc.opcode != IBV_WC_LOCAL_INV || !fused_pending.active ||
             !fused_pending.uring || wc.wr_id != fused_pending.invalidate_wr_id)
-          return false;
+          return fail_stage("fused_invalidate_invariant");
         const size_t slot = fused_pending.pull_slot;
         if (!complete_fused_invalidation(slot))
           return fail_stage("complete_fused_invalidation");
@@ -3094,19 +3148,25 @@ void RdmaServer::Serve(
           return q.sequence == sequence &&
                  q.disk_state == DiskState::kReleaseWait;
         });
-        if (qd == queue.end() || qd->ready) return false;
+        if (qd == queue.end() || qd->ready)
+          return fail_stage("fused_release_queue_invariant");
         qd->reply = fused_pending.reply;
         qd->disk_state = DiskState::kComplete;
         qd->ready = true;
         return true;
       }
-      if ((wc.wr_id & kMwWrTag) != 0) return false;  // legacy never signalled
+      if ((wc.wr_id & kMwWrTag) != 0)
+        return fail_stage("unexpected_legacy_mw_cqe");
       if (wc.opcode == IBV_WC_SEND) {
         const size_t sid = static_cast<size_t>(wc.wr_id);
-        if (sid >= K) return false;
-        if (posted_sends == 0) return false;
+        if (sid >= K) return fail_stage("send_slot_out_of_range");
+        if (posted_sends == 0) return fail_stage("unexpected_send_fence");
         --posted_sends;
         uring_send_fences_.fetch_add(1, std::memory_order_relaxed);
+        DFKV_LOG_WARN("TRN14_SERVER_SEND_FENCE qp=" +
+                      std::to_string(ep.Local().qpn) + " send_slot=" +
+                      std::to_string(sid) + " posted_sends=" +
+                      std::to_string(posted_sends));
         on_send_completion(sid);
         free_send.push_back(sid);
         return true;
@@ -3126,6 +3186,16 @@ void RdmaServer::Serve(
       qd.send_slot = free_send.back();
       free_send.pop_back();
       qd.recv_slot = request.recv_slot;
+      DFKV_LOG_WARN("TRN14_SERVER_ADMIT qp=" +
+                    std::to_string(ep.Local().qpn) + " sequence=" +
+                    std::to_string(qd.sequence) + " op=" +
+                    std::to_string(request.fields.op) + " recv_slot=" +
+                    std::to_string(qd.recv_slot) + " send_slot=" +
+                    std::to_string(qd.send_slot) + " next_emit_sequence=" +
+                    std::to_string(next_emit_sequence) + " free_send=" +
+                    std::to_string(free_send.size()) + " pending_recv_count=" +
+                    std::to_string(pending_recv_count) + " posted_sends=" +
+                    std::to_string(posted_sends));
       const ReqFields& fields = request.fields;
 
       bool handled = false;
@@ -3319,8 +3389,14 @@ void RdmaServer::Serve(
         Queued& qd = queue.front();
         if (qd.sequence != next_emit_sequence ||
             next_emit_sequence == std::numeric_limits<uint64_t>::max())
-          return false;
+          return fail_stage("emit_sequence_invariant");
         Reply& reply = qd.reply;
+        DFKV_LOG_WARN("TRN14_SERVER_EMIT qp=" +
+                      std::to_string(ep.Local().qpn) + " sequence=" +
+                      std::to_string(qd.sequence) + " recv_slot=" +
+                      std::to_string(qd.recv_slot) + " send_slot=" +
+                      std::to_string(qd.send_slot) + " posted_sends=" +
+                      std::to_string(posted_sends));
         if (!post_request_recv(qd.recv_slot))
           return fail_stage("post_request_recv");
         if (!post_reply(qd.send_slot, reply)) {
@@ -3336,19 +3412,30 @@ void RdmaServer::Serve(
       return true;
     };
 
+    const char* exit_reason = "not_reached";
     for (;;) {
       // Serve on while running, and during Stop()'s drain for as long as a
       // grant waits for the client.
       const GrantView grants = grant_view(
           !queue.empty() || ring.inflight() != 0 || posted_sends != 0 ||
           revoking_slots != 0);
-      if (fail || (!running_ && !grants.holding)) break;
+      if (fail || (!running_ && !grants.holding)) {
+        exit_reason = fail ? "prior_failure" : "stopped_without_grants";
+        break;
+      }
       bool progressed = false;
 
       // Always give RDMA ingress first opportunity. This keeps first-window
       // receives and SEND completions moving while disk reads are outstanding.
+      const uint64_t poll_started_us = SteadyUs();
       int g = ep.PollComp(wcs.data(), static_cast<int>(K));
+      DFKV_LOG_WARN("TRN14_SERVER_POLL qp=" +
+                    std::to_string(ep.Local().qpn) + " max=" +
+                    std::to_string(K) + " return=" + std::to_string(g) +
+                    " elapsed_us=" +
+                    std::to_string(SteadyUs() - poll_started_us));
       if (g < 0) {
+        exit_reason = "poll_comp_error";
         fail = true;
         break;
       }
@@ -3367,9 +3454,13 @@ void RdmaServer::Serve(
                 }))
           fail = true;
       }
-      if (fail) break;
+      if (fail) {
+        exit_reason = "dispatch_completions";
+        break;
+      }
 
       if (!submit_waiting()) {
+        exit_reason = "submit_waiting";
         fail = true;
         break;
       }
@@ -3380,17 +3471,20 @@ void RdmaServer::Serve(
         UringReader::Event event;
         const int ready = ring.Peek(&event);
         if (ready < 0) {
+          exit_reason = "ring_peek";
           fail = true;
           break;
         }
         if (ready == 0) break;
         progressed = true;
         if (reap_event(&event) < 0) {
+          exit_reason = "reap_event";
           fail = true;
           break;
         }
       }
       if (fail || !finish_sync_waiting() || !emit_ready()) {
+        if (!fail) exit_reason = "finish_sync_or_emit_ready";
         fail = true;
         break;
       }
@@ -3404,10 +3498,12 @@ void RdmaServer::Serve(
         const int ready = ring.Wait(&event, /*timeout_ms=*/1);
         if (ready < 0 ||
             (ready > 0 && reap_event(&event) < 0)) {
+          exit_reason = "ring_wait_or_reap";
           fail = true;
           break;
         }
         if (ready > 0 && !emit_ready()) {
+          exit_reason = "emit_ready_after_ring_wait";
           fail = true;
           break;
         }
@@ -3429,31 +3525,70 @@ void RdmaServer::Serve(
               ? 1
               : bound_ms;
       const bool disk_wait = ring.inflight() != 0;
+      const uint64_t wait_started_us = SteadyUs();
+      DFKV_LOG_WARN("TRN14_SERVER_WAIT enter qp=" +
+                    std::to_string(ep.Local().qpn) + " max=" +
+                    std::to_string(K) + " verbs_wait_ms=" +
+                    std::to_string(verbs_wait_ms) + " bound_ms=" +
+                    std::to_string(bound_ms) + " grant_wait=" +
+                    std::to_string(grant_wait) + " disk_wait=" +
+                    std::to_string(disk_wait) + " grants_holding=" +
+                    std::to_string(grants.holding) + " posted_sends=" +
+                    std::to_string(posted_sends) + " revoking_slots=" +
+                    std::to_string(revoking_slots));
       g = ep.WaitComp(wcs.data(), static_cast<int>(K), verbs_wait_ms,
                       disk_wait ? ring.event_fd() : -1);
+      DFKV_LOG_WARN("TRN14_SERVER_WAIT result qp=" +
+                    std::to_string(ep.Local().qpn) + " return=" +
+                    std::to_string(g) + " elapsed_us=" +
+                    std::to_string(SteadyUs() - wait_started_us) +
+                    " bound_ms=" + std::to_string(bound_ms) + " grant_wait=" +
+                    std::to_string(grant_wait) + " disk_wait=" +
+                    std::to_string(disk_wait));
       if (disk_wait) ring.ClearEvent();
       if (g >= 0 && reorder_cq_for_test_)
         reorder_cq_for_test_(wcs.data(), &g, K);
       if (g > 0)
         ep.last_active_us_.store(SteadyUs(), std::memory_order_relaxed);
-      if (g >= 0 && grant_expired(grants)) break;
+      if (g >= 0 && grant_expired(grants)) {
+        exit_reason = "grant_expired";
+        break;
+      }
       if (g == 0) {
         if (posted_sends != 0 || revoking_slots != 0 || grant_wait ||
             disk_wait)
           continue;
         idle_reclaims_.fetch_add(1, std::memory_order_relaxed);
+        exit_reason = "idle_reclaim";
         break;
       }
-      if (g < 0) break;  // disconnect, endpoint error, or Stop()'s Wake
+      if (g < 0) {
+        exit_reason = "wait_comp_disconnect_or_wake";
+        break;
+      }
       if (!dispatch_completions(
               wcs.data(), g, process_wc,
               [&] {
                 return !queue.empty() || ring.inflight() != 0 ||
                        posted_sends != 0 || revoking_slots != 0;
-              }))
+              })) {
+        exit_reason = "wait_dispatch_completions";
         fail = true;
+      }
     }
 
+    DFKV_LOG_WARN("TRN14_SERVER_LOOP_EXIT qp=" +
+                  std::to_string(ep.Local().qpn) + " peer_qp=" +
+                  std::to_string(peer_info.qpn) + " reason=" + exit_reason +
+                  " fail=" + std::to_string(fail) + " running=" +
+                  std::to_string(running_.load(std::memory_order_relaxed)) +
+                  " next_sequence=" + std::to_string(next_sequence) +
+                  " next_emit_sequence=" + std::to_string(next_emit_sequence) +
+                  " free_send=" + std::to_string(free_send.size()) +
+                  " pending_recv_count=" + std::to_string(pending_recv_count) +
+                  " posted_sends=" + std::to_string(posted_sends) + " queue=" +
+                  std::to_string(queue.size()) + " revoking_slots=" +
+                  std::to_string(revoking_slots));
     // No synchronous retry is allowed after successful ring initialization:
     // an accepted SQE may have modified staging. Drain kernel ownership while
     // queue/PreparedRead and the endpoint remain alive, then abort the queue.
