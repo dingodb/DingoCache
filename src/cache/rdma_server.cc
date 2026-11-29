@@ -2968,6 +2968,13 @@ void RdmaServer::Serve(
         " age_ms=" + std::to_string((SteadyUs() - accepted_us) / 1000));
   };
 
+  auto fail_stage = [&](const char* stage) {
+    DFKV_LOG_WARN("rdma: fatal request-processing stage=" +
+                  std::string(stage) + " qp=" +
+                  std::to_string(ep.Local().qpn) + " peer=" + peer_addr);
+    return false;
+  };
+
 #ifdef DFKV_WITH_URING
   // -------------------------------------------------------------------------
   // Nonblocking disk pipeline. RDMA receives, disk CQEs, and SEND completions
@@ -3081,7 +3088,7 @@ void RdmaServer::Serve(
           return false;
         const size_t slot = fused_pending.pull_slot;
         if (!complete_fused_invalidation(slot))
-          return false;
+          return fail_stage("complete_fused_invalidation");
         const uint64_t sequence = fused_pending.sequence;
         auto qd = std::find_if(queue.begin(), queue.end(), [&](const Queued& q) {
           return q.sequence == sequence &&
@@ -3106,9 +3113,10 @@ void RdmaServer::Serve(
       }
 
       Request request;
-      if (!decode_request(wc, &request) || free_send.empty() ||
-          next_sequence == std::numeric_limits<uint64_t>::max())
-        return false;
+      if (!decode_request(wc, &request)) return fail_stage("decode_request");
+      if (free_send.empty()) return fail_stage("no_reply_slot");
+      if (next_sequence == std::numeric_limits<uint64_t>::max())
+        return fail_stage("sequence_exhausted");
       note_arrival(&request);
       completions_.fetch_add(1, std::memory_order_relaxed);
       rail_stats.completions.fetch_add(1, std::memory_order_relaxed);
@@ -3215,7 +3223,7 @@ void RdmaServer::Serve(
         } else {
           if (!build_reply(qd.send_slot, request, &qd.reply, nullptr,
                            /*uring=*/true, qd.sequence))
-            return false;
+            return fail_stage("build_reply");
           qd.ready = !qd.reply.deferred;
           if (qd.reply.deferred)
             qd.disk_state = DiskState::kReleaseWait;
@@ -3292,7 +3300,7 @@ void RdmaServer::Serve(
         if (qd.disk_state != DiskState::kSyncFallback) continue;
         if (!build_reply(qd.send_slot, qd.request, &qd.reply, nullptr,
                          /*uring=*/true, qd.sequence))
-          return false;
+          return fail_stage("build_reply");
         if (qd.reply.deferred) {
           qd.disk_state = DiskState::kReleaseWait;
           qd.ready = false;
@@ -3313,10 +3321,11 @@ void RdmaServer::Serve(
             next_emit_sequence == std::numeric_limits<uint64_t>::max())
           return false;
         Reply& reply = qd.reply;
-        if (!post_request_recv(qd.recv_slot)) return false;
+        if (!post_request_recv(qd.recv_slot))
+          return fail_stage("post_request_recv");
         if (!post_reply(qd.send_slot, reply)) {
           uring_send_post_errors_.fetch_add(1, std::memory_order_relaxed);
-          return false;
+          return fail_stage("post_reply");
         }
         if (after_reply_post_for_test_) after_reply_post_for_test_();
         uring_replies_posted_.fetch_add(1, std::memory_order_relaxed);
@@ -3467,12 +3476,14 @@ sync_serve_loop:;
     if ((wc.wr_id & (kMwWrTag | kMwInvalidate | kMwFused)) ==
         (kMwWrTag | kMwInvalidate | kMwFused)) {
       if (wc.opcode != IBV_WC_LOCAL_INV || !fused_pending.active ||
-          fused_pending.uring || wc.wr_id != fused_pending.invalidate_wr_id ||
-          !complete_fused_invalidation(fused_pending.pull_slot))
+          fused_pending.uring || wc.wr_id != fused_pending.invalidate_wr_id)
         return false;
-      if (!post_request_recv(fused_pending.recv_slot) ||
-          !post_reply(fused_pending.send_slot, fused_pending.reply))
-        return false;
+      if (!complete_fused_invalidation(fused_pending.pull_slot))
+        return fail_stage("complete_fused_invalidation");
+      if (!post_request_recv(fused_pending.recv_slot))
+        return fail_stage("post_request_recv");
+      if (!post_reply(fused_pending.send_slot, fused_pending.reply))
+        return fail_stage("post_reply");
       if (after_reply_post_for_test_) after_reply_post_for_test_();
       return true;
     }
@@ -3485,7 +3496,8 @@ sync_serve_loop:;
       return true;
     }
     Request request;
-    if (!decode_request(wc, &request) || free_send.empty()) return false;
+    if (!decode_request(wc, &request)) return fail_stage("decode_request");
+    if (free_send.empty()) return fail_stage("no_reply_slot");
     note_arrival(&request);
     completions_.fetch_add(1, std::memory_order_relaxed);
     rail_stats.completions.fetch_add(1, std::memory_order_relaxed);
@@ -3493,10 +3505,11 @@ sync_serve_loop:;
     const size_t s = free_send.back();
     free_send.pop_back();
     Reply reply;
-    if (!build_reply(s, request, &reply)) return false;
+    if (!build_reply(s, request, &reply))
+      return fail_stage("build_reply");
     if (reply.deferred) return true;  // LOCAL_INV CQE owns rearm and SEND
-    if (!post_request_recv(r)) return false;
-    if (!post_reply(s, reply)) return false;
+    if (!post_request_recv(r)) return fail_stage("post_request_recv");
+    if (!post_reply(s, reply)) return fail_stage("post_reply");
     if (after_reply_post_for_test_) after_reply_post_for_test_();
     return true;
   };
