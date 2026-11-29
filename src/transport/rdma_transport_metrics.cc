@@ -1,5 +1,6 @@
 #include "transport/rdma_transport_internal.h"
 
+#include <algorithm>
 #include <map>
 #include <mutex>
 #include <string>
@@ -527,6 +528,40 @@ std::string RdmaTransport::MetricsText() const {
   s += "# TYPE dfkv_rdma_client_pull_failures_total counter\n";
   s += "dfkv_rdma_client_pull_failures_total " +
        std::to_string(pull_failures_.load(std::memory_order_relaxed)) + "\n";
+  uint64_t fused_pending = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& [node, connections] : pool_) {
+      (void)node;
+      for (const Conn* conn : connections)
+        fused_pending += static_cast<uint64_t>(std::count(
+            conn->fused_pending.begin(), conn->fused_pending.end(), true));
+    }
+  }
+  s += "# HELP dfkv_rdma_client_fused_pull_pending_grants Pending same-slot grants retained in idle pooled QPs, by explicit opt-in\n";
+  s += "# TYPE dfkv_rdma_client_fused_pull_pending_grants gauge\n";
+  s += "dfkv_rdma_client_fused_pull_pending_grants " +
+       std::to_string(fused_pending) + "\n";
+  s += "# HELP dfkv_rdma_client_fused_pull_connections_total Negotiated QPs with all three fused opt-in phases acknowledged\n";
+  s += "# TYPE dfkv_rdma_client_fused_pull_connections_total counter\n";
+  s += "dfkv_rdma_client_fused_pull_connections_total " +
+       std::to_string(fused_pull_conns_.load(std::memory_order_relaxed)) + "\n";
+  s += "# HELP dfkv_rdma_client_fused_prepare_requests_total Compound requests carrying a real previous grant and generation\n";
+  s += "# TYPE dfkv_rdma_client_fused_prepare_requests_total counter\n";
+  s += "dfkv_rdma_client_fused_prepare_requests_total " +
+       std::to_string(fused_prepare_requests_.load(std::memory_order_relaxed)) + "\n";
+  s += "# HELP dfkv_rdma_client_fused_ready_responses_total Actual FPR3 kReady responses consumed for new memory grants\n";
+  s += "# TYPE dfkv_rdma_client_fused_ready_responses_total counter\n";
+  s += "dfkv_rdma_client_fused_ready_responses_total " +
+       std::to_string(fused_ready_responses_.load(std::memory_order_relaxed)) + "\n";
+  s += "# HELP dfkv_rdma_client_fused_status_responses_total Actual FPR3 status-only responses consumed after previous retirement\n";
+  s += "# TYPE dfkv_rdma_client_fused_status_responses_total counter\n";
+  s += "dfkv_rdma_client_fused_status_responses_total " +
+       std::to_string(fused_status_responses_.load(std::memory_order_relaxed)) + "\n";
+  s += "# HELP dfkv_rdma_client_fused_release_rejections_total FPR3 releases rejected by the peer rather than falsely reused\n";
+  s += "# TYPE dfkv_rdma_client_fused_release_rejections_total counter\n";
+  s += "dfkv_rdma_client_fused_release_rejections_total " +
+       std::to_string(fused_release_rejections_.load(std::memory_order_relaxed)) + "\n";
   s += "# HELP dfkv_rdma_client_pull_releases_total Acknowledged dynamic pull releases\n";
   s += "# TYPE dfkv_rdma_client_pull_releases_total counter\n";
   s += "dfkv_rdma_client_pull_releases_total " +

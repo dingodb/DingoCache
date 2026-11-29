@@ -695,6 +695,10 @@ RdmaTransport::RdmaTransport(size_t max_msg, const std::string& dev_name)
                               std::to_string(keepalive_ms_));
   session_fd_enabled_ = config_dump::EnvBool("DFKV_RDMA_SESSION_FD", false);
   pipelined_reads_ = config_dump::EnvBool("DFKV_RDMA_PIPELINED_READS", false);
+  allow_opt_in_pending_ =
+      config_dump::EnvBool("DFKV_RDMA_FUSED_PULL_RELEASE", false);
+  config_dump::RecordResolved("DFKV_RDMA_FUSED_PULL_RELEASE",
+                              allow_opt_in_pending_ ? "1" : "0");
   if (session_fd_enabled_) {
     // One more descriptor per pooled connection: raise the soft limit to
     // the hard one, as the MDS does for its connections.
@@ -1560,11 +1564,14 @@ int RdmaTransport::RemainingMs(const OpState* op, int cap_ms) {
 
 RdmaTransport::ProbeResult RdmaTransport::ProbeV2(
     const std::string& node, bool* leased_put_supported, int connect_ms,
-    int io_ms, bool* session_fd_supported, bool* read_depth_supported) const {
+    int io_ms, bool* session_fd_supported, bool* read_depth_supported,
+    bool* fused_pull_release_supported,
+    char fused_probe_reply[rdma::kV2ProbeReplyBytes]) const {
   v2_probe_attempts_.fetch_add(1, std::memory_order_relaxed);
   if (leased_put_supported) *leased_put_supported = false;
   if (session_fd_supported) *session_fd_supported = false;
   if (read_depth_supported) *read_depth_supported = false;
+  if (fused_pull_release_supported) *fused_pull_release_supported = false;
   int fd = DialNode(node, connect_ms > 0 ? connect_ms : connect_ms_,
                     io_ms > 0 ? io_ms : io_ms_);
   if (fd < 0) {
@@ -1587,6 +1594,13 @@ RdmaTransport::ProbeResult RdmaTransport::ProbeV2(
   const bool leased = ok && rdma::V2ProbeSupportsLeasedPut(reply);
   const bool session = ok && rdma::V2ProbeSupportsSessionFd(reply);
   const bool read_depth = ok && rdma::V2ProbeSupportsReadDepth(reply);
+  const bool fused =
+      ok && rdma::V2FusedPullReleaseRequest(
+                allow_opt_in_pending_ &&
+                    rdma::V2ProbeSupportsFusedPullRelease(reply),
+                reply) != 0;
+  if (ok && fused_probe_reply)
+    std::memcpy(fused_probe_reply, reply, rdma::kV2ProbeReplyBytes);
   ::close(fd);
   if (!ok)
     v2_probe_failures_.fetch_add(1, std::memory_order_relaxed);
@@ -1594,6 +1608,8 @@ RdmaTransport::ProbeResult RdmaTransport::ProbeV2(
     *leased_put_supported = leased;
   if (ok && session_fd_supported) *session_fd_supported = session;
   if (ok && read_depth_supported) *read_depth_supported = read_depth;
+  if (ok && fused_pull_release_supported)
+    *fused_pull_release_supported = fused;
   return ok ? ProbeResult::kSupported
             : closed ? ProbeResult::kClosed : ProbeResult::kRejected;
 }
@@ -2090,6 +2106,8 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
   bool leased_put_supported = false;
   bool session_fd_supported = false;
   bool read_depth_supported = false;
+  bool fused_pull_release_supported = false;
+  char probe_reply[rdma::kV2ProbeReplyBytes]{};
   bool caps_cached = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -2104,6 +2122,9 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
         leased_put_supported = found->second.leased_put;
         session_fd_supported = found->second.session_fd;
         read_depth_supported = found->second.read_depth;
+        fused_pull_release_supported = found->second.fused_pull_release;
+        std::memcpy(probe_reply, &found->second.fused_probe_reply,
+                    rdma::kV2ProbeReplyBytes);
       }
     }
   }
@@ -2133,7 +2154,7 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
     const ProbeResult probed = ProbeV2(
         node, &leased_put_supported, std::max(1, probe_connect_ms),
         std::max(1, probe_io_ms), &session_fd_supported,
-        &read_depth_supported);
+        &read_depth_supported, &fused_pull_release_supported, probe_reply);
     const int probe_errno = errno;
     if (probed != ProbeResult::kSupported && probe_cut &&
         !options.refusal_check && RemainingMs(options.op, -1) == 0) {
@@ -2166,6 +2187,8 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
       return result;
     }
   }
+  const bool want_fused =
+      allow_opt_in_pending_ && fused_pull_release_supported;
   const bool want_leased_put =
       options.request_leased_put && leased_put_supported;
   if (options.request_leased_put && !want_leased_put)
@@ -2357,12 +2380,14 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
   // used only once the readiness confirms them: a capability cached from
   // before the server was replaced by an older one then costs nothing.
   const bool want_read_depth = pipelined_reads_ && read_depth_supported;
+  const uint64_t fused_request =
+      rdma::V2FusedPullReleaseRequest(want_fused, probe_reply);
   const uint64_t bootstrap_declared =
       conn_declared | rdma::kDevFrameRequestDynamicOnly |
       rdma::kDevFrameRequestPullRead | rdma::kDevFrameRequestDynamicPull |
       (want_leased_put ? rdma::kDevFrameRequestLeasedPut : 0) |
       (want_session ? rdma::kDevFrameRequestSessionFd : 0) |
-      (want_read_depth ? rdma::kDevFrameRequestReadDepth : 0);
+      (want_read_depth ? rdma::kDevFrameRequestReadDepth : 0) | fused_request;
   rdma::EncodeDevFrame(auto_device_ ? std::string() : dev,
                        bootstrap_declared, devbuf, rdma::kDevProtoV2);
   char mine[rdma::kQpInfoBytes], remote_qp_bytes[rdma::kQpInfoBytes];
@@ -2414,7 +2439,7 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
       // probe it afresh next time. An operation that does not retry its
       // acquire (a whole-object GET) would otherwise be refused on every new
       // connection.
-      if (want_session || want_read_depth)
+      if (want_session || want_read_depth || fused_request != 0)
         InvalidateCapabilities(node, peer_snapshot->peer_id,
                                peer_snapshot->publication);
       if (options.op) options.op->busy_closed_rail = ridx;
@@ -2487,10 +2512,12 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
   }
   bool session_kept = false;
   bool read_depth_acked = false;
+  bool fused_acked = false;
   if (!rdma::DecodeV2DynamicOnlyReadiness(
           readiness, sizeof(readiness), &conn->recv_segment,
           want_session ? &session_kept : nullptr,
-          want_read_depth ? &read_depth_acked : nullptr)) {
+          want_read_depth ? &read_depth_acked : nullptr,
+          want_fused ? &fused_acked : nullptr)) {
     DFKV_LOG_ERROR(
         "rdma: peer " + node +
         " did not provide valid negotiated v2 readiness");
@@ -2509,6 +2536,16 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
     Destroy(conn, rdma::RailCompletion::kEndpointFailure);
     result.failure = AcquireFailure::kEndpoint;
     return result;
+  }
+  // Fused grants require the local opt-in, advertised probe support, the
+  // exact request bit and explicit readiness acknowledgement before use.
+  conn->fused_pull_release = rdma::V2FusedPullReleaseNegotiated(
+      want_fused, probe_reply, devbuf,
+      static_cast<uint8_t>(readiness[0]));
+  if (conn->fused_pull_release) {
+    conn->fused_grants.resize(conn->depth);
+    conn->fused_pending.assign(conn->depth, false);
+    fused_pull_conns_.fetch_add(1, std::memory_order_relaxed);
   }
   // Pipelined READs only on the server's word that this QP accepts them:
   // an older server (responder depth 1) would end it on the second READ.
@@ -2546,9 +2583,13 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
     // capabilities usable, and a late bootstrap cannot republish an old epoch.
     if (!caps_cached && publication_current && !conn->peer_id.empty() &&
         conn->peer_publication != 0) {
+      uint64_t fused_probe_wire = 0;
+      static_assert(sizeof(fused_probe_wire) == rdma::kV2ProbeReplyBytes);
+      std::memcpy(&fused_probe_wire, probe_reply, rdma::kV2ProbeReplyBytes);
       peer_capabilities_[node] = {
-          conn->peer_id, conn->peer_publication,
-          leased_put_supported, session_fd_supported, read_depth_supported};
+          conn->peer_id, conn->peer_publication, leased_put_supported,
+          session_fd_supported, read_depth_supported, fused_pull_release_supported,
+          fused_probe_wire};
     }
   }
   if (!publication_current) {
@@ -2559,6 +2600,7 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
   }
   conn->leased_put = want_leased_put;
   conn->leased_put_supported = leased_put_supported;
+  conn->fused_pull_release_supported = fused_pull_release_supported;
   conns_opened_.fetch_add(1, std::memory_order_relaxed);
   MarkClassOpened(conn);
   rail_conns_[ridx].fetch_add(1, std::memory_order_relaxed);
@@ -3758,6 +3800,9 @@ bool RdmaTransport::PullWindow(
     bool per_round = false;
     size_t bytes = 0;
     bool grant = false;
+    rdma::PullPrepareControl previous{};
+    bool fused_previous = false;
+    bool hold_fused = false;
   };
   ReadState single_state;
   std::vector<ReadState> batch_states(width > 1 ? width : 0);
@@ -3790,28 +3835,60 @@ bool RdmaTransport::PullWindow(
   };
   for (size_t slot = 0; slot < width; ++slot) {
     const auto& request = requests[slot];
+    auto& state = states[slot];
+    state.previous.slot_index = static_cast<uint32_t>(slot);
+    if (conn->fused_pull_release && conn->fused_pending[slot]) {
+      state.previous.release_generation = conn->fused_grants[slot].slot_generation;
+      state.fused_previous = true;
+      fused_prepare_requests_.fetch_add(1, std::memory_order_relaxed);
+    }
     conn->Encode(ep.sbuf(slot), WireOp::kPullRange, *request.key,
                  request.offset, request.length, rdma::kPullPrepareBytes);
-    rdma::EncodePullPrepareControl(
-        {static_cast<uint32_t>(slot), 0}, ep.sbuf(slot) + kReqPrefix);
+    rdma::EncodePullPrepareControl(state.previous, ep.sbuf(slot) + kReqPrefix);
   }
   pull_prepares_.fetch_add(width, std::memory_order_relaxed);
   if (!exchange(width, kReqPrefix + rdma::kPullPrepareBytes)) return false;
   for (size_t slot = 0; slot < width; ++slot) {
     auto& request = requests[slot];
     auto& state = states[slot];
-    uint64_t bytes = 0;
-    if (replies[slot] < kRespPrefix ||
-        !conn->Decode(ep.rbuf(slot), &request.status, &bytes,
-                      rdma::kDynamicPullReadyBytes, &request.value_len) ||
-        bytes != (request.status == Status::kOk
-                      ? rdma::kDynamicPullReadyBytes : 0) ||
-        replies[slot] != kRespPrefix + bytes)
-      return malformed();
-    if (request.status != Status::kOk) continue;
-    if (!rdma::DecodeDynamicPullReady(
-            ep.rbuf(slot) + kRespPrefix, &state.ready))
-      return malformed();
+    if (state.fused_previous) {
+      rdma::FusedPullPrepareResponse fused;
+      if (!rdma::DecodeFusedPullPrepareResponse(
+              ep.rbuf(slot), replies[slot], state.previous, &fused))
+        return malformed();
+      if (fused.release_result != rdma::FusedPullReleaseResult::kAccepted) {
+        fused_release_rejections_.fetch_add(1, std::memory_order_relaxed);
+        return malformed();
+      }
+      // A valid response is the client's proof that the previous grant was
+      // retired before the independent current answer was produced.
+      conn->fused_pending[slot] = false;
+      if (fused.prepare_kind == rdma::FusedPullPrepareKind::kStatusOnly) {
+        request.status = fused.prepare_status;
+        request.value_len = fused.value_len;
+        fused_status_responses_.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      if (fused.prepare_kind != rdma::FusedPullPrepareKind::kReady)
+        return malformed();
+      state.ready = fused.ready;
+      request.status = fused.prepare_status;
+      request.value_len = fused.value_len;
+      fused_ready_responses_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      uint64_t bytes = 0;
+      if (replies[slot] < kRespPrefix ||
+          !conn->Decode(ep.rbuf(slot), &request.status, &bytes,
+                        rdma::kDynamicPullReadyBytes, &request.value_len) ||
+          bytes != (request.status == Status::kOk
+                        ? rdma::kDynamicPullReadyBytes : 0) ||
+          replies[slot] != kRespPrefix + bytes)
+        return malformed();
+      if (request.status != Status::kOk) continue;
+      if (!rdma::DecodeDynamicPullReady(
+              ep.rbuf(slot) + kRespPrefix, &state.ready))
+        return malformed();
+    }
     const auto& ready = state.ready;
     // Subtract only after proving offset is valid; offset+length can overflow.
     if (ready.slot_index != slot || ready.value_len != request.value_len ||
@@ -3834,6 +3911,13 @@ bool RdmaTransport::PullWindow(
     if (request.exact && request.mode == PullMode::kWholeObject &&
         ready.value_len != request.capacity)
       request.data_len = 0;
+    if (conn->fused_pull_release) {
+      // Retain this exact grant for the next same-slot compound request;
+      // any failure before then closes the QP instead of recycling its state.
+      conn->fused_grants[slot] = state.ready;
+      conn->fused_pending[slot] = true;
+      state.hold_fused = true;
+    }
   }
 
   // The destination's lkeys. A segment in registered memory (RegisterMemory)
@@ -4049,6 +4133,7 @@ bool RdmaTransport::PullWindow(
     if (requests[slot].status == Status::kOk &&
         !(requests[slot].exact && requests[slot].data_len == 0))
       pull_reads_.fetch_add(1, std::memory_order_relaxed);
+    if (state.hold_fused) continue;
     conn->Encode(ep.sbuf(releases++), WireOp::kPullRelease,
                  *requests[slot].key, 0, state.ready.slot_generation,
                  static_cast<uint64_t>(state.ready.slot_index) + 1);
