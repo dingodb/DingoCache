@@ -67,11 +67,15 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
           command.canonical_lookup_token) {
     const EvidenceCapabilityRecord& capability = *command.evidence_capability;
     const NodeRefRecord& tip = token.expected_tip;
-    const auto persisted = capabilities_.find(EncodeEvidenceCapabilityKey(
-        EvidenceCapabilityKey{capability.family, capability.canonical_path_digest}));
+    const bool operation_bound_watermark =
+        existing_operation->second.record.final_capability_validated_apply_index != 0 &&
+        existing_operation->second.record.final_capability_validated_apply_index ==
+            capability.validated_apply_index;
+    const bool advanced_read_root =
+        existing_operation->second.record.final_receipt.root_generation !=
+        token.read_root_generation;
     const bool matches_token =
-        persisted != capabilities_.end() &&
-        SameEvidenceCapability(persisted->second, capability) &&
+        (operation_bound_watermark || advanced_read_root) &&
         capability.schema_version == 1 &&
         EncodeFamilyKey(capability.family) == EncodeFamilyKey(token.family) &&
         capability.data_epoch == token.data_epoch &&
@@ -594,6 +598,8 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
     // reaches FINAL replay instead of being rejected as an old watermark.
     committed_capability = *command.evidence_capability;
   }
+  final_operation.final_capability_validated_apply_index =
+      committed_capability.validated_apply_index;
 
   JournalEntry entry;
   entry.apply_index = command.apply_index;

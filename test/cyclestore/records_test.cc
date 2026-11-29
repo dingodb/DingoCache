@@ -425,15 +425,24 @@ void TestIndependentValueGoldenRecords() {
       "800000000000000e"            // receipt_gc_at
       "0000000000000005"            // token_apply_index
       "01"                          // token_expired
-      "00";                         // legacy commit input digest semantics
+      "00"                          // legacy commit input digest semantics
+      "0000000000000000";           // no final capability watermark
   const Bytes encoded_operation = EncodeOperationRecord(operation);
   CHECK(encoded_operation == BytesFromHex(operation_golden));
   Bytes legacy_operation = encoded_operation;
-  legacy_operation.pop_back();
+  legacy_operation.resize(legacy_operation.size() - 9);
   OperationRecord decoded_legacy;
   std::string legacy_error;
   REQUIRE(DecodeOperationRecord(legacy_operation, &decoded_legacy, &legacy_error));
   CHECK(!decoded_legacy.commit_input_semantic_v2);
+  CHECK(decoded_legacy.final_capability_validated_apply_index == 0);
+  operation.commit_input_semantic_v2 = true;
+  operation.final_capability_validated_apply_index = 15;
+  OperationRecord decoded_watermark;
+  REQUIRE(DecodeOperationRecord(EncodeOperationRecord(operation),
+                                &decoded_watermark, &legacy_error));
+  CHECK(decoded_watermark.commit_input_semantic_v2);
+  CHECK(decoded_watermark.final_capability_validated_apply_index == 15);
 }
 
 void TestFieldLevelEvidenceMutation() {
