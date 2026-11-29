@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate real native replay fixtures and validate them with the common parser."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,10 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "integration" / "common" / "src"))
+from dfkv_common.replay_trace import compare_replay_traces
+
+
 OPTIONAL_TRACE_KEYS = (
     "DFKV_REPLAY_TRACE_PATH",
     "DFKV_REPLAY_TRACE_TEST_ARTIFACTS",
@@ -76,6 +81,29 @@ def main() -> int:
         if validated.returncode != 0:
             preserve(f"native-to-Python replay validation failed: {validated.returncode}")
             return validated.returncode
+        batch_paths = sorted((artifacts / "batches").glob("*.jsonl"))
+        rotation_paths = sorted((artifacts / "rotation").glob("*.jsonl"))
+        comparisons = {
+            "known_empty_self": compare_replay_traces(rotation_paths, rotation_paths),
+            "unknown_inventory_self": compare_replay_traces(batch_paths, batch_paths),
+        }
+        known = comparisons["known_empty_self"]
+        unknown = comparisons["unknown_inventory_self"]
+        if (known["comparison_state"] != "compared" or
+                known["semantic_equal"] is not True or
+                known["difference_count"] != 0 or
+                unknown["comparison_state"] != "not_established" or
+                unknown["semantic_equal"] is not None or
+                unknown["reference"]["reason"] != "initial_inventory_unknown"):
+            preserve("native replay comparison contract failed")
+            return 1
+        output = artifacts / "native-replay-comparison.json"
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump(comparisons, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        print(f"NATIVE_REPLAY_COMPARISON=PASS path={output} "
+              f"known_generations={len(rotation_paths)} "
+              f"unknown_records={unknown['reference']['validation']['record_count']}")
         print("NATIVE_TO_PYTHON_REPLAY_VALIDATION=PASS")
         success = True
         return 0

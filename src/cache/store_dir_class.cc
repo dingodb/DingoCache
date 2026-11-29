@@ -1,5 +1,7 @@
 #include "cache/store_dir_class.h"
 
+#include "cache/disk_ring_record.h"
+
 #include <algorithm>
 #include <filesystem>
 #include <system_error>
@@ -58,6 +60,7 @@ bool ClassifyStoreDir(const std::string& dir, StoreDirClassification* out,
           !fs::is_empty(it->path(), lf_ec) || lf_ec;
       continue;
     }
+    if (IsDiskRingRecordName(name)) continue;
     if (IsSlabMarker(name)) slab.push_back(name);
     else if (IsLogMarker(name)) log.push_back(name);
     else if (name == "blocks") file.push_back(name);

@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+#include "cache/disk_cache_group.h"
+#include "cache/disk_ring_record.h"
 #include "cache/disk_slab_store.h"
 #include "cache/log_store.h"
 #include "cache/lse_format.h"
@@ -35,6 +37,9 @@ namespace {
 
 namespace fs = std::filesystem;
 using dfkv::BlockKey;
+using dfkv::DiskCacheGroup;
+using dfkv::DiskRingRecord;
+using dfkv::ReadDiskRingRecord;
 using dfkv::DiskSlabStore;
 using dfkv::LogStore;
 using dfkv::Status;
@@ -442,6 +447,162 @@ TEST_F(SlabMigrationTest, MigratesEveryOrdinaryValueFromReadonlySourceAndReopens
   EXPECT_NE(repeated.error.find("refusing to reuse"), std::string::npos);
   EXPECT_EQ(RootHashes(destination_), output_before);
   ExpectRootUnchanged(source_, before);
+}
+
+TEST_F(SlabMigrationTest, MismatchedSlabEpochRejectsOfflinePublication) {
+  const Values values = SampleValues();
+  DiskRingRecord original;
+  {
+    DiskCacheGroup::Options options;
+    options.cache_dirs = {source_.string()};
+    options.capacity_bytes = 32ull << 20;
+    options.engine_factory = [this](const std::string&, uint64_t) {
+      auto slab_options = SourceOptions();
+      slab_options.defer_activation = true;
+      return std::make_unique<DiskSlabStore>(slab_options);
+    };
+    DiskCacheGroup group(std::move(options));
+    ASSERT_TRUE(group.Healthy()) << group.StartupError();
+    for (const auto& item : values)
+      ASSERT_EQ(group.Cache(item.first, item.second.data(), item.second.size()),
+                Status::kOk);
+    ASSERT_TRUE(group.Close().front().clean);
+    original = ReadDiskRingRecord(source_.string());
+  }
+  ASSERT_TRUE(original.valid) << original.error;
+
+  auto state = ReadBytes(source_ / "slab_state");
+  ASSERT_EQ(state.size(), 64u);
+  ASSERT_EQ(dfkv::net::GetU64(reinterpret_cast<const char*>(state.data()) + 8),
+            original.slab_epoch);
+  // Model a newer activation's clean state publication without the matching
+  // final ring-history publication. CRC remains valid; the epoch is ambiguous.
+  const uint64_t state_epoch = original.slab_epoch + 1;
+  dfkv::net::PutU64(reinterpret_cast<char*>(state.data()) + 8, state_epoch);
+  dfkv::net::PutU32(reinterpret_cast<char*>(state.data()) + 60,
+                    dfkv::Crc32(state.data(), 60));
+  WriteBytes(source_ / "slab_state", state);
+  ASSERT_NE(ReadDiskRingRecord(source_.string()).slab_epoch, state_epoch);
+
+  std::string open_error;
+  auto snapshot = SlabSnapshot::Open(source_.string(), &open_error);
+  if (snapshot) {
+    const auto unsafe_result = MigrateToLse(*snapshot, destination_.string());
+    EXPECT_FALSE(unsafe_result.ok);
+    EXPECT_FALSE(unsafe_result.published);
+  } else {
+    EXPECT_NE(open_error.find("epoch"), std::string::npos) << open_error;
+  }
+  EXPECT_FALSE(fs::exists(destination_));
+}
+
+TEST_F(SlabMigrationTest, PreservesDurableRingIdentityAndValues) {
+  const Values values = SampleValues();
+  DiskRingRecord original;
+  {
+    DiskCacheGroup::Options options;
+    options.cache_dirs = {source_.string()};
+    options.capacity_bytes = 32ull << 20;
+    options.engine_factory = [this](const std::string&, uint64_t) {
+      auto slab_options = SourceOptions();
+      slab_options.defer_activation = true;
+      return std::make_unique<DiskSlabStore>(slab_options);
+    };
+    DiskCacheGroup group(std::move(options));
+    EXPECT_TRUE(group.Healthy()) << group.StartupError();
+    for (const auto& item : values)
+      EXPECT_EQ(group.Cache(item.first, item.second.data(), item.second.size()),
+                Status::kOk);
+    const auto report = group.Close();
+    ASSERT_EQ(report.size(), 1u);
+    EXPECT_TRUE(report.front().clean);
+    original = ReadDiskRingRecord(source_.string());
+  }
+  ASSERT_TRUE(original.valid) << original.error;
+  std::ofstream(source_ / dfkv::kDiskRingTempName) << "temporary write left interrupted";
+  std::string open_error;
+  auto source = SlabSnapshot::Open(source_.string(), &open_error);
+  ASSERT_NE(source, nullptr) << open_error;
+  const auto result = MigrateToLse(*source, destination_.string());
+  ASSERT_TRUE(result.ok) << result.error;
+  ASSERT_TRUE(result.published);
+  ASSERT_TRUE(result.source_unchanged);
+  const DiskRingRecord preserved = ReadDiskRingRecord(destination_.string());
+  ASSERT_TRUE(preserved.valid) << preserved.error;
+  EXPECT_EQ(preserved.node_id, original.node_id);
+  EXPECT_EQ(preserved.epoch, original.epoch);
+  EXPECT_EQ(preserved.members, original.members);
+  EXPECT_EQ(preserved.weight, original.weight);
+  EXPECT_EQ(preserved.slab_epoch, original.slab_epoch);
+  EXPECT_EQ(preserved.pass_incomplete, original.pass_incomplete);
+  EXPECT_FALSE(fs::exists(destination_ / dfkv::kDiskRingTempName));
+
+  LogStore::Options options;
+  options.dir = destination_.string();
+  options.capacity_bytes = result.capacity_bytes;
+  options.cleaner = false;
+  options.preopen = false;
+  options.open_segments = 1;
+  bool opened = false;
+  LogStore store(options, &opened);
+  ASSERT_TRUE(opened) << store.StartupError();
+  for (const auto& item : values) {
+    std::string actual;
+    size_t actual_size = 0;
+    ASSERT_EQ(store.Range(item.first, 0, 0, &actual, &actual_size), Status::kOk);
+    ASSERT_EQ(actual_size, item.second.size());
+    EXPECT_EQ(actual, item.second);
+  }
+  ASSERT_TRUE(store.Close());
+}
+
+TEST_F(SlabMigrationTest, PathnameReplacementCannotChangeHeldRingIdentity) {
+  const Values values = SampleValues();
+  DiskRingRecord original;
+  {
+    DiskCacheGroup::Options options;
+    options.cache_dirs = {source_.string()};
+    options.capacity_bytes = 32ull << 20;
+    options.engine_factory = [this](const std::string&, uint64_t) {
+      auto slab_options = SourceOptions();
+      slab_options.defer_activation = true;
+      return std::make_unique<DiskSlabStore>(slab_options);
+    };
+    DiskCacheGroup group(std::move(options));
+    ASSERT_TRUE(group.Healthy()) << group.StartupError();
+    for (const auto& item : values)
+      ASSERT_EQ(group.Cache(item.first, item.second.data(), item.second.size()),
+                Status::kOk);
+    ASSERT_TRUE(group.Close().front().clean);
+    original = ReadDiskRingRecord(source_.string());
+  }
+  ASSERT_TRUE(original.valid) << original.error;
+  std::string open_error;
+  auto source = SlabSnapshot::Open(source_.string(), &open_error);
+  ASSERT_NE(source, nullptr) << open_error;
+  const fs::path original_inode = root_ / "held-source";
+  ASSERT_FALSE(fs::exists(original_inode));
+  fs::rename(source_, original_inode);
+  ASSERT_TRUE(fs::create_directory(source_));
+  fs::copy(original_inode, source_, fs::copy_options::recursive);
+  DiskRingRecord foreign = ReadDiskRingRecord(source_.string());
+  ASSERT_TRUE(foreign.valid) << foreign.error;
+  foreign.node_id.fill(0xcd);
+  foreign.epoch = original.epoch + 7;
+  std::string write_error;
+  ASSERT_TRUE(WriteDiskRingRecord(source_.string(), foreign, &write_error))
+      << write_error;
+  ASSERT_NE(ReadDiskRingRecord(source_.string()).node_id, original.node_id);
+  const auto result = MigrateToLse(*source, destination_.string());
+  ASSERT_TRUE(result.ok) << result.error;
+  EXPECT_TRUE(result.source_unchanged);
+  const DiskRingRecord preserved = ReadDiskRingRecord(destination_.string());
+  ASSERT_TRUE(preserved.valid) << preserved.error;
+  EXPECT_EQ(preserved.node_id, original.node_id);
+  EXPECT_EQ(preserved.epoch, original.epoch);
+  EXPECT_EQ(preserved.members, original.members);
+  EXPECT_EQ(preserved.slab_epoch, original.slab_epoch);
+  EXPECT_NE(preserved.node_id, foreign.node_id);
 }
 
 TEST_F(SlabMigrationTest, MissingOrDirtyEpochNeverBecomesColdResetMigration) {

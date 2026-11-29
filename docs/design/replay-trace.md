@@ -168,6 +168,26 @@ eviction evidence. `complete_for_replay` means integrity of this finite stream,
 not proof of empty production storage, proof that a miss was eviction, or
 completion of a live production acceptance run.
 
+`dfkv_common.replay_trace.compare_replay_traces(reference_paths,
+candidate_paths)` independently validates each finite capture before comparing
+it. `compared` with `semantic_equal=true` means the canonical ordered records
+are equal after excluding capture IDs and measured timestamps; generation,
+sequence, batch/page order, BlockKey identities, result/status fields, retention
+and payload descriptors remain part of every comparison. Exact per-file byte
+counts and SHA-256 values, source capture IDs and generation/sequence-qualified
+`event_id` values remain visible even when raw input hashes differ. Repeated
+BlockKeys are never collapsed into a map. `not_established` with a null equality
+verdict covers empty/missing/malformed/mixed/duplicate sources and other invalid
+captures; a stream whose sole defect is unknown initial inventory is explicitly
+`unknown`, not silently treated as known-empty or compared anyway. On a valid
+mismatch, difference counts and the first source-qualified event refs locate
+the divergence without claiming a root cause. Comparison uses complete canonical
+JSON bytes, not Python's type-coercing object equality or digest equality;
+SHA-256 values are locators, so nested booleans/numbers and signed zero remain
+distinct. These are offline observation comparisons only, not lineage manifests,
+cache-state reconstruction, ownership proof, eviction proof or hit-rate
+statistics.
+
 Current limitations are explicit: native EXIST/REMOVE have no public per-item
 `DFKV_ST_*`; connector per-item RETAIN codes are in the native stream; host/device
 memory address kind is unavailable at the native item boundary; historical

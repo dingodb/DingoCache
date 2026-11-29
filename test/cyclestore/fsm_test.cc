@@ -930,8 +930,60 @@ void TestCapabilityLineagePruneAndSideIsolation() {
             .evidence_fallback_required);
 
   REQUIRE(fixture.Collect(1000000) == FsmResult::kCollected);
+  std::vector<StoredRecord> stored_capabilities;
+  REQUIRE(StoreOk(fixture.fault_store->ScanRecords(
+      RecordKind::kEvidenceCapability, &stored_capabilities)));
+  CHECK(stored_capabilities.empty());
   CHECK(fixture.LookupCapability("pruned-a", a_capability, 1000001)
             .evidence_fallback_required);
+
+  // Restart before any same-hash rebuild: durable revocation, not merely the
+  // live map, must reject the old short path and prevent FINAL substitution.
+  fixture.Restart();
+  stored_capabilities.clear();
+  REQUIRE(StoreOk(fixture.fault_store->ScanRecords(
+      RecordKind::kEvidenceCapability, &stored_capabilities)));
+  CHECK(stored_capabilities.empty());
+  CHECK(fixture.LookupCapability("pruned-a-after-restart", a_capability, 1000001)
+            .evidence_fallback_required);
+  CHECK(fixture.CommitCapability(a_cap_lookup.token, a_capability, 1000, 1000001)
+            .evidence_fallback_required);
+  bool old_final_found = true;
+  (void)fixture.machine->ReceiptForTest(TestFamily(), "lineage-a-known", &old_final_found);
+  CHECK(!old_final_found);
+
+  CheckpointInfo pruned_checkpoint;
+  const fs::path checkpoint_path = fixture.temp.path / "pruned-capability-checkpoint";
+  REQUIRE(StoreOk(fixture.machine->CheckpointForTest(checkpoint_path.string(),
+                                                      &pruned_checkpoint)));
+  const fs::path loaded_path = fixture.temp.path / "pruned-capability-loaded";
+  fs::copy(checkpoint_path, loaded_path,
+           fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+  OpenStoreOptions loaded_options;
+  loaded_options.path = loaded_path.string();
+  std::unique_ptr<Store> loaded_store;
+  REQUIRE(StoreOk(Store::Open(loaded_options, &loaded_store)));
+  std::unique_ptr<CycleStateMachine> loaded_machine;
+  REQUIRE(StoreOk(CycleStateMachine::Open(std::move(loaded_store), FsmConfig{},
+                                           &loaded_machine)));
+  LookupCommand loaded_short;
+  loaded_short.family = TestFamily();
+  loaded_short.operation_id = "pruned-a-after-snapshot-load";
+  loaded_short.evidence_capability = a_capability;
+  loaded_short.requested_ttl = TtlClass::k5m;
+  loaded_short.issued_at_ms = 1000001;
+  loaded_short.apply_index = loaded_machine->MetaForTest().last_applied_index + 1;
+  loaded_short.term = 7;
+  CHECK(loaded_machine->IssueLookup(loaded_short).evidence_fallback_required);
+  old_final_found = true;
+  (void)loaded_machine->ReceiptForTest(TestFamily(), "lineage-a-known", &old_final_found);
+  CHECK(!old_final_found);
+
+  const auto old_full_replay = fixture.Commit(a_cap_lookup.token, ax, 1000, 1000001);
+  CHECK(old_full_replay.result == FsmResult::kStaleLookupToken);
+  CHECK(!old_full_replay.receipt_replayed);
+  CHECK(old_full_replay.receipt.new_node_count == 0);
+  CHECK(!old_full_replay.receipt.logical_commit_applied);
   const auto rebuilt = fixture.Lookup("rebuilt-a", ax, 1000001);
   const auto rebuilt_commit = fixture.Commit(rebuilt.token, ax, 1000001, 1000001);
   REQUIRE(rebuilt_commit.result == FsmResult::kRootCycleCreated);

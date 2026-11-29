@@ -10,6 +10,7 @@ measurements, not a performance-gate verdict.
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,18 @@ import traceback
 from raft_business_perf_test import (PerfCluster, counter_distribution,
                                      distribution, family_for, path_for,
                                      appended_path, branch_path)
+
+
+def verify_helper_closure():
+    manifest_path = Path(__file__).with_name("capability_helper_manifest.json")
+    manifest = json.loads(manifest_path.read_text())
+    actual = {}
+    for name, expected in manifest["runtime_verified_files"].items():
+        digest = hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+        if digest != expected:
+            raise RuntimeError(f"capability helper identity mismatch: {name}: {digest} != {expected}")
+        actual[name] = digest
+    return {"manifest": manifest, "verified_sha256": actual}
 
 
 def capability_cycle(cluster, leader, family, capability, operation_id, name,
@@ -91,6 +104,7 @@ def summarize(cluster, root, source_head, profile, started_ns, completed_ns):
     summary = {
         "schema": "cyclestore-capability-perf-v1",
         "source_head": source_head,
+        "capability_helper_closure": verify_helper_closure(),
         "measurement": "NO_PERFORMANCE_GATE_VERDICT",
         "elapsed_ns": completed_ns - started_ns,
         "groups": groups,
@@ -116,6 +130,7 @@ def main():
     parser.add_argument("--source-head", required=True)
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
+    verify_helper_closure()
     if args.root.exists() or args.pages < 2 or args.hot_pairs < 2:
         print("FAIL: fresh root, D>=2 and at least two hot pairs are required")
         return 2
