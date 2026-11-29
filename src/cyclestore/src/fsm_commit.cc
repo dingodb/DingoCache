@@ -67,7 +67,11 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
           command.canonical_lookup_token) {
     const EvidenceCapabilityRecord& capability = *command.evidence_capability;
     const NodeRefRecord& tip = token.expected_tip;
+    const auto persisted = capabilities_.find(EncodeEvidenceCapabilityKey(
+        EvidenceCapabilityKey{capability.family, capability.canonical_path_digest}));
     const bool matches_token =
+        persisted != capabilities_.end() &&
+        SameEvidenceCapability(persisted->second, capability) &&
         capability.schema_version == 1 &&
         EncodeFamilyKey(capability.family) == EncodeFamilyKey(token.family) &&
         capability.data_epoch == token.data_epoch &&

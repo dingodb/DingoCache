@@ -16,27 +16,6 @@ std::string OperationMapKey(const FamilyKey& family, const std::string& operatio
   return MapKey(EncodeOperationRecordKey(OperationRecordKey{family, operation}));
 }
 
-bool SameNodeRef(const NodeRefRecord& left, const NodeRefRecord& right) {
-  return left.node_id == right.node_id &&
-         left.node_incarnation == right.node_incarnation &&
-         left.page_hash == right.page_hash && left.depth == right.depth;
-}
-
-bool SameCapability(const EvidenceCapabilityRecord& left,
-                    const EvidenceCapabilityRecord& right) {
-  return left.schema_version == right.schema_version &&
-         EncodeFamilyKey(left.family) == EncodeFamilyKey(right.family) &&
-         left.data_epoch == right.data_epoch &&
-         left.family_incarnation == right.family_incarnation &&
-         left.root_generation == right.root_generation &&
-         left.root_locked_ttl == right.root_locked_ttl &&
-         SameNodeRef(left.expected_tip, right.expected_tip) &&
-         left.canonical_path_digest == right.canonical_path_digest &&
-         left.complete_page_evidence_digest == right.complete_page_evidence_digest &&
-         left.validated_apply_index == right.validated_apply_index &&
-         left.page_count == right.page_count;
-}
-
 std::uint64_t TtlMillis(TtlClass ttl) {
   switch (ttl) {
     case TtlClass::k5m: return 300000;
@@ -644,7 +623,7 @@ bool CycleStateMachine::ResolveEvidence(
   if (capability->validated_apply_index == 0 ||
       capability->validated_apply_index > meta_.last_applied_index)
     return fallback("unrecovered_validation_point");
-  if (!SameCapability(known->second, *capability)) {
+  if (!SameEvidenceCapability(known->second, *capability)) {
     failure->detail = "capability_value_mismatch request_validated=" +
         std::to_string(capability->validated_apply_index) +
         " persisted_validated=" +

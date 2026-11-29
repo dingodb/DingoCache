@@ -947,6 +947,19 @@ void TestCapabilityRejectsForgeryAndStaleGeneration() {
   CHECK(EncodeLookupToken(old_lookup.token) == EncodeLookupToken(next.token));
   CHECK(!old_lookup.evidence_fallback_required);
 
+  auto changed_validation = original;
+  --changed_validation.validated_apply_index;
+  const auto bad_validation_replay = fixture.CommitCapability(
+      next.token, changed_validation, 301000, 302000);
+  CHECK(bad_validation_replay.result == FsmResult::kInvalidEvidence);
+  CHECK(bad_validation_replay.evidence_fallback_required);
+  CHECK(!bad_validation_replay.receipt_replayed);
+  const auto unchanged_validation_replay = fixture.CommitCapability(
+      next.token, original, 301000, 302001);
+  CHECK(unchanged_validation_replay.receipt_replayed);
+  CHECK(unchanged_validation_replay.receipt.receipt_digest ==
+        next_commit.receipt.receipt_digest);
+
   auto wrong_digest = original;
   wrong_digest.complete_page_evidence_digest[0] ^= 1;
   const auto bad_replay = fixture.CommitCapability(next.token, wrong_digest, 301000, 302000);

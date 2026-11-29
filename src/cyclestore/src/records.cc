@@ -635,6 +635,26 @@ Bytes EncodeEvidenceCapability(const EvidenceCapabilityRecord& c) {
   w.DigestValue(c.canonical_path_digest); w.DigestValue(c.complete_page_evidence_digest);
   w.U64(c.validated_apply_index); w.U32(c.page_count); return w.Finish();
 }
+bool SameEvidenceCapability(const EvidenceCapabilityRecord& left,
+                            const EvidenceCapabilityRecord& right) {
+  return left.schema_version == right.schema_version &&
+         left.family.scope_id == right.family.scope_id &&
+         left.family.cache_domain_id == right.family.cache_domain_id &&
+         left.family.family_root_hash == right.family.family_root_hash &&
+         left.data_epoch == right.data_epoch &&
+         left.family_incarnation == right.family_incarnation &&
+         left.root_generation == right.root_generation &&
+         left.root_locked_ttl == right.root_locked_ttl &&
+         left.expected_tip.node_id == right.expected_tip.node_id &&
+         left.expected_tip.node_incarnation == right.expected_tip.node_incarnation &&
+         left.expected_tip.page_hash == right.expected_tip.page_hash &&
+         left.expected_tip.depth == right.expected_tip.depth &&
+         left.canonical_path_digest == right.canonical_path_digest &&
+         left.complete_page_evidence_digest == right.complete_page_evidence_digest &&
+         left.validated_apply_index == right.validated_apply_index &&
+         left.page_count == right.page_count;
+}
+
 bool DecodeEvidenceCapability(const Bytes& encoded, EvidenceCapabilityRecord* out,
                               std::string* error) {
   Reader r(encoded); if (!BeginValue(&r, error)) return false;

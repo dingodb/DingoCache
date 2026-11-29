@@ -320,6 +320,8 @@ Bytes EncodeLeaseRecord(const LeaseRecord& record);
 Bytes EncodeOperationRecord(const OperationRecord& record);
 Bytes EncodeExpiryIndex(const ExpiryIndex& record);
 Bytes EncodeEvidenceCapability(const EvidenceCapabilityRecord& record);
+bool SameEvidenceCapability(const EvidenceCapabilityRecord& left,
+                            const EvidenceCapabilityRecord& right);
 
 bool DecodeShardMeta(const Bytes& encoded, ShardMeta* record, std::string* error);
 bool DecodeCheckpoint(const Bytes& encoded, Checkpoint* record, std::string* error);
