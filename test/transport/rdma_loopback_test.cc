@@ -14287,7 +14287,14 @@ bool PrepareWindowed(RdmaNode& node, PinnedPullPeer& peer, const BlockKey& key,
               << " pinned_register_failures=" << CounterVal(node.rsrv->MetricsText(), "dfkv_rdma_pull_zerocopy_register_failures_total")
               << " exact_mr=" << rdma::RcEndpoint::LeaseReadMrActive()
               << " server_completion_errors=" << node.rsrv->CompletionErrors()
-              << " server_active_conns=" << node.rsrv->ActiveConns() << '\n';
+              << " server_active_conns=" << node.rsrv->ActiveConns()
+              << " send_post_errors=" << node.rsrv->UringSendPostErrors()
+              << " replies_posted=" << node.rsrv->UringRepliesPosted()
+              << " send_fences=" << node.rsrv->UringSendFences()
+              << " grant_expiries=" << CounterVal(node.rsrv->MetricsText(), "dfkv_rdma_grant_expiries_total")
+              << " idle_reclaims=" << CounterVal(node.rsrv->MetricsText(), "dfkv_rdma_idle_reclaims_total")
+              << " stop_drain_cuts=" << CounterVal(node.rsrv->MetricsText(), "dfkv_rdma_stop_drains_cut_total")
+              << '\n';
   };
   const auto until =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
