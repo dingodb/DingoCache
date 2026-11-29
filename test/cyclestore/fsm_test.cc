@@ -958,7 +958,7 @@ void TestCapabilityRejectsForgeryAndStaleGeneration() {
   CHECK(next_commit.evidence_capability->root_generation == 2);
   CHECK(fixture.LookupCapability("old-root-generation", original, 302000)
             .evidence_fallback_required);
-  const auto old_commit = fixture.CommitCapability(next.token, original, 301000, 302000);
+  const auto old_commit = fixture.CommitCapability(next.token, replay_capability, 301000, 302000);
   REQUIRE(old_commit.receipt_replayed);
   CHECK(old_commit.result == next_commit.result);
   CHECK(old_commit.receipt.receipt_digest == next_commit.receipt.receipt_digest);
@@ -1002,7 +1002,7 @@ void TestCapabilityRejectsForgeryAndStaleGeneration() {
   CHECK(bad_validation_replay.evidence_fallback_required);
   CHECK(!bad_validation_replay.receipt_replayed);
   const auto unchanged_validation_replay = fixture.CommitCapability(
-      next.token, original, 301000, 302001);
+      next.token, replay_capability, 301000, 302001);
   CHECK(unchanged_validation_replay.receipt_replayed);
   CHECK(unchanged_validation_replay.receipt.receipt_digest ==
         next_commit.receipt.receipt_digest);
@@ -1041,6 +1041,91 @@ void TestCapabilityRejectsForgeryAndStaleGeneration() {
   fixture.next_index = fixture.machine->MetaForTest().last_applied_index + 1;
   CHECK(fixture.LookupCapability("old-data-epoch", *next_commit.evidence_capability,
                                  304000).evidence_fallback_required);
+}
+
+void TestCapabilitySamePathCrossOperationOriginAfterRecovery() {
+  Fixture fixture;
+  const auto path = Path({"root", "a"});
+  const auto bootstrap = fixture.Lookup("cap-origin-bootstrap", path, 0);
+  REQUIRE(bootstrap.result == FsmResult::kOk);
+  REQUIRE(fixture.Commit(bootstrap.token, path, 0, 0).result == FsmResult::kRootCycleCreated);
+  const auto donor = fixture.Lookup("cap-origin-donor", path, 0);
+  REQUIRE(donor.result == FsmResult::kOk);
+  const auto donor_commit = fixture.Commit(donor.token, path, 0, 0);
+  REQUIRE(donor_commit.result == FsmResult::kRenewed);
+  REQUIRE(donor_commit.evidence_capability.has_value());
+  const auto donor_capability = *donor_commit.evidence_capability;
+
+  const auto victim = fixture.Lookup("cap-origin-victim", path, 1000);
+  REQUIRE(victim.result == FsmResult::kOk);
+  REQUIRE(victim.evidence_capability.has_value());
+  const auto victim_capability = *victim.evidence_capability;
+  const auto victim_commit = fixture.Commit(victim.token, path, 1000, 1000);
+  REQUIRE(victim_commit.result == FsmResult::kRenewed);
+  REQUIRE(victim_commit.evidence_capability.has_value());
+
+  const auto projection = fixture.machine->ProjectionForTest(TestFamily());
+  const OperationRecord* donor_record = nullptr;
+  const OperationRecord* victim_record = nullptr;
+  for (const auto& candidate : projection.operations) {
+    if (!candidate.has_issued_token) continue;
+    if (candidate.token.operation_id == donor.token.operation_id)
+      donor_record = &candidate.record;
+    if (candidate.token.operation_id == victim.token.operation_id)
+      victim_record = &candidate.record;
+  }
+  REQUIRE(donor_record != nullptr);
+  REQUIRE(victim_record != nullptr);
+  REQUIRE(!donor_record->issued_capability_encoding.empty());
+  REQUIRE(!donor_record->final_capability_encoding.empty());
+  REQUIRE(!victim_record->issued_capability_encoding.empty());
+  REQUIRE(!victim_record->final_capability_encoding.empty());
+  const Bytes donor_encoding = EncodeEvidenceCapability(donor_capability);
+  const Bytes victim_encoding = EncodeEvidenceCapability(victim_capability);
+  REQUIRE(donor_encoding != victim_encoding);
+  REQUIRE(donor_record->issued_capability_encoding == donor_encoding ||
+          donor_record->final_capability_encoding == donor_encoding);
+  REQUIRE(victim_record->issued_capability_encoding == victim_encoding ||
+          victim_record->final_capability_encoding == victim_encoding);
+  REQUIRE(victim_record->issued_capability_encoding != donor_encoding &&
+          victim_record->final_capability_encoding != donor_encoding);
+  REQUIRE(donor_record->issued_capability_encoding != victim_encoding &&
+          donor_record->final_capability_encoding != victim_encoding);
+
+  const auto replacement = fixture.Lookup("cap-origin-replacement", path, 301000);
+  REQUIRE(replacement.result == FsmResult::kOk);
+  const auto replacement_commit = fixture.Commit(replacement.token, path, 301000, 301000);
+  REQUIRE(replacement_commit.result == FsmResult::kRootCycleCreated);
+  REQUIRE(replacement_commit.receipt.root_generation == 2);
+  fixture.Restart();
+
+  const auto borrowed = fixture.CommitCapability(
+      victim.token, donor_capability, 1000, 302000);
+  CHECK(borrowed.result == FsmResult::kInvalidEvidence);
+  CHECK(borrowed.evidence_fallback_required);
+  CHECK(!borrowed.receipt_replayed);
+  CHECK(!borrowed.evidence_capability.has_value());
+  CHECK(borrowed.receipt.receipt_digest != victim_commit.receipt.receipt_digest);
+
+  const auto authentic = fixture.CommitCapability(
+      victim.token, victim_capability, 1000, 302001);
+  REQUIRE(authentic.result == victim_commit.result);
+  CHECK(authentic.receipt_replayed);
+  CHECK(!authentic.evidence_fallback_required);
+  CHECK(authentic.receipt.receipt_digest == victim_commit.receipt.receipt_digest);
+  CHECK(authentic.receipt.accepted_at_ms == victim_commit.receipt.accepted_at_ms);
+  CHECK(authentic.receipt.apply_index == victim_commit.receipt.apply_index);
+  REQUIRE(authentic.evidence_capability.has_value());
+  CHECK(SameEvidenceCapability(*authentic.evidence_capability, victim_capability));
+
+  const auto reversed = fixture.CommitCapability(
+      donor.token, victim_capability, 0, 302002);
+  CHECK(reversed.result == FsmResult::kInvalidEvidence);
+  CHECK(reversed.evidence_fallback_required);
+  CHECK(!reversed.receipt_replayed);
+  CHECK(!reversed.evidence_capability.has_value());
+  CHECK(reversed.receipt.receipt_digest != donor_commit.receipt.receipt_digest);
+  CHECK(fixture.machine->ValidateInvariantsForTest());
 }
 
 void TestCapabilityLegacyFinalRequiresFullReplay() {
@@ -1203,6 +1288,7 @@ int main() {
   test::suite.Case("FamilyDropRejectsOldIncarnation", TestFamilyDropRejectsOldIncarnation);
   test::suite.Case("CapabilityHotReuseReplayAndRecovery", TestCapabilityHotReuseReplayAndRecovery);
   test::suite.Case("CapabilityRejectsForgeryAndStaleGeneration", TestCapabilityRejectsForgeryAndStaleGeneration);
+  test::suite.Case("CapabilitySamePathCrossOperationOriginAfterRecovery", TestCapabilitySamePathCrossOperationOriginAfterRecovery);
   test::suite.Case("CapabilityLegacyFinalRequiresFullReplay", TestCapabilityLegacyFinalRequiresFullReplay);
   test::suite.Case("CapabilityLineagePruneAndSideIsolation", TestCapabilityLineagePruneAndSideIsolation);
   return test::suite.Finish();

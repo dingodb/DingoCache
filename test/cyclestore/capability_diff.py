@@ -139,6 +139,8 @@ class Oracle:
                     fallback_required="true")
         self.expect(f"LOOKUP replay {ROOT} 300000 1000 1 1 0", result="ok")
         self.expect(f"LOOKUP next {ROOT} 300000 301000 1 1 0", result="ok")
+        self.expect("CAP_ALIAS next_issued next", result="capability_aliased",
+                    has_capability="true", capability_root_generation=1)
         self.generation_commit_index = self.expect(
             f"COMMIT next {ROOT} 301000 301000", result="root_cycle_created",
             **{"receipt.root_generation": 2, "receipt.new_node_count": 0,
@@ -151,7 +153,7 @@ class Oracle:
             "CAP_LOOKUP replay replay 300000 302000 1", result="ok",
             capability_root_generation=1, capability_validated_apply_index=3)
         self.generation_commit_replay_index = self.expect(
-            "CAP_COMMIT commit_replay cold next 301000 302000", receipt_replayed="true",
+            "CAP_COMMIT commit_replay next_issued next 301000 302000", receipt_replayed="true",
             result="root_cycle_created", fallback_required="false",
             **{"receipt.root_generation": 2, "receipt.accepted_at_ms": 301000})
         self.expect("RECOVER", result="recovered", capability_count=1)
@@ -178,6 +180,42 @@ class Oracle:
                     result="operation_id_conflict", receipt_replayed="false")
         self.expect("CAP_LOOKUP next other 300000 302000 1", result="operation_id_conflict",
                     has_capability="false")
+
+        self.case("same-path-cross-operation-origin-after-recovery")
+        self.bootstrap()
+        self.expect(f"LOOKUP donor {ROOT} 300000 0 1 1 0", result="ok")
+        self.expect("CAP_ALIAS donor_issued donor", result="capability_aliased",
+                    has_capability="true")
+        self.donor_commit_index = self.expect(
+            f"COMMIT donor {ROOT} 0 0", result="renewed",
+            **{"receipt.root_generation": 1, "capability_root_generation": 1})
+        self.expect(f"LOOKUP victim {ROOT} 300000 1000 1 1 0", result="ok")
+        self.victim_issued_index = self.expect(
+            "CAP_ALIAS victim_issued victim", result="capability_aliased",
+            has_capability="true", capability_root_generation=1)
+        self.victim_commit_index = self.expect(
+            f"COMMIT victim {ROOT} 1000 1000", result="renewed",
+            **{"receipt.root_generation": 1, "capability_root_generation": 1})
+        self.expect("CAP_HISTORY donor donor_issued", result="capability_in_history")
+        self.expect("CAP_HISTORY donor donor", result="capability_in_history")
+        self.expect("CAP_HISTORY victim victim_issued", result="capability_in_history")
+        self.expect("CAP_HISTORY victim victim", result="capability_in_history")
+        self.expect("CAP_HISTORY victim donor", result="capability_not_in_history")
+        self.expect("CAP_HISTORY donor victim", result="capability_not_in_history")
+        self.expect(f"LOOKUP replacement {ROOT} 300000 301000 1 1 0", result="ok")
+        self.expect(f"COMMIT replacement {ROOT} 301000 301000",
+                    result="root_cycle_created", **{"receipt.root_generation": 2})
+        self.expect("RECOVER", result="recovered", capability_count=1)
+        self.borrowed_commit_index = self.expect(
+            "CAP_COMMIT borrowed donor victim 1000 302000", result="invalid_evidence",
+            fallback_required="true", receipt_replayed="false", has_capability="false")
+        self.authentic_victim_replay_index = self.expect(
+            "CAP_COMMIT authentic victim_issued victim 1000 302001", result="renewed",
+            fallback_required="false", receipt_replayed="true", has_capability="true",
+            **{"receipt.root_generation": 1, "receipt.accepted_at_ms": 1000})
+        self.reversed_commit_index = self.expect(
+            "CAP_COMMIT reversed victim donor 0 302002", result="invalid_evidence",
+            fallback_required="true", receipt_replayed="false", has_capability="false")
 
         self.case("prune-restart-snapshot-recreate")
         self.bootstrap()
@@ -219,6 +257,39 @@ class Oracle:
                     fallback_required="true", receipt_replayed="false")
 
     def compare_semantics(self):
+        donor_commit = self.replies[self.donor_commit_index]
+        victim_commit = self.replies[self.victim_commit_index]
+        victim_issued = self.replies[self.victim_issued_index]
+        borrowed_commit = self.replies[self.borrowed_commit_index]
+        authentic_replay = self.replies[self.authentic_victim_replay_index]
+        reversed_commit = self.replies[self.reversed_commit_index]
+        self.require((donor_commit["capability_validated_apply_index"],
+                      donor_commit["capability_root_generation"]) !=
+                     (victim_commit["capability_validated_apply_index"],
+                      victim_commit["capability_root_generation"]),
+                     "same_path_donor_victim_capabilities_are_distinct",
+                     {"donor": donor_commit, "victim": victim_commit})
+        self.require(victim_commit["receipt"] == authentic_replay["receipt"],
+                     "authentic_same_operation_history_replays_original_receipt",
+                     {"original": victim_commit, "replay": authentic_replay})
+        self.require(victim_issued["capability_validated_apply_index"] ==
+                     authentic_replay["capability_validated_apply_index"] and
+                     victim_issued["capability_root_generation"] ==
+                     authentic_replay["capability_root_generation"],
+                     "authentic_replay_echoes_only_victim_capability",
+                     {"original": victim_issued, "replay": authentic_replay})
+        for operation_id, original, rejected in (
+                ("victim", victim_commit, borrowed_commit),
+                ("donor", donor_commit, reversed_commit)):
+            before = next(op for op in original["state"]["operations"]
+                          if op["operation_id"] == operation_id)
+            after = next(op for op in rejected["state"]["operations"]
+                         if op["operation_id"] == operation_id)
+            self.require(before == after and rejected["receipt"] != original["receipt"],
+                         "cross_operation_capability_cannot_replay_or_mutate_final",
+                         {"original": original, "rejected": rejected},
+                         {"operation_id": operation_id})
+
         original_commit = self.replies[self.generation_commit_index]
         replayed_commit = self.replies[self.generation_commit_replay_index]
         self.require(original_commit["receipt"] == replayed_commit["receipt"],
@@ -292,6 +363,7 @@ class Oracle:
                 "legacy_final_full_fallback_not_operation_conflict",
                 "optional_tail_recovery", "unknown_digest_fallback_without_counterfeit_final",
                 "duplicate_lookup_persisted_capability_origin_cached_and_recovered",
+                "same_path_cross_operation_origin_rejected_after_generation_recovery",
             ],
         }
 

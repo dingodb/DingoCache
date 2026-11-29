@@ -460,8 +460,10 @@ def validate_publication(envelope: Mapping[str, Any],
         commit = envelope["commit_projection"]
         accepted = _integer(commit.get("accepted_at_ms"))
         prefill = _integer(envelope.get("prefill_completed_at_ms"))
+        negative_final = (commit.get("outcome") in NEGATIVE_OUTCOMES and
+                          commit.get("logical_commit_applied") is False)
         if (commit.get("envelope_valid") is True and accepted is not None and
-                prefill is not None and accepted < prefill):
+                prefill is not None and accepted < prefill and not negative_final):
             raise ValueError("replicated accepted_at precedes engine prefill completion")
 
 

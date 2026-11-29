@@ -786,3 +786,56 @@ def test_receipt_before_prefill_is_terminal_invalid_not_transport_loss():
         authoritative["commit_projection"]["envelope_valid"] = True
         with pytest.raises(ValueError, match="accepted_at precedes"):
             validate_publication(authoritative)
+
+
+def test_authoritative_negative_before_prefill_is_definite_terminal():
+    client = FakeCycleClient()
+    client.commit_outcome = "INVALID_EVIDENCE"
+    client.receipt_logical = False
+    client.accepted_at = 299_499
+    real_call = client.call
+    commit_responses = []
+
+    def record_negative_response(operation_name, request):
+        response = real_call(operation_name, request)
+        if operation_name == "commit":
+            response["evidenceFallbackRequired"] = True
+            commit_responses.append(copy.deepcopy(response))
+        return response
+
+    client.call = record_negative_response
+    with _coordinator(client, retry_backoff_ms=1) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(
+            request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        op = coordinator._operations[coordinator._attempts[request.request_id]]
+        assert op.commit_done is True and op.retry_due_monotonic is None
+        assert op.commit_attempts == 1
+        assert op.commit_response == commit_responses[0]
+        assert "clientError" not in op.commit_response
+
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["result"] == "degraded"
+        assert envelope["reason"] == "INVALID_EVIDENCE"
+        assert envelope["cycle_state"] == "deterministic_negative"
+        assert envelope["prefill_completed_at_ms"] == 299_500
+        assert envelope["shadow_usage"]["cache_write_tokens"] is None
+        projection = envelope["commit_projection"]
+        assert projection["outcome"] == "INVALID_EVIDENCE"
+        assert projection["accepted_at_ms"] == 299_499
+        assert projection["transport_error"] == "RESULT_UNSPECIFIED"
+        assert projection["receipt_digest"] == "cmVjZWlwdA=="
+        assert projection["evidence_fallback_required"] is True
+        assert projection["envelope_valid"] is True
+        assert projection["logical_commit_applied"] is False
+        assert projection["billing_eligible_for_new_cycle"] is False
+        validate_publication(envelope)
+        assert coordinator.request_finished(request.request_id) == envelope
+        assert len(client.commit_calls) == len(commit_responses) == 1
+
+        contradictory_negative = copy.deepcopy(envelope)
+        contradictory_negative["commit_projection"]["logical_commit_applied"] = True
+        with pytest.raises(ValueError, match="accepted_at precedes"):
+            validate_publication(contradictory_negative)

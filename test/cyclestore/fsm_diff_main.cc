@@ -507,6 +507,42 @@ int Run() {
                                    nullptr, *current->machine) << std::endl;
       continue;
     }
+    if (verb == "CAP_ALIAS") {
+      std::string alias, reference;
+      input >> alias >> reference;
+      const auto capability = current->capabilities.find(reference);
+      if (alias.empty() || capability == current->capabilities.end())
+        throw std::runtime_error("unknown capability alias reference: " + reference);
+      current->capabilities[alias] = capability->second;
+      std::cout << CapabilityReply("capability_aliased", false, false, capability->second,
+                                   nullptr, *current->machine) << std::endl;
+      continue;
+    }
+    if (verb == "CAP_HISTORY") {
+      std::string operation, reference;
+      input >> operation >> reference;
+      const auto capability = current->capabilities.find(reference);
+      if (capability == current->capabilities.end())
+        throw std::runtime_error("unknown capability_ref: " + reference);
+      const auto projection = current->machine->ProjectionForTest(TestFamily());
+      const OperationRecord* operation_record = nullptr;
+      for (const auto& candidate : projection.operations) {
+        if (candidate.has_issued_token && candidate.token.operation_id == operation) {
+          operation_record = &candidate.record;
+          break;
+        }
+      }
+      if (operation_record == nullptr)
+        throw std::runtime_error("capability-history operation not found: " + operation);
+      const Bytes encoding = EncodeEvidenceCapability(capability->second);
+      const bool present = !encoding.empty() &&
+          (operation_record->issued_capability_encoding == encoding ||
+           operation_record->final_capability_encoding == encoding);
+      std::cout << CapabilityReply(present ? "capability_in_history" : "capability_not_in_history",
+                                   false, false, std::nullopt, nullptr,
+                                   *current->machine) << std::endl;
+      continue;
+    }
     if (verb == "CAP_STATE") {
       std::cout << CapabilityReply("capability_state", false, false, std::nullopt,
                                    nullptr, *current->machine) << std::endl;

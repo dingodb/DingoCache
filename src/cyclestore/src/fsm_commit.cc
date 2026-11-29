@@ -68,13 +68,8 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
     const EvidenceCapabilityRecord& capability = *command.evidence_capability;
     const NodeRefRecord& tip = token.expected_tip;
     const Bytes capability_encoding = EncodeEvidenceCapability(capability);
-    bool operation_bound_capability = false;
-    for (const auto& item : operations_) {
-      if (HasOperationCapabilityEncoding(item.second.record, capability_encoding)) {
-        operation_bound_capability = true;
-        break;
-      }
-    }
+    const bool operation_bound_capability = HasOperationCapabilityEncoding(
+        existing_operation->second.record, capability_encoding);
     const bool matches_token =
         operation_bound_capability && capability.schema_version == 1 &&
         EncodeFamilyKey(capability.family) == EncodeFamilyKey(token.family) &&
