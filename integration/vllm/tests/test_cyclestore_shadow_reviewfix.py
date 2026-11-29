@@ -59,7 +59,7 @@ def test_m1_multi_forwards_prefill_to_nonpreferred_dfkv_without_save():
         multi.on_prefill_executed(request, _stats())
         preferred.on_prefill_executed.assert_called_once()
         op = coordinator._operations[coordinator._attempts[request.request_id]]
-        coordinator.mark_evidence_ready(
+        scheduler.mark_cyclestore_evidence_ready(
             request.request_id, "worker:0", op.operation["complete_pages"],
             op.operation["complete_page_evidence_digest"],
             put_completed_tokens=0, committed_complete_pages=0)
@@ -316,3 +316,77 @@ def test_s3_two_process_consumer_does_not_publish_second_degraded():
         assert reference["producer_publication_transported"] is False
     finally:
         shutil.rmtree(root)
+
+
+@pytest.mark.parametrize("failure_sequence", [(64, 0), (0, 64)])
+def test_m5_put_failure_is_conjunctive_across_contributors(failure_sequence):
+    client = FakeCycleClient()
+    with _coordinator(client, contributors=("tp:0", "tp:1")) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        for contributor, failed in zip(("tp:0", "tp:1"), failure_sequence):
+            coordinator.mark_evidence_ready(
+                request.request_id, contributor, operation["complete_pages"],
+                operation["complete_page_evidence_digest"],
+                put_completed_tokens=64, committed_complete_pages=1,
+                put_failed_tokens=failed)
+        coordinator.on_prefill_executed(
+            request.request_id, _stats(128, 0), prefill_completed_at_ms=299_500)
+        assert client.commit_calls == []
+        assert coordinator.request_finished(request.request_id)["reason"] == "physical_persistence_failure"
+
+
+def test_m4_restore_cannot_reset_global_attempt_ceiling():
+    with tempfile.TemporaryDirectory(prefix="cyclestore-retry-ceiling-") as root:
+        client = FakeCycleClient()
+        client.commit_transport_results = ["UNAVAILABLE"] * 4
+        coordinator = CycleShadowCoordinator(
+            _settings(client, request_dir=Path(root), retry_backoff_ms=5),
+            LAYOUT, client=client)
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        coordinator.request_finished(request.request_id)
+        assert len(client.commit_calls) == 3
+        coordinator._closed = True  # crash-style quiescence without closed-state journal
+
+        for _ in range(2):
+            recovered_client = FakeCycleClient()
+            recovered = CycleShadowCoordinator(
+                _settings(recovered_client, request_dir=Path(root)), LAYOUT,
+                client=recovered_client)
+            try:
+                op = recovered._operations[recovered._attempts[request.request_id]]
+                assert op.commit_attempts == 3
+                assert op.retry_due_monotonic is None
+                assert len(recovered_client.commit_calls) == 0
+            finally:
+                # Crash recovery (not graceful close) must preserve exhausted
+                # retry state; graceful close after that remains non-reopening.
+                recovered._closed = True
+        assert len(client.commit_calls) == 3
+
+
+def test_operation_id_conflict_zero_digest_is_definite_negative_final():
+    client = FakeCycleClient()
+    client.commit_outcome = "OPERATION_ID_CONFLICT"
+    client.receipt_logical = False
+    real_call = client.call
+
+    def zero_digest(operation, request):
+        response = real_call(operation, request)
+        if operation == "commit":
+            response["receipt"]["pathDigest"] = ""
+        return response
+
+    client.call = zero_digest
+    with _coordinator(client) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["result"] == "degraded"
+        assert envelope["reason"] == "OPERATION_ID_CONFLICT"
+        assert envelope["cycle_state"] == "deterministic_negative"
+        assert envelope["commit_projection"]["envelope_valid"] is True

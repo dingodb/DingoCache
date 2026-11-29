@@ -199,6 +199,18 @@ def main():
             op = negative_op
             assert op.commit_response.get("auditError")
             observed["negative_final"] = negative
+            coordinator.client.settings = replace(
+                coordinator.client.settings, replica_addresses=())
+            conflict = coordinator.client.call("commit", {
+                "token": copy.deepcopy(negative_op.token),
+                "path": copy.deepcopy(negative_op.operation["lookup_request"]["path"]),
+                "prefillCompletedAtMs": "2000000",
+            })
+            assert conflict["receipt"]["outcome"] == "OPERATION_ID_CONFLICT"
+            with coordinator._condition:
+                coordinator._store_commit_locked(negative_op, conflict)
+            assert negative_op.reconciles[-1]["envelope_valid"] is True
+            observed["operation_id_conflict"] = conflict
 
             cluster.set_clocks(2_000_000)
             client = coordinator.client
@@ -260,7 +272,8 @@ def main():
         print("PASS case=M3_late_success_response_OSError original_reconcile=True")
         print("PASS case=M4_real_timeout_then_success original_input_replay=True first_degraded_unchanged=True")
         print("PASS case=M4_fresh_process_retry original_token_path_prefill=True late_applied=True")
-        print("SUMMARY PASS=4 SKIP=0 FAIL=0 TOTAL=4")
+        print("PASS case=S2_real_operation_id_conflict zero_path_digest=accepted definite_negative=True")
+        print("SUMMARY PASS=5 SKIP=0 FAIL=0 TOTAL=5")
         return 0
     finally:
         cluster.cleanup()

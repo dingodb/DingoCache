@@ -854,7 +854,8 @@ class DfkvStoreScheduler:
             return
         try:
             shadow.mark_evidence_ready(
-                request_id, contributor, complete_pages, physical_evidence_digest)
+                request_id, contributor, complete_pages, physical_evidence_digest,
+                put_completed_tokens, committed_complete_pages, put_failed_tokens)
         except Exception as error:
             logger.warning(
                 "CycleStore shadow evidence degraded req=%s error=%s",

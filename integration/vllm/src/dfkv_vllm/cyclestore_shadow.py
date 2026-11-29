@@ -379,6 +379,9 @@ def _allowlisted_final(response: Mapping[str, Any], operation: Mapping[str, Any]
             return invalid("invalid_commit_envelope")
     if not isinstance(receipt.get("receiptDigest"), str) or not receipt["receiptDigest"]:
         return invalid("invalid_commit_envelope")
+    if (outcome == "OPERATION_ID_CONFLICT" and receipt.get("pathDigest") in (
+            None, "", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")):
+        return receipt, None
     if receipt.get("pathDigest") != operation["lookup_request"]["path"]["canonicalPathDigest"]:
         return invalid("commit_path_identity_conflict")
     return receipt, None
@@ -626,7 +629,7 @@ class CycleShadowCoordinator:
             op.evidence[contributor] = evidence
             op.put_completed_tokens = put_completed_tokens
             op.committed_complete_pages = committed_complete_pages
-            op.put_failed_tokens = put_failed_tokens
+            op.put_failed_tokens = max(op.put_failed_tokens, put_failed_tokens)
             op.evidence_ready = self.settings.required_contributors.issubset(op.evidence)
             self._maybe_commit_locked(op)
             self._condition.notify_all()
@@ -713,7 +716,8 @@ class CycleShadowCoordinator:
         for path in sorted(pending_dir.glob("*.json")):
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
-                if record.get("pending_state") not in ("pending", "retry_scheduled"):
+                if record.get("pending_state") not in (
+                        "pending", "retry_scheduled", "transport_unknown_exhausted"):
                     continue
                 operation = self._operation_from_json(record["operation"])
                 expected = _journal_identity(operation, record["physical_stats"] is not None and
@@ -748,9 +752,14 @@ class CycleShadowCoordinator:
                 op.committed_complete_pages = record["committed_complete_pages"]
                 op.put_failed_tokens = record["put_failed_tokens"]
                 op.commit_started = op.commit_done = True
-                op.commit_attempts = min(int(record["commit_attempts"]), MAX_COMMIT_ATTEMPTS - 1)
-                op.retry_due_monotonic = time.monotonic()
-                op.pending_state = "retry_scheduled"
+                attempts = int(record["commit_attempts"])
+                if attempts < 1 or attempts > MAX_COMMIT_ATTEMPTS:
+                    continue
+                op.commit_attempts = attempts
+                op.retry_due_monotonic = (
+                    time.monotonic() if attempts < MAX_COMMIT_ATTEMPTS else None)
+                op.pending_state = ("retry_scheduled" if op.retry_due_monotonic is not None
+                                    else "transport_unknown_exhausted")
                 key = op.dedupe_key
                 if key in self._operations:
                     continue

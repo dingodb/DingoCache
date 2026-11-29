@@ -68,6 +68,8 @@ class FakeCycleClient:
                             "readApplyIndex": "7", "readRootGeneration": "1",
                             "readRootExpireAtMs": "300000",
                             "readRootLockedTtl": "TTL_5M",
+                            "canonicalPathDigest": request["path"]["canonicalPathDigest"],
+                            "completePageEvidenceDigest": request["path"]["completePageEvidenceDigest"],
                             "familyIncarnation": "1", "dataEpoch": "1",
                             "intent": self.intent, "aliveDepth": self.alive_depth,
                             "requestedTtl": request["requestedTtl"]},
@@ -532,6 +534,8 @@ def test_close_with_full_queue_signals_and_joins_worker():
         second = _request("close-1", "close-op-1")
         second_op = coordinator.build_operation(second, 128, 64)
         coordinator.begin_or_replay(second.request_id, second_op)
+        while not client.lookup_calls:
+            time.sleep(0.001)
         closer = threading.Thread(target=coordinator.close)
         closer.start()
         assert closer.is_alive()
