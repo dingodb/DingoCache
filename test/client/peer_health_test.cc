@@ -257,6 +257,95 @@ TEST(PeerHealth, UniqueFailingAddressFloodBoundsEveryMapAndEvictsLru) {
   EXPECT_EQ(h.error_peers_for_test(), 4096u);
 }
 
+TEST(PeerHealth, RepeatedGoodCallsPreserveMetricsAndRecoverStaleCooldownOnce) {
+  PeerHealth h(/*base=*/100, /*max=*/3000, /*busy_grace_ms=*/0);
+  PeerOutcome failed, answered;
+  failed.Add(Status::kIOError);
+  answered.Add(Status::kNotFound);
+
+  h.Report("p", failed, 0);
+  ASSERT_FALSE(h.Healthy("p", 50));
+  h.Report("p", answered, 150);  // an answer after the stale cooldown ends
+  EXPECT_EQ(h.served(), 1u);
+  EXPECT_EQ(h.errors(), 1u);
+  EXPECT_EQ(h.marked_bad(), 1u);
+  EXPECT_EQ(h.recovered(), 1u);
+  EXPECT_EQ(h.cooldown_peers_for_test(), 0u);
+  EXPECT_EQ(h.failure_streak_peers_for_test(), 0u);
+  EXPECT_EQ(h.tracked_peers_for_test(), 1u);
+  EXPECT_EQ(h.last_good_peers_for_test(), 1u);
+  EXPECT_TRUE(h.Healthy("p", 150));
+  EXPECT_TRUE(h.Healthy("p", 151));
+
+  h.Report("p", answered, 200);
+  h.Report("p", answered, 201);
+  EXPECT_EQ(h.served(), 3u);
+  EXPECT_EQ(h.errors(), 1u);
+  EXPECT_EQ(h.marked_bad(), 1u);
+  EXPECT_EQ(h.recovered(), 1u);
+  EXPECT_EQ(h.cooldown_peers_for_test(), 0u);
+  EXPECT_EQ(h.failure_streak_peers_for_test(), 0u);
+  EXPECT_EQ(h.tracked_peers_for_test(), 1u);
+  EXPECT_EQ(h.last_good_peers_for_test(), 1u);
+
+  // Recovery cleared the old streak: a much later failure uses base cooldown.
+  h.MarkBad("p", 1000);
+  EXPECT_FALSE(h.Healthy("p", 1099));
+  EXPECT_TRUE(h.Healthy("p", 1100));
+}
+
+TEST(PeerHealth, GoodLruRefreshKeepsRecoveredTailAndEvictsOnlyOldestPeer) {
+  PeerHealth h(/*base=*/1000, /*max=*/30000, /*busy_grace_ms=*/0);
+  for (int i = 0; i < 4096; ++i)
+    h.MarkGood("peer-" + std::to_string(i), 0);
+
+  // Visit peer-1 away from the tail and create then recover a real incident.
+  h.MarkGood("peer-0", 1);
+  h.MarkGood("peer-1", 2);
+  h.MarkBad("peer-1", 3);
+  EXPECT_EQ(h.error_peers_for_test(), 1u);
+  EXPECT_NE(h.Render().find("dfkv_client_peer_errors_total{peer=\"peer-1\"} 1\n"),
+            std::string::npos);
+  h.MarkGood("peer-1", 4);
+  h.MarkGood("peer-1", 5);  // already most-recent: no LRU change or recovery
+  EXPECT_EQ(h.recovered(), 1u);
+  EXPECT_EQ(h.served(), 4100u);
+
+  // Both non-tail refreshes moved peer-0 then peer-1 behind the original
+  // peers. The first bounded insert therefore evicts peer-2, not peer-0.
+  h.MarkGood("peer-new", 6);
+  EXPECT_TRUE(h.Healthy("peer-2", 6));
+  EXPECT_FALSE(h.Cooling("peer-new", 6));
+  EXPECT_EQ(h.tracked_peers_for_test(), 4096u);
+  EXPECT_EQ(h.last_good_peers_for_test(), 4096u);
+  EXPECT_EQ(h.cooldown_peers_for_test(), 0u);
+  EXPECT_EQ(h.failure_streak_peers_for_test(), 0u);
+  EXPECT_EQ(h.error_peers_for_test(), 1u);
+  EXPECT_NE(h.Render().find("dfkv_client_peer_errors_total{peer=\"peer-1\"} 1\n"),
+            std::string::npos);
+  EXPECT_EQ(h.errors(), 1u);  // per-peer eviction never rewinds the aggregate
+  EXPECT_EQ(h.served(), 4101u);
+
+  h.MarkGood("peer-another", 7);
+  EXPECT_TRUE(h.Healthy("peer-3", 7));  // next-oldest peer was evicted
+  EXPECT_EQ(h.error_peers_for_test(), 1u);
+  EXPECT_NE(h.Render().find("dfkv_client_peer_errors_total{peer=\"peer-1\"} 1\n"),
+            std::string::npos);  // the refreshed recovered peer survived
+  EXPECT_FALSE(h.Cooling("peer-1", 7));
+  EXPECT_FALSE(h.Cooling("peer-new", 7));
+  EXPECT_FALSE(h.Cooling("peer-another", 7));
+  EXPECT_EQ(h.tracked_peers_for_test(), 4096u);
+  EXPECT_EQ(h.last_good_peers_for_test(), 4096u);
+  for (int i = 4; i < 4096; ++i)
+    h.MarkGood("peer-extra-" + std::to_string(i), 8);
+  h.MarkGood("peer-zero-gone", 8);  // evict the other recently visited peer
+  h.MarkGood("peer-third", 8);  // the formerly recovered tail now evicts
+  EXPECT_EQ(h.error_peers_for_test(), 0u);
+  EXPECT_EQ(h.Render().find("dfkv_client_peer_errors_total{peer=\"peer-1\"}"),
+            std::string::npos);
+  EXPECT_EQ(h.errors(), 1u);
+}
+
 // A failure is reported with a clock read before the lock; another thread
 // may have recorded an answer since, a little later than that clock. The
 // peer answered within the grace period: no cooldown.
