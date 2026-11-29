@@ -53,10 +53,53 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
     result.receipt.apply_index = command.apply_index;
     return result;
   }
+  const std::string operation_key = CommitOperationKey(token.family, token.operation_id);
+  const auto existing_operation = operations_.find(operation_key);
+  FamilyState* family = FindFamily(token.family);
+  const std::uint64_t observed_generation = family == nullptr ? 0 : family->fence.current_root_generation;
   Digest path_digest{}, evidence_digest{};
   bool evidence_reused = false;
+  if (command.evidence_capability.has_value() && command.path.pages.empty() &&
+      existing_operation != operations_.end() &&
+      existing_operation->second.record.has_final_receipt &&
+      existing_operation->second.record.commit_input_semantic_v2 &&
+      existing_operation->second.record.canonical_lookup_token_payload ==
+          command.canonical_lookup_token) {
+    const EvidenceCapabilityRecord& capability = *command.evidence_capability;
+    const NodeRefRecord& tip = token.expected_tip;
+    const bool matches_token =
+        capability.schema_version == 1 &&
+        EncodeFamilyKey(capability.family) == EncodeFamilyKey(token.family) &&
+        capability.data_epoch == token.data_epoch &&
+        capability.family_incarnation == token.family_incarnation &&
+        capability.root_generation == token.read_root_generation &&
+        capability.root_locked_ttl == token.read_root_locked_ttl &&
+        capability.validated_apply_index != 0 &&
+        capability.validated_apply_index <= token.read_apply_index &&
+        token.has_expected_tip && capability.expected_tip.node_id == tip.node_id &&
+        capability.expected_tip.node_incarnation == tip.node_incarnation &&
+        capability.expected_tip.page_hash == tip.page_hash &&
+        capability.expected_tip.depth == tip.depth &&
+        capability.page_count == tip.depth + 1 &&
+        (tip.depth != 0 || tip.page_hash == token.family.family_root_hash) &&
+        capability.canonical_path_digest == token.canonical_path_digest &&
+        capability.complete_page_evidence_digest == token.complete_page_evidence_digest;
+    const auto replay_digest = matches_token ? ComputeCommitInputDigest(
+        command.canonical_lookup_token, capability.canonical_path_digest,
+        capability.complete_page_evidence_digest, command.prefill_completed_at_ms) : std::nullopt;
+    // A persisted semantic-v2 FINAL binds the complete operation identity.
+    // Its exact retry does not need the capability to describe today's root;
+    // current applicability is checked below for every new or mismatched input.
+    if (replay_digest &&
+        *replay_digest == existing_operation->second.record.commit_input_digest) {
+      path_digest = capability.canonical_path_digest;
+      evidence_digest = capability.complete_page_evidence_digest;
+      evidence_reused = true;
+    }
+  }
   LookupResult evidence_failure;
-  if (!ResolveEvidence(token.family, command.evidence_capability, command.accepted_at_ms,
+  if (!evidence_reused &&
+      !ResolveEvidence(token.family, command.evidence_capability, command.accepted_at_ms,
                        &command.path, &path_digest, &evidence_digest, &evidence_reused,
                        &evidence_failure)) {
     result.result = FsmResult::kInvalidEvidence;
@@ -66,10 +109,6 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
     result.receipt.apply_index = command.apply_index;
     return result;
   }
-  const std::string operation_key = CommitOperationKey(token.family, token.operation_id);
-  const auto existing_operation = operations_.find(operation_key);
-  FamilyState* family = FindFamily(token.family);
-  const std::uint64_t observed_generation = family == nullptr ? 0 : family->fence.current_root_generation;
   const std::optional<Digest> commit_digest = ComputeCommitInputDigest(
       command.canonical_lookup_token, path_digest, evidence_digest,
       command.prefill_completed_at_ms);

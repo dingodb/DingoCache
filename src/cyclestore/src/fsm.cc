@@ -1094,7 +1094,43 @@ LookupResult CycleStateMachine::ReadLookup(LookupCommand command) {
   }
   Digest path_digest{}, evidence_digest{};
   bool evidence_reused = false;
-  if (!ResolveEvidence(command.family, command.evidence_capability, command.issued_at_ms,
+  if (command.evidence_capability.has_value() && command.path.pages.empty() &&
+      existing->second.record.canonical_lookup_token_payload ==
+          EncodeLookupToken(existing->second.token)) {
+    const EvidenceCapabilityRecord& capability = *command.evidence_capability;
+    const LookupToken& token = existing->second.token;
+    const NodeRefRecord& tip = token.expected_tip;
+    const bool matches_token =
+        capability.schema_version == 1 &&
+        EncodeFamilyKey(capability.family) == EncodeFamilyKey(token.family) &&
+        capability.data_epoch == token.data_epoch &&
+        capability.family_incarnation == token.family_incarnation &&
+        capability.root_generation == token.read_root_generation &&
+        capability.root_locked_ttl == token.read_root_locked_ttl &&
+        capability.validated_apply_index != 0 &&
+        capability.validated_apply_index <= token.read_apply_index &&
+        token.has_expected_tip && capability.expected_tip.node_id == tip.node_id &&
+        capability.expected_tip.node_incarnation == tip.node_incarnation &&
+        capability.expected_tip.page_hash == tip.page_hash &&
+        capability.expected_tip.depth == tip.depth &&
+        capability.page_count == tip.depth + 1 &&
+        (tip.depth != 0 || tip.page_hash == token.family.family_root_hash) &&
+        capability.canonical_path_digest == token.canonical_path_digest &&
+        capability.complete_page_evidence_digest == token.complete_page_evidence_digest;
+    const auto replay_digest = matches_token ? ComputeLookupInputDigest(
+        command.family, command.operation_id, capability.canonical_path_digest,
+        capability.complete_page_evidence_digest, command.requested_ttl) : std::nullopt;
+    // Read replay is authorized by the existing operation's semantic-v2 input,
+    // not by whether its historical capability still fits the current root.
+    if (replay_digest && *replay_digest == existing->second.record.lookup_input_digest &&
+        existing->second.record.requested_ttl == command.requested_ttl) {
+      path_digest = capability.canonical_path_digest;
+      evidence_digest = capability.complete_page_evidence_digest;
+      evidence_reused = true;
+    }
+  }
+  if (!evidence_reused &&
+      !ResolveEvidence(command.family, command.evidence_capability, command.issued_at_ms,
                        &command.path, &path_digest, &evidence_digest, &evidence_reused,
                        &result))
     return result;

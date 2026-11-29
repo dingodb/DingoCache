@@ -902,9 +902,41 @@ void TestCapabilityRejectsForgeryAndStaleGeneration() {
   CHECK(fixture.LookupCapability("old-root-generation", original, 302000)
             .evidence_fallback_required);
   const auto old_commit = fixture.CommitCapability(next.token, original, 301000, 302000);
-  CHECK(old_commit.receipt_replayed == false);
-  CHECK(old_commit.result == FsmResult::kOperationIdConflict ||
-        old_commit.evidence_fallback_required);
+  REQUIRE(old_commit.receipt_replayed);
+  CHECK(old_commit.result == next_commit.result);
+  CHECK(old_commit.receipt.receipt_digest == next_commit.receipt.receipt_digest);
+  CHECK(old_commit.receipt.accepted_at_ms == next_commit.receipt.accepted_at_ms);
+  CHECK(old_commit.receipt.apply_index == next_commit.receipt.apply_index);
+  CHECK(!old_commit.evidence_fallback_required);
+  const auto old_lookup = fixture.LookupCapability("cap-next-root", original, 302000);
+  REQUIRE(old_lookup.result == FsmResult::kOk);
+  CHECK(EncodeLookupToken(old_lookup.token) == EncodeLookupToken(next.token));
+  CHECK(!old_lookup.evidence_fallback_required);
+
+  auto wrong_digest = original;
+  wrong_digest.complete_page_evidence_digest[0] ^= 1;
+  const auto bad_replay = fixture.CommitCapability(next.token, wrong_digest, 301000, 302000);
+  CHECK(bad_replay.result == FsmResult::kInvalidEvidence);
+  CHECK(bad_replay.evidence_fallback_required);
+  CHECK(!bad_replay.receipt_replayed);
+  const auto bad_lookup = fixture.LookupCapability("cap-next-root", wrong_digest, 302000);
+  CHECK(bad_lookup.result == FsmResult::kInvalidEvidence);
+  CHECK(bad_lookup.evidence_fallback_required);
+  CHECK(!bad_lookup.has_token);
+
+  const auto other_evidence = Path({"root", "b"});
+  const auto other_path = fixture.Lookup("capability-other-path", other_evidence, 302000);
+  REQUIRE(other_path.result == FsmResult::kOk);
+  const auto other_commit = fixture.Commit(other_path.token, other_evidence, 302000, 302000);
+  REQUIRE(other_commit.evidence_capability.has_value());
+  const auto crossed_replay = fixture.CommitCapability(
+      next.token, *other_commit.evidence_capability, 301000, 302000);
+  CHECK(crossed_replay.result == FsmResult::kOperationIdConflict);
+  CHECK(!crossed_replay.receipt_replayed);
+  const auto crossed_lookup = fixture.LookupCapability(
+      "cap-next-root", *other_commit.evidence_capability, 302000);
+  CHECK(crossed_lookup.result == FsmResult::kOperationIdConflict);
+  CHECK(!crossed_lookup.has_token);
 
   EpochCommand epoch;
   epoch.expected_epoch = 1;

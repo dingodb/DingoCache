@@ -138,13 +138,38 @@ class Oracle:
         self.expect("CAP_LOOKUP expired cold 300000 301000 0", result="invalid_evidence",
                     fallback_required="true")
         self.expect(f"LOOKUP next {ROOT} 300000 301000 1 1 0", result="ok")
-        self.expect(f"COMMIT next {ROOT} 301000 301000", result="root_cycle_created",
-                    **{"receipt.root_generation": 2, "receipt.new_node_count": 0,
-                       "capability_root_generation": 2})
+        self.generation_commit_index = self.expect(
+            f"COMMIT next {ROOT} 301000 301000", result="root_cycle_created",
+            **{"receipt.root_generation": 2, "receipt.new_node_count": 0,
+               "capability_root_generation": 2})
         self.expect("CAP_LOOKUP stale cold 300000 302000 0", result="invalid_evidence",
                     fallback_required="true")
         self.expect("CAP_LOOKUP fresh next 300000 302000 0", result="ok",
                     capability_root_generation=2)
+        self.generation_lookup_replay_index = self.expect(
+            "CAP_LOOKUP next cold 300000 302000 1", result="ok",
+            capability_root_generation=1)
+        self.generation_commit_replay_index = self.expect(
+            "CAP_COMMIT replay cold next 301000 302000", receipt_replayed="true",
+            result="root_cycle_created", fallback_required="false",
+            **{"receipt.root_generation": 2, "receipt.accepted_at_ms": 301000})
+
+        self.case("semantic-v2-replay-negative-controls")
+        self.bootstrap()
+        self.expect(f"LOOKUP next {ROOT} 300000 301000 1 1 0", result="ok")
+        self.expect(f"COMMIT next {ROOT} 301000 301000", result="root_cycle_created")
+        self.expect("CAP_MUTATE cold complete_page_evidence_digest", result="capability_mutated")
+        self.expect("CAP_COMMIT bad cold next 301000 302000", result="invalid_evidence",
+                    fallback_required="true", receipt_replayed="false")
+        self.expect("CAP_LOOKUP next cold 300000 302000 1", result="invalid_evidence",
+                    fallback_required="true", has_capability="false")
+        self.expect("LOOKUP other root/b 300000 302000 1 1 0", result="ok")
+        self.expect("COMMIT other root/b 302000 302000", result="path_coverage_created",
+                    capability_count=2)
+        self.expect("CAP_COMMIT crossed other next 301000 302000",
+                    result="operation_id_conflict", receipt_replayed="false")
+        self.expect("CAP_LOOKUP next other 300000 302000 1", result="operation_id_conflict",
+                    has_capability="false")
 
         self.case("prune-restart-snapshot-recreate")
         self.bootstrap()
@@ -179,8 +204,27 @@ class Oracle:
         # The original FINAL remains FINAL and retains its old receipt: the
         # fallback is not materialized as a new FINAL or operation conflict.
         self.expect(f"COMMIT cold {ROOT} 0 1000", receipt_replayed="true")
+        self.expect(f"LOOKUP next {ROOT} 300000 301000 1 1 0", result="ok")
+        self.expect(f"COMMIT next {ROOT} 301000 301000", result="root_cycle_created",
+                    **{"receipt.root_generation": 2})
+        self.expect("CAP_COMMIT stalelegacy cold cold 0 302000", result="invalid_evidence",
+                    fallback_required="true", receipt_replayed="false")
 
     def compare_semantics(self):
+        original_commit = self.replies[self.generation_commit_index]
+        replayed_commit = self.replies[self.generation_commit_replay_index]
+        self.require(original_commit["receipt"] == replayed_commit["receipt"],
+                     "stale_root_replay_returns_original_receipt",
+                     {"original": original_commit, "replay": replayed_commit})
+        original_operation = next(op for op in original_commit["state"]["operations"]
+                                  if op["operation_id"] == "next")
+        replayed_lookup = self.replies[self.generation_lookup_replay_index]
+        lookup_operation = next(op for op in replayed_lookup["state"]["operations"]
+                                if op["operation_id"] == "next")
+        self.require(original_operation == lookup_operation,
+                     "stale_root_lookup_replays_original_operation",
+                     {"original": original_operation, "replay": lookup_operation})
+
         for full_index, short_index in self.semantic_pairs:
             full = self.replies[full_index]
             short = self.replies[short_index]
