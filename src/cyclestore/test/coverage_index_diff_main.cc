@@ -194,7 +194,7 @@ class Runner {
         const bool ok = actual.incarnation == expected &&
                         actual.node == naive_result.node &&
                         actual.incarnation == naive_result.incarnation;
-        if (ok) {
+        if (ok && actual.node != kInvalidNodeId) {
           by_serial_[serial] = actual.node;
         }
         Check(ok, seq, "link");
