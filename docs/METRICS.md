@@ -159,7 +159,7 @@ dfkvctl stat <ip:port>                        # 单节点原始 /metrics 文本�
 | `dfkv_objects` / `dfkv_used_bytes` / `dfkv_disks` | gauge | 对象数 / 占用 / 盘数 |
 | `dfkv_disks_failed` / `dfkv_disk_failed{disk}` | gauge | store 已终态故障的盘数 / 每盘是否已终态故障（1 = 故障，直到进程重启） |
 | `dfkv_disk_takeover_excluded{disk}` | gauge | 1：本次启动删不掉这块盘上不属于它的 key（WARN），本轮运行里它不再承接坏盘的 key（自己的 key 照常服务）；故障记录保留，下次启动重试 |
-| `dfkv_disks_open_dropped_keys{reason}` | gauge | 本次启动因上一轮有盘故障而删掉的 key 数：`failed_disk` = 清空故障盘，`not_home` = 其余盘上不属于本盘的 key（上一轮代坏盘承接的），`unusable_record` = 故障记录读不全或写着本节点没有的目录时清空所有盘。没有故障记录的启动为 0 |
+| `dfkv_disks_open_dropped_keys{reason}` | gauge | 本次启动因故障或盘内环历史清扫而删掉的 key 数：`failed_disk` = 清空故障盘，`not_home` = 其余盘上不属于本盘的 key（上一轮代坏盘承接的），`unusable_record` = 故障记录读不全或写着本节点没有的目录时清空所有盘，`ring_changed` = 盘环定义或历史变化后的非本盘清扫，`ring_reset` = 外来盘、缺席盘、多数不明或显式 `DFKV_DISK_RING_CHANGE=reset` 导致整盘清空。没有相应事件的启动为 0 |
 | `dfkv_disk_used_bytes{disk}` / `dfkv_disk_objects{disk}` | gauge | 每盘占用 / 对象 |
 | `dfkv_disk_engine_info{disk,engine}` | gauge | 恒为 1：每块盘实际运行的存储引擎（`slab`、`file`、`log`）。默认 `auto` 按目录选引擎时，各盘可能不同 |
 | `dfkv_lse_segments{disk,disk_index}` / `dfkv_lse_segments_free` / `dfkv_lse_segments_sealed` / `dfkv_lse_sealer_queue` / `dfkv_lse_shadows` | gauge | 仅 `log` 引擎盘：段总数 / 空闲段（含预开段）/ 已封段 / 待封段 / 未进索引但仍可恢复的副本数 |

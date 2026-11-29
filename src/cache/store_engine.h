@@ -376,6 +376,11 @@ class StoreEngine {
   // is open and the node is about to serve. Engines without the distinction
   // are active from construction. False if the engine cannot serve.
   virtual bool Activate() { return true; }
+  // Slab's persisted activation epoch, observed before this open could activate
+  // it, and its current value after activation. Engines without such an epoch
+  // report zero; DiskCacheGroup applies the checks only to slab engines.
+  virtual uint64_t OpenRunEpoch() const { return 0; }
+  virtual uint64_t CurrentRunEpoch() const { return 0; }
 
   virtual Status Cache(const BlockKey& key, const void* data, size_t len) = 0;
   virtual Status CacheDirect(const BlockKey& key, char* data, size_t len,

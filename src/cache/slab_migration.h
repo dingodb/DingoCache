@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/kv_types.h"
+#include "cache/disk_ring_record.h"
 
 namespace dfkv {
 namespace slab_migration {
@@ -70,6 +71,7 @@ class SlabSnapshot {
   // callers must provide the documented offline/quiesced source boundary.
   bool VerifyUnchanged(std::string* error) const;
   const std::vector<FileManifest>& initial_manifest() const;
+  const DiskRingRecord& ring_record() const;
 
  private:
   struct Impl;

@@ -1,4 +1,5 @@
 #include "cache/kv_store.h"
+#include "cache/disk_ring_record.h"
 
 #include <fcntl.h>
 #include <set>
@@ -288,12 +289,13 @@ bool KVStore::RebuildIndex() {  // constructor-time, single-threaded: no locks
     }
     const bool regular = fs::is_regular_file(symlink_status);
     const std::string fname = it->path().filename().string();
+    const std::string rel_text = rel.generic_string();
+    if (regular && IsDiskRingRecordName(rel_text)) continue;
     if (regular && fname.size() >= 4 &&
         fname.substr(fname.size() - 4) == ".tmp") {
       orphans.push_back(it->path());
       continue;
     }
-    const std::string rel_text = rel.generic_string();
     const bool native_layout =
         rel_text == "blocks" || rel_text.rfind("blocks/", 0) == 0;
     if (!native_layout) {

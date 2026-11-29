@@ -349,6 +349,13 @@ class DiskSlabStore : public StoreEngine {
   // says. Idempotent; false if the dirty state could not be recorded (the
   // store is then unhealthy) or the store is closed.
   bool Activate() override;
+  uint64_t OpenRunEpoch() const override { return open_run_epoch_; }
+  uint64_t CurrentRunEpoch() const override {
+    // MarkDirtyEpoch increments before its durable write can fail. If activation
+    // did not finish, the last persisted epoch, not that speculative value, is
+    // what a later open will find.
+    return Activated() ? run_epoch_ : open_run_epoch_;
+  }
   // Starts one of Activate()'s background threads (which: 1 sync, 2
   // reclaim). False, with the store failed, if the system refuses it.
   template <typename Body>
@@ -494,6 +501,7 @@ class DiskSlabStore : public StoreEngine {
   int table_fd_ = -1;                // slots.tbl
   int state_fd_ = -1;                // slab_state clean/dirty epoch marker
   uint64_t run_epoch_ = 0;
+  uint64_t open_run_epoch_ = 0;  // value read before this open could activate
   bool initializing_ = false;        // validated on-disk init marker to clear
   bool unclean_start_ = false;
   // This boot / mount, and what the state file recorded for the previous run
