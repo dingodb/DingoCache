@@ -3904,9 +3904,10 @@ class DfkvStoreWorker:
             # be observed. Finish this capture with its existing rotation/drop
             # accounting and final fsync; observation failure cannot change
             # connector shutdown behavior.
-            if self._replay_trace is not None:
+            replay_trace = getattr(self, "_replay_trace", None)
+            if replay_trace is not None:
                 try:
-                    self._replay_trace.close()
+                    replay_trace.close()
                 except Exception:
                     pass
                 finally:
