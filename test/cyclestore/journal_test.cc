@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -106,6 +107,55 @@ void TestCrcVectorAndFrameRoundTrip() {
   CHECK(!DecodeJournalEntry(trailing, &decoded, &error));
   entry.mutations.push_back(entry.mutations.front());
   CHECK(EncodeJournalEntry(entry).empty());
+}
+
+struct FsyncObservation {
+  int file_calls = 0;
+  int directory_calls = 0;
+  bool fail_directory = false;
+};
+
+FsyncObservation fsync_observation;
+
+int RecordingFsync(int fd) {
+  struct stat metadata {};
+  if (::fstat(fd, &metadata) != 0) return -1;
+  if (S_ISDIR(metadata.st_mode)) {
+    ++fsync_observation.directory_calls;
+    if (fsync_observation.fail_directory) {
+      errno = EIO;
+      return -1;
+    }
+  } else {
+    CHECK(S_ISREG(metadata.st_mode));
+    ++fsync_observation.file_calls;
+  }
+  return ::fsync(fd);
+}
+
+void TestNewJournalSyncsParentDirectory() {
+  TempJournal temp("create-parent-fsync");
+  JournalIssue issue;
+  fsync_observation = {};
+  REQUIRE(AppendJournalEntryForTesting(temp.path, Entry(1, 7, 4), &issue, RecordingFsync));
+  CHECK(fsync_observation.file_calls == 1);
+  CHECK(fsync_observation.directory_calls == 1);
+
+  REQUIRE(AppendJournalEntryForTesting(temp.path, Entry(2, 7, 5), &issue, RecordingFsync));
+  CHECK(fsync_observation.file_calls == 2);
+  CHECK(fsync_observation.directory_calls == 1);
+
+  TempJournal failure("create-parent-fsync-failure");
+  fsync_observation = {};
+  fsync_observation.fail_directory = true;
+  CHECK(!AppendJournalEntryForTesting(failure.path, Entry(1, 7, 4), &issue, RecordingFsync));
+  CHECK(issue.status == JournalStatus::kIoError);
+  CHECK(!issue.detail.empty());
+  CHECK(fsync_observation.file_calls == 1);
+  CHECK(fsync_observation.directory_calls == 1);
+  const JournalReadResult persisted = ReadJournal(failure.path);
+  REQUIRE(persisted.ok());
+  CHECK(persisted.entries.size() == 1);
 }
 
 void TestAppendReadAndDeterministicReplay() {
@@ -298,6 +348,7 @@ void TestEmptyJournalAndIoErrors() {
 int main() {
   using namespace dfkv::cyclestore;
   test::suite.Case("CrcVectorAndFrameRoundTrip", TestCrcVectorAndFrameRoundTrip);
+  test::suite.Case("NewJournalSyncsParentDirectory", TestNewJournalSyncsParentDirectory);
   test::suite.Case("AppendReadAndDeterministicReplay", TestAppendReadAndDeterministicReplay);
   test::suite.Case("TruncatedHeaderAndPayloadPreserveValidPrefix", TestTruncatedHeaderAndPayloadPreserveValidPrefix);
   test::suite.Case("CrcMismatchAndMalformedFrameAreNotRepaired", TestCrcMismatchAndMalformedFrameAreNotRepaired);

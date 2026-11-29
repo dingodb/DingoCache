@@ -263,26 +263,57 @@ JournalReadResult ReadJournal(const std::string& path) {
   }
 }
 
-bool AppendJournalEntry(const std::string& path, const JournalEntry& entry, JournalIssue* issue) {
+namespace {
+
+bool AppendJournalEntryImpl(const std::string& path, const JournalEntry& entry,
+                            JournalIssue* issue, int (*fsync_fn)(int)) {
   if (issue != nullptr) *issue = JournalIssue{};
   const Bytes frame = EncodeJournalFrame(entry);
   if (frame.empty()) return SetIssue(issue, JournalStatus::kMalformedEntry, 0, "invalid journal entry");
-  struct stat metadata {};
-  if (::stat(path.c_str(), &metadata) == 0) {
+
+  int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_APPEND, 0644);
+  const bool created = fd >= 0;
+  if (fd < 0 && errno == EEXIST) {
     const JournalReadResult existing = ReadJournal(path);
     if (!existing.ok()) {
       if (issue != nullptr) *issue = existing.issue;
       return false;
     }
-  } else if (errno != ENOENT) {
-    return SetIssue(issue, JournalStatus::kIoError, 0, std::strerror(errno));
+    fd = ::open(path.c_str(), O_WRONLY | O_APPEND, 0644);
   }
-  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd < 0) return SetIssue(issue, JournalStatus::kIoError, 0, std::strerror(errno));
   bool ok = WriteAll(fd, frame, issue);
-  if (ok && ::fsync(fd) != 0) ok = SetIssue(issue, JournalStatus::kIoError, 0, std::strerror(errno));
+  if (ok && fsync_fn(fd) != 0) ok = SetIssue(issue, JournalStatus::kIoError, 0, std::strerror(errno));
+  if (ok && created) {
+    const std::size_t separator = path.find_last_of('/');
+    const std::string parent = separator == std::string::npos
+                                   ? "."
+                                   : (separator == 0 ? "/" : path.substr(0, separator));
+    const int parent_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parent_fd < 0) {
+      ok = SetIssue(issue, JournalStatus::kIoError, 0, std::strerror(errno));
+    } else {
+      // Some filesystems, notably NFS configurations, do not support directory
+      // fsync. Report that failure rather than acknowledge a durable create.
+      if (fsync_fn(parent_fd) != 0)
+        ok = SetIssue(issue, JournalStatus::kIoError, 0, std::strerror(errno));
+      if (::close(parent_fd) != 0 && ok)
+        ok = SetIssue(issue, JournalStatus::kIoError, 0, std::strerror(errno));
+    }
+  }
   if (::close(fd) != 0 && ok) ok = SetIssue(issue, JournalStatus::kIoError, 0, std::strerror(errno));
   return ok;
+}
+
+}  // namespace
+
+bool AppendJournalEntry(const std::string& path, const JournalEntry& entry, JournalIssue* issue) {
+  return AppendJournalEntryImpl(path, entry, issue, &::fsync);
+}
+
+bool AppendJournalEntryForTesting(const std::string& path, const JournalEntry& entry,
+                                  JournalIssue* issue, int (*fsync_fn)(int)) {
+  return AppendJournalEntryImpl(path, entry, issue, fsync_fn);
 }
 
 bool ReplayJournal(const std::vector<JournalEntry>& entries, ReplayState* state, JournalIssue* issue) {
