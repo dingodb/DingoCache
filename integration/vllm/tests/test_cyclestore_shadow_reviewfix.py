@@ -1,0 +1,318 @@
+"""Independent adapter M1–M6 and review-should S1/S2/S3/S6 regressions."""
+
+import copy
+import multiprocessing
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+from types import SimpleNamespace
+import time
+from unittest.mock import MagicMock
+
+import pytest
+
+from dfkv_vllm.cyclestore_shadow import (
+    CycleShadowCoordinator, build_operation, validate_publication)
+from test_cyclestore_shadow import (
+    FakeCycleClient, LAYOUT, _admit, _coordinator, _ready, _request,
+    _settings, _stats)
+
+
+def test_m1_multi_forwards_prefill_to_nonpreferred_dfkv_without_save():
+    from dfkv_vllm.connector import DfkvStoreConnector
+    from dfkv_vllm.scheduler import DfkvStoreScheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+
+    client = FakeCycleClient()
+    client.commit_outcome = "RENEWED"
+    with _coordinator(client) as (coordinator, _):
+        scheduler = object.__new__(DfkvStoreScheduler)
+        scheduler.kv_role = "kv_both"
+        scheduler._failed_load_req_ids = set()
+        scheduler.load_specs = {}
+        scheduler._retention = {}
+        scheduler._partial_hash_hits = False
+        scheduler._manager_groups = False
+        scheduler._block_size = scheduler._hash_block_size = 64
+        scheduler.lookup_async = scheduler.load_async = False
+        scheduler.request_level_loads = False
+        scheduler.cyclestore_shadow = coordinator
+        scheduler.client = SimpleNamespace(
+            lookup=lambda *args, **kwargs: (0, 0), discard=lambda _r: None)
+        connector = object.__new__(DfkvStoreConnector)
+        connector._shutdown_condition = threading.Condition()
+        connector._inflight_calls = 0
+        connector._shutdown = False
+        connector.connector_scheduler = scheduler
+        preferred = MagicMock()
+        multi = object.__new__(MultiConnector)
+        multi._connectors = [preferred, connector]
+        request = _request()
+        assert scheduler.get_num_new_matched_tokens(request, 64) in ((0, False), (None, False))
+        assert coordinator.wait_for_idle()
+        assert scheduler.get_num_new_matched_tokens(request, 64) == (0, False)
+        assert scheduler.load_specs == {}
+        assert preferred.on_prefill_executed.call_count == 0
+
+        coordinator._wall_clock_ms = lambda: 299_500
+        multi.on_prefill_executed(request, _stats())
+        preferred.on_prefill_executed.assert_called_once()
+        op = coordinator._operations[coordinator._attempts[request.request_id]]
+        coordinator.mark_evidence_ready(
+            request.request_id, "worker:0", op.operation["complete_pages"],
+            op.operation["complete_page_evidence_digest"],
+            put_completed_tokens=0, committed_complete_pages=0)
+        assert coordinator.wait_for_idle()
+        assert len(client.commit_calls) == 1
+        assert coordinator.request_finished(request.request_id)["result"] == "shadow_success"
+
+
+def test_m2_restart_id_reuse_rejects_before_rpc_and_same_operation_replays():
+    with tempfile.TemporaryDirectory(prefix="cyclestore-m2-restart-") as root:
+        root_path = Path(root)
+        client = FakeCycleClient()
+        coordinator = CycleShadowCoordinator(
+            _settings(client, request_dir=root_path), LAYOUT, client=client)
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        expected = coordinator.request_finished(request.request_id)
+        coordinator.close()
+
+        other = _request(request.request_id, "different-operation")
+        other_operation = build_operation(other, token_len=128, alignment_tokens=64, layout=LAYOUT)
+        restarted_client = FakeCycleClient()
+        restarted = CycleShadowCoordinator(
+            _settings(restarted_client, request_dir=root_path), LAYOUT, client=restarted_client)
+        try:
+            assert restarted.begin_or_replay(request.request_id, other_operation) is True
+            conflict = restarted.request_finished(request.request_id)
+            assert conflict["reason"] == "journal_operation_identity_conflict"
+            assert conflict["operation_id"] == "different-operation"
+            assert conflict["operation_id"] != expected["operation_id"]
+            assert restarted_client.lookup_calls == [] and restarted_client.commit_calls == []
+        finally:
+            restarted.close()
+
+        same_client = FakeCycleClient()
+        same = CycleShadowCoordinator(
+            _settings(same_client, request_dir=root_path), LAYOUT, client=same_client)
+        try:
+            assert same.begin_or_replay(request.request_id, operation) is True
+            assert same.request_finished(request.request_id) == expected
+            assert same_client.lookup_calls == [] and same_client.commit_calls == []
+        finally:
+            same.close()
+
+
+def test_m4_timeout_then_success_replays_original_and_freezes_degraded():
+    client = FakeCycleClient()
+    client.commit_transport_results = ["UNAVAILABLE", None]
+    with _coordinator(client, retry_backoff_ms=50) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        while not client.commit_calls:
+            time.sleep(0.001)
+        frozen = coordinator.request_finished(request.request_id)
+        assert frozen["result"] == "degraded"
+        assert coordinator.wait_for_idle()
+        assert len(client.commit_calls) == 2
+        assert client.commit_calls[0] == client.commit_calls[1]
+        assert coordinator.request_finished(request.request_id) == frozen
+        assert coordinator.reconcile_snapshot(request.request_id)["late_applied"] is True
+
+
+def test_m4_transport_retries_are_bounded_and_close_does_not_reopen():
+    with tempfile.TemporaryDirectory(prefix="cyclestore-m4-close-") as root:
+        client = FakeCycleClient()
+        client.commit_transport_results = ["UNAVAILABLE", "UNAVAILABLE", "UNAVAILABLE", None]
+        coordinator = CycleShadowCoordinator(
+            _settings(client, request_dir=Path(root), retry_backoff_ms=5),
+            LAYOUT, client=client)
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        assert len(client.commit_calls) == 3
+        assert all(call == client.commit_calls[0] for call in client.commit_calls)
+        coordinator.close()
+        before = len(client.commit_calls)
+        restarted = CycleShadowCoordinator(
+            _settings(FakeCycleClient(), request_dir=Path(root)), LAYOUT,
+            client=FakeCycleClient())
+        try:
+            time.sleep(0.05)
+            assert len(client.commit_calls) == before
+            assert restarted._operations == {}
+        finally:
+            restarted.close()
+
+
+def test_m5_full_hit_zero_save_partial_put_and_failure_are_independent():
+    client = FakeCycleClient()
+    client.commit_outcome = "RENEWED"
+    client.alive_depth = 1
+    with _coordinator(client) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation, put_tokens=0)
+        coordinator.on_prefill_executed(
+            request.request_id, _stats(128, 128), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["physical"]["write_tokens"] == 0
+        assert envelope["physical"]["committed_complete_pages"] == 0
+        assert envelope["physical"]["computed_tokens"] == 0
+        assert envelope["shadow_usage"]["cached_tokens"] == 128
+
+    with _coordinator() as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation, put_tokens=64)
+        coordinator.on_prefill_executed(request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["physical"]["write_tokens"] == 64
+        assert envelope["physical"]["committed_complete_pages"] == 1
+
+    with _coordinator() as (coordinator, client):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation, put_tokens=64, put_failed_tokens=64)
+        coordinator.on_prefill_executed(
+            request.request_id, _stats(128, 0), prefill_completed_at_ms=299_500)
+        assert client.commit_calls == []
+        assert coordinator.request_finished(request.request_id)["reason"] == "physical_persistence_failure"
+
+
+def test_m6_logical_cached_above_physical_is_rejected_not_clamped():
+    client = FakeCycleClient()
+    client.alive_depth = 1
+    client.commit_outcome = "RENEWED"
+    with _coordinator(client) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["result"] == "degraded"
+        assert envelope["reason"] == "logical_cached_exceeds_physical"
+        assert envelope["shadow_usage"]["cached_tokens"] is None
+        invalid = copy.deepcopy(envelope)
+        invalid["shadow_usage"]["cached_tokens"] = 128
+        invalid["shadow_usage"]["uncached_tokens"] = 0
+        with pytest.raises(ValueError, match="exceeds physical cached"):
+            validate_publication(invalid)
+
+
+@pytest.mark.parametrize("outcome", ["E110", "E111", "E112", "110", "", "expired"])
+def test_s1_non_allowlisted_outcomes_are_unknown(outcome):
+    client = FakeCycleClient()
+    client.commit_outcome = outcome
+    client.receipt_logical = False
+    with _coordinator(client) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["reason"] == "invalid_commit_envelope"
+        assert envelope["cycle_state"] == "unknown"
+
+
+def test_s2_positive_logical_false_is_not_applied():
+    client = FakeCycleClient()
+    client.receipt_logical = False
+    with _coordinator(client) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["result"] != "shadow_success"
+        assert envelope["cycle_state"] == "unknown"
+        assert envelope["commit_projection"]["envelope_valid"] is False
+
+
+def test_s6_deadline_freezes_without_another_admission_poll():
+    client = FakeCycleClient(commit_gate=threading.Event())
+    gate = client.commit_gate
+    with _coordinator(client, publication_budget_ms=30) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        time.sleep(0.15)
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["reason"] == "publication_budget_exceeded"
+        gate.set()
+        assert coordinator.wait_for_idle()
+        assert coordinator.request_finished(request.request_id) == envelope
+
+
+def _producer(root, queue):
+    client = FakeCycleClient()
+    client.commit_outcome = "RENEWED"
+    client.alive_depth = 1
+    coordinator = CycleShadowCoordinator(
+        _settings(client, request_dir=Path(root)), LAYOUT, client=client)
+    request, operation = _admit(coordinator)
+    _ready(coordinator, request, operation, put_tokens=0)
+    coordinator.on_prefill_executed(request.request_id, _stats(128, 128), prefill_completed_at_ms=299_500)
+    assert coordinator.wait_for_idle()
+    queue.put(coordinator.request_finished(request.request_id))
+    coordinator.close()
+
+
+def _consumer(root, queue):
+    from dfkv_vllm.scheduler import DfkvStoreScheduler
+
+    coordinator = CycleShadowCoordinator(
+        _settings(FakeCycleClient(), request_dir=Path(root)), LAYOUT,
+        client=FakeCycleClient())
+    scheduler = object.__new__(DfkvStoreScheduler)
+    scheduler.kv_role = "kv_consumer"
+    scheduler._retention = {}
+    scheduler._request_trackers = {}
+    scheduler._finished_lookahead_metas = {}
+    scheduler._finished_partial_tail_metas = {}
+    scheduler._preempted_req_ids = set()
+    scheduler._unfinished_requests = {}
+    scheduler._unfinished_request_ids = set()
+    scheduler._allocated_req_ids = set()
+    scheduler._failed_load_req_ids = set()
+    scheduler._block_size = 64
+    scheduler.load_specs = {}
+    scheduler._finished_lookahead_metas = {}
+    scheduler.client = SimpleNamespace(discard=lambda _r: None)
+    scheduler.cyclestore_shadow = coordinator
+    request = _request()
+    operation = coordinator.build_operation(request, 128, 64)
+    coordinator.begin_or_replay(request.request_id, operation)
+    scheduler.register_finished_lookahead_save(request, ([],))
+    queue.put((multiprocessing.current_process().pid,
+               scheduler.request_finished(request, ([],))))
+    coordinator.close()
+
+
+def test_s3_two_process_consumer_does_not_publish_second_degraded():
+    root = tempfile.mkdtemp(prefix="cyclestore-pd-role-")
+    try:
+        context = multiprocessing.get_context("fork")
+        queue = context.Queue()
+        producer = context.Process(target=_producer, args=(root, queue))
+        producer.start()
+        published = queue.get(timeout=10)
+        producer.join(10)
+        assert producer.exitcode == 0 and published["result"] == "shadow_success"
+        consumer = context.Process(target=_consumer, args=(root, queue))
+        consumer.start()
+        _pid, (_delay, params) = queue.get(timeout=10)
+        consumer.join(10)
+        assert consumer.exitcode == 0
+        assert "dfkv_cyclestore_shadow" not in params
+        reference = params["dfkv_cyclestore_shadow_reference"]
+        assert reference["publication_emitted"] is False
+        assert reference["publication_authority"] == "producer"
+        assert reference["producer_publication_transported"] is False
+    finally:
+        shutil.rmtree(root)

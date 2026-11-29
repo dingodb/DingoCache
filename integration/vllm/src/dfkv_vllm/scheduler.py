@@ -39,6 +39,7 @@ from .worker import (
 from .cyclestore_shadow import (
     CycleShadowCoordinator,
     CycleShadowSettings,
+    SHADOW_REFERENCE_PARAM,
     SHADOW_USAGE_PARAM,
 )
 
@@ -844,7 +845,8 @@ class DfkvStoreScheduler:
 
     def mark_cyclestore_evidence_ready(
         self, request_id: str, contributor: str, complete_pages: int,
-        physical_evidence_digest: bytes,
+        physical_evidence_digest: bytes, put_completed_tokens: int | None = None,
+        committed_complete_pages: int | None = None, put_failed_tokens: int = 0,
     ) -> None:
         """Aggregate full-rank/PP/KDA evidence without using SAVE as Commit."""
         shadow = getattr(self, "cyclestore_shadow", None)
@@ -876,7 +878,12 @@ class DfkvStoreScheduler:
             if usage is None:
                 usage = {}
             # Parallel namespace: legacy RETAIN keys/values are untouched.
-            usage[SHADOW_USAGE_PARAM] = shadow.request_finished(request.request_id)
+            if self.kv_role == "kv_consumer":
+                usage[SHADOW_REFERENCE_PARAM] = shadow.consumer_reference(
+                    request.request_id)
+            else:
+                usage[SHADOW_USAGE_PARAM] = shadow.request_finished(
+                    request.request_id)
         if self.kv_role == "kv_consumer":
             return False, usage
         tracker = self._request_trackers.get(request.request_id)

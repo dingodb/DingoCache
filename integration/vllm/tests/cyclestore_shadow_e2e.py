@@ -72,7 +72,8 @@ def main():
         assert isinstance(client, SubprocessCycleStoreClient)
         cluster.set_clocks(1_000_000)
 
-        def run_operation(attempt, operation_id, now_ms, expected_outcome):
+        def run_operation(attempt, operation_id, now_ms, expected_outcome,
+                          physical_cached=64, put_tokens=64):
             req = request(attempt, operation_id)
             operation = coordinator.build_operation(req, 128, 64)
             assert coordinator.begin_or_replay(attempt, operation) in (True, False)
@@ -89,11 +90,13 @@ def main():
             assert (op.lookup_response or {}).get("noReplication") is False
             coordinator.mark_evidence_ready(
                 attempt, "worker:0", operation["complete_pages"],
-                operation["complete_page_evidence_digest"])
+                operation["complete_page_evidence_digest"],
+                put_completed_tokens=put_tokens,
+                committed_complete_pages=put_tokens // 64)
             coordinator.on_prefill_executed(
                 attempt, type("Stats", (), {
-                    "num_prompt_tokens": 128, "num_cached_tokens": 64,
-                    "num_computed_tokens": 64,
+                    "num_prompt_tokens": 128, "num_cached_tokens": physical_cached,
+                    "num_computed_tokens": 128 - physical_cached,
                 })(), prefill_completed_at_ms=now_ms)
             assert coordinator.wait_for_idle(20)
             envelope = coordinator.request_finished(attempt)
@@ -118,7 +121,8 @@ def main():
 
         cluster.set_clocks(1_001_000)
         _renew_req, _renew_op, _renew_state, renew = run_operation(
-            "s4-renew-attempt", "s4-renew", 1_001_000, "RENEWED")
+            "s4-renew-attempt", "s4-renew", 1_001_000, "RENEWED",
+            physical_cached=128, put_tokens=0)
         assert renew["commit_projection"]["root_generation"] == 1
         assert renew["commit_projection"]["new_node_count"] == 0
         assert renew["commit_projection"]["billing_eligible_for_new_cycle"] is False

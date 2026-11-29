@@ -8,12 +8,14 @@ used as evidence for the real brpc/braft scenarios; those live in
 from contextlib import contextmanager
 import copy
 import hashlib
+import multiprocessing
 from pathlib import Path
 import shutil
 import tempfile
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -40,11 +42,12 @@ class FakeCycleClient:
         self.accepted_at = 320_000
         self.generation = 1
         self.intent = "RENEW_OR_EXTEND"
-        self.alive_depth = 1
+        self.alive_depth = 0
         self.new_nodes = 0
         self.receipt_logical = True
         self.no_replication = False
         self.transport_error = "RESULT_UNSPECIFIED"
+        self.commit_transport_results = []
 
     def call(self, operation, request):
         request = copy.deepcopy(request)
@@ -74,6 +77,11 @@ class FakeCycleClient:
             }
         if self.commit_gate is not None:
             assert self.commit_gate.wait(5)
+        if self.commit_transport_results:
+            outcome = self.commit_transport_results.pop(0)
+            if outcome is not None:
+                return {"transportError": outcome, "shadowOnly": True,
+                        "noReplication": False}
         receipt = {
             "outcome": self.commit_outcome,
             "logicalCommitApplied": self.receipt_logical,
@@ -139,10 +147,13 @@ def _admit(coordinator, request=None):
     return request, operation
 
 
-def _ready(coordinator, request, operation):
+def _ready(coordinator, request, operation, *, put_tokens=64, put_failed_tokens=0):
     coordinator.mark_evidence_ready(
         request.request_id, "worker:0", operation["complete_pages"],
-        operation["complete_page_evidence_digest"])
+        operation["complete_page_evidence_digest"],
+        put_completed_tokens=put_tokens,
+        committed_complete_pages=put_tokens // 64,
+        put_failed_tokens=put_failed_tokens)
 
 
 def _stats(prompt=128, cached=64):
@@ -359,7 +370,8 @@ def test_missing_rank_or_kda_contributor_cannot_commit_or_become_expired():
         request, operation = _admit(coordinator)
         coordinator.mark_evidence_ready(
             request.request_id, "tp:0", operation["complete_pages"],
-            operation["complete_page_evidence_digest"])
+            operation["complete_page_evidence_digest"],
+            put_completed_tokens=64, committed_complete_pages=1)
         coordinator.on_prefill_executed(
             request.request_id, _stats(), prefill_completed_at_ms=299_500)
         assert client.commit_calls == []

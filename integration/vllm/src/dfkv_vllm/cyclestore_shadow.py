@@ -28,10 +28,15 @@ from typing import Any, Callable, Mapping
 
 CYCLE_PARAM = "dfkv_cyclestore"
 SHADOW_USAGE_PARAM = "dfkv_cyclestore_shadow"
+SHADOW_REFERENCE_PARAM = "dfkv_cyclestore_shadow_reference"
 POSITIVE_OUTCOMES = frozenset({
     "ROOT_CYCLE_CREATED", "PATH_COVERAGE_CREATED", "RENEWED",
 })
-UNKNOWN_OUTCOMES = frozenset({"RESULT_UNSPECIFIED", "OK", "UNAVAILABLE", "CLOCK_UNAVAILABLE"})
+NEGATIVE_OUTCOMES = frozenset({
+    "CONFLICT", "EXPIRED", "STALE_LOOKUP_TOKEN", "OPERATION_ID_CONFLICT",
+    "EVIDENCE_CONFLICT", "TTL_CONFLICT", "INVALID_EVIDENCE", "STALE_EPOCH_FENCE",
+})
+MAX_COMMIT_ATTEMPTS = 3
 def _b64(value: bytes) -> str:
     return base64.b64encode(value).decode("ascii")
 
@@ -158,11 +163,35 @@ def build_operation(
     }
 
 
+def _journal_identity(operation: Mapping[str, Any], prefill_ms: int | None,
+                      *, include_prefill: bool = True) -> dict[str, Any]:
+    request = operation["lookup_request"]
+    identity = {
+        "operation_id": operation["operation_id"],
+        "scope_id": operation["scope_id"],
+        "cache_domain_id": operation["cache_domain_id"],
+        "family_root_hash": _b64(operation["family_root_hash"]),
+        "lookup_request_digest": hashlib.sha256(
+            json.dumps(request, sort_keys=True).encode("utf-8")).hexdigest(),
+        "canonical_path_digest": request["path"]["canonicalPathDigest"],
+        "complete_page_evidence_digest": request["path"]["completePageEvidenceDigest"],
+    }
+    if include_prefill:
+        identity["prefill_completed_at_ms"] = prefill_ms
+    return identity
+
+
+def _journal_record_identity(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    identity = record.get("operation_identity")
+    return identity if isinstance(identity, dict) else None
+
+
 class SubprocessCycleStoreClient:
     """Reuse the actual S3 C++ CycleStore_Stub CLI; do not invent brpc bindings."""
 
     def __init__(self, settings: "CycleShadowSettings") -> None:
         self.settings = settings
+        self._commit_calls = 0
         settings.request_dir.mkdir(parents=True, exist_ok=True)
 
     def call(self, operation: str, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -173,9 +202,14 @@ class SubprocessCycleStoreClient:
         # Unique request/response files are audit evidence, not temporary wire
         # files to be silently discarded after a subprocess returns.
         path.write_text(json.dumps(request, sort_keys=True), encoding="utf-8")
+        address = self.settings.address
+        if operation == "commit" and self.settings.replica_addresses:
+            addresses = self.settings.replica_addresses
+            address = addresses[self._commit_calls % len(addresses)]
+            self._commit_calls += 1
         command = [
             str(self.settings.controller_binary), f"--mode={operation}",
-            f"--address={self.settings.address}", f"--request_file={path}",
+            f"--address={address}", f"--request_file={path}",
             f"--rpc_timeout_ms={self.settings.rpc_timeout_ms}",
         ]
         try:
@@ -193,8 +227,14 @@ class SubprocessCycleStoreClient:
         except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
             response = {"transportError": "UNAVAILABLE",
                         "clientError": f"{type(error).__name__}: {error}"}
-        path.with_suffix(".response.json").write_text(
-            json.dumps(response, sort_keys=True), encoding="utf-8")
+        try:
+            path.with_suffix(".response.json").write_text(
+                json.dumps(response, sort_keys=True), encoding="utf-8")
+        except OSError as error:
+            # Audit failure is independent evidence, never a new transport
+            # outcome: the already-received RPC response remains authoritative.
+            response = dict(response)
+            response["auditError"] = f"{type(error).__name__}: {error}"
         return response
 
 
@@ -207,6 +247,8 @@ class CycleShadowSettings:
     rpc_timeout_ms: int = 15000
     required_contributors: frozenset[str] = frozenset({"worker:0"})
     publication_budget_ms: int | None = None
+    retry_backoff_ms: int = 100
+    replica_addresses: tuple[str, ...] = ()
 
     @classmethod
     def from_extra_config(cls, extra: Mapping[str, Any]) -> "CycleShadowSettings | None":
@@ -226,6 +268,14 @@ class CycleShadowSettings:
         capacity = raw.get("queue_capacity", 256)
         timeout = raw.get("rpc_timeout_ms", 15000)
         budget = raw.get("publication_budget_ms")
+        retry_backoff = raw.get("retry_backoff_ms", 100)
+        replicas = raw.get("replica_addresses", [])
+        if (isinstance(retry_backoff, bool) or not isinstance(retry_backoff, int) or
+                retry_backoff <= 0):
+            raise ValueError("cyclestore_shadow.retry_backoff_ms must be positive")
+        if (not isinstance(replicas, list) or
+                any(not isinstance(item, str) or not item for item in replicas)):
+            raise ValueError("cyclestore_shadow.replica_addresses must be strings")
         if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity <= 0:
             raise ValueError("cyclestore_shadow.queue_capacity must be positive")
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
@@ -242,7 +292,8 @@ class CycleShadowSettings:
             address=str(raw["address"]), request_dir=Path(raw["request_dir"]),
             queue_capacity=capacity, rpc_timeout_ms=timeout,
             required_contributors=frozenset(contributors),
-            publication_budget_ms=budget,
+            publication_budget_ms=budget, retry_backoff_ms=retry_backoff,
+            replica_addresses=tuple(replicas),
         )
 
 
@@ -260,8 +311,14 @@ class _Operation:
     physical_stats: dict[str, int] | None = None
     evidence: dict[str, dict[str, Any]] = field(default_factory=dict)
     evidence_ready: bool = False
+    put_completed_tokens: int | None = None
+    committed_complete_pages: int | None = None
+    put_failed_tokens: int = 0
     commit_started: bool = False
     commit_done: bool = False
+    commit_attempts: int = 0
+    retry_due_monotonic: float | None = None
+    pending_state: str = "none"
     commit_response: dict[str, Any] | None = None
     publication: dict[str, Any] | None = None
     reconciles: list[dict[str, Any]] = field(default_factory=list)
@@ -294,11 +351,37 @@ def _authoritative_receipt(response: Mapping[str, Any]) -> Mapping[str, Any] | N
     if response.get("transportError") not in (None, "", "RESULT_UNSPECIFIED"):
         return None
     receipt = response.get("receipt")
-    if (not isinstance(receipt, dict) or
-            receipt.get("outcome") in UNKNOWN_OUTCOMES or
-            not isinstance(receipt.get("outcome"), str)):
+    if not isinstance(receipt, dict):
+        return None
+    outcome = receipt.get("outcome")
+    if outcome not in POSITIVE_OUTCOMES and outcome not in NEGATIVE_OUTCOMES:
+        return None
+    if outcome in POSITIVE_OUTCOMES and receipt.get("logicalCommitApplied") is not True:
+        return None
+    if outcome in NEGATIVE_OUTCOMES and receipt.get("logicalCommitApplied") is not False:
         return None
     return receipt
+
+
+def _allowlisted_final(response: Mapping[str, Any], operation: Mapping[str, Any]):
+    def invalid(reason):
+        return None, reason
+
+    receipt = _authoritative_receipt(response)
+    if receipt is None:
+        return invalid("invalid_commit_envelope")
+    outcome = receipt["outcome"]
+    if outcome in POSITIVE_OUTCOMES:
+        if _integer(receipt.get("acceptedAtMs")) is None:
+            return invalid("invalid_commit_envelope")
+        if (_integer(receipt.get("applyIndex")) is None or
+                receipt.get("lockedTtl") not in ("TTL_5M", "TTL_1H")):
+            return invalid("invalid_commit_envelope")
+    if not isinstance(receipt.get("receiptDigest"), str) or not receipt["receiptDigest"]:
+        return invalid("invalid_commit_envelope")
+    if receipt.get("pathDigest") != operation["lookup_request"]["path"]["canonicalPathDigest"]:
+        return invalid("commit_path_identity_conflict")
+    return receipt, None
 
 
 def validate_publication(envelope: Mapping[str, Any],
@@ -333,6 +416,8 @@ def validate_publication(envelope: Mapping[str, Any],
     if cached is not None:
         if cached < 0 or uncached < 0 or cached > physical["prompt_tokens"]:
             raise ValueError("invalid logical cache token arithmetic")
+        if cached > physical["cached_tokens"]:
+            raise ValueError("logical cached exceeds physical cached")
         if cached + uncached != physical["prompt_tokens"]:
             raise ValueError("logical P != C' + U'")
     for key in ("cache_write_tokens", "effective_ttl_ms"):
@@ -364,6 +449,8 @@ class CycleShadowCoordinator:
         self._orphan_publications: dict[str, dict[str, Any]] = {}
         self._finished: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._finished_attempts: set[str] = set()
+        self._journal_conflicts: set[str] = set()
+        self._replayed_attempts: set[str] = set()
         self._finished_durable_failures: set[str] = set()
         self._journal_errors: set[str] = set()
         self._finished_cache_capacity = max(16, settings.queue_capacity * 2)
@@ -373,9 +460,14 @@ class CycleShadowCoordinator:
             maxsize=settings.queue_capacity)
         self._condition = threading.Condition()
         self._closed = False
+        self._restore_pending_operations()
         self._worker = threading.Thread(target=self._run, name="cyclestore-shadow",
                                         daemon=True)
+        self._publication_worker = threading.Thread(
+            target=self._publication_deadline_loop,
+            name="cyclestore-publication-deadline", daemon=True)
         self._worker.start()
+        self._publication_worker.start()
 
     @property
     def layout_config(self) -> Mapping[str, Any]:
@@ -397,6 +489,29 @@ class CycleShadowCoordinator:
             key = candidate.dedupe_key
             if existing_key is not None and existing_key != key:
                 raise ValueError("one attempt cannot change CycleStore family/operation")
+            finished = self._finished_record_locked(attempt_id)
+            if finished is not None:
+                journal_identity = _journal_identity(
+                    operation,
+                    finished["operation_identity"].get("prefill_completed_at_ms"))
+                if finished["operation_identity"] != journal_identity:
+                    self._journal_conflicts.add(attempt_id)
+                    envelope = self._orphan_envelope(
+                        attempt_id, "journal_operation_identity_conflict")
+                    envelope.update({
+                        "operation_id": operation["operation_id"],
+                        "scope_id": operation["scope_id"],
+                        "cache_domain_id": operation["cache_domain_id"],
+                        "family_root_hash": _b64(operation["family_root_hash"]),
+                        "lookup_projection": {
+                            "canonical_path_digest": operation["lookup_request"]["path"]["canonicalPathDigest"],
+                            "complete_page_evidence_digest": operation["lookup_request"]["path"]["completePageEvidenceDigest"],
+                        },
+                    })
+                    self._orphan_publications[attempt_id] = envelope
+                    return True  # Do not let old evidence or new RPC escape.
+                self._replayed_attempts.add(attempt_id)
+                return True
             op = self._operations.get(key)
             if op is None:
                 op = candidate
@@ -468,12 +583,31 @@ class CycleShadowCoordinator:
 
     def mark_evidence_ready(self, attempt_id: str, contributor: str,
                             complete_pages: int,
-                            physical_evidence_digest: bytes) -> None:
+                            physical_evidence_digest: bytes,
+                            put_completed_tokens: int | None = None,
+                            committed_complete_pages: int | None = None,
+                            put_failed_tokens: int = 0) -> None:
         with self._condition:
             op = self._operation_for_attempt_locked(attempt_id)
+            for name, value in (("put_completed_tokens", put_completed_tokens),
+                                ("committed_complete_pages", committed_complete_pages)):
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError(f"missing/invalid physical {name}")
+            if (put_completed_tokens % op.operation["page_tokens"] or
+                    committed_complete_pages !=
+                    put_completed_tokens // op.operation["page_tokens"] or
+                    committed_complete_pages > complete_pages):
+                raise ValueError("physical completion is not complete-page aligned")
+            if op.physical_stats is not None and put_completed_tokens > op.physical_stats["computed_tokens"]:
+                raise ValueError("physical PUT completion exceeds actual computed tokens")
+            if isinstance(put_failed_tokens, bool) or not isinstance(put_failed_tokens, int) or put_failed_tokens < 0:
+                raise ValueError("invalid physical failed PUT count")
             evidence = {
                 "complete_pages": complete_pages,
                 "physical_evidence_digest": _b64(physical_evidence_digest),
+                "put_completed_tokens": put_completed_tokens,
+                "committed_complete_pages": committed_complete_pages,
+                "put_failed_tokens": put_failed_tokens,
             }
             if contributor in op.evidence:
                 if op.evidence[contributor] == evidence:
@@ -485,7 +619,14 @@ class CycleShadowCoordinator:
                 raise ValueError("Cycle evidence does not cover every candidate page")
             if physical_evidence_digest != op.operation["complete_page_evidence_digest"]:
                 raise ValueError("Cycle evidence digest changed candidate path")
+            if any(existing["put_completed_tokens"] != put_completed_tokens or
+                   existing["committed_complete_pages"] != committed_complete_pages
+                   for existing in op.evidence.values()):
+                raise ValueError("rank/PP evidence disagrees on physical completion")
             op.evidence[contributor] = evidence
+            op.put_completed_tokens = put_completed_tokens
+            op.committed_complete_pages = committed_complete_pages
+            op.put_failed_tokens = put_failed_tokens
             op.evidence_ready = self.settings.required_contributors.issubset(op.evidence)
             self._maybe_commit_locked(op)
             self._condition.notify_all()
@@ -495,6 +636,13 @@ class CycleShadowCoordinator:
                 not op.evidence_ready or op.token is None):
             return
         if op.prefill_completed_at_ms is None or op.physical_stats is None:
+            return
+        if op.put_failed_tokens:
+            self._publish_locked(op, "degraded", "physical_persistence_failure")
+            return
+        if (op.put_completed_tokens is None or
+                op.put_completed_tokens > op.physical_stats["computed_tokens"]):
+            self._publish_locked(op, "degraded", "physical_evidence_conflict")
             return
         payload = op.payload or {}
         issued = _integer(payload.get("issuedAtMs"))
@@ -507,6 +655,118 @@ class CycleShadowCoordinator:
             return
         op.commit_started = True
         self._enqueue_locked("commit", op)
+
+    def _pending_path_for_operation(self, operation: Mapping[str, Any]) -> Path:
+        identity = _journal_identity(operation, None, include_prefill=False)
+        suffix = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
+        return self.settings.request_dir / "pending" / f"{suffix}.json"
+
+    @staticmethod
+    def _operation_for_json(operation: Mapping[str, Any]) -> dict[str, Any]:
+        value = copy.deepcopy(dict(operation))
+        for key in ("family_root_hash", "canonical_path_digest",
+                    "complete_page_evidence_digest"):
+            value[key] = _b64(value[key])
+        return value
+
+    @staticmethod
+    def _operation_from_json(value: Mapping[str, Any]) -> dict[str, Any]:
+        operation = copy.deepcopy(dict(value))
+        for key in ("family_root_hash", "canonical_path_digest",
+                    "complete_page_evidence_digest"):
+            operation[key] = base64.b64decode(operation[key])
+        return operation
+
+    def _persist_pending(self, op: _Operation, state: str) -> None:
+        if not op.commit_started:
+            return
+        op.pending_state = state
+        payload = {
+            "schema_version": 1, "pending_state": state,
+            "operation": self._operation_for_json(op.operation),
+            "operation_identity": _journal_identity(
+                op.operation, op.prefill_completed_at_ms),
+            "attempts": sorted(op.attempts), "lookup_response": op.lookup_response,
+            "token": op.token, "payload": op.payload, "evidence": op.evidence,
+            "physical_stats": op.physical_stats,
+            "put_completed_tokens": op.put_completed_tokens,
+            "committed_complete_pages": op.committed_complete_pages,
+            "put_failed_tokens": op.put_failed_tokens,
+            "commit_attempts": op.commit_attempts,
+        }
+        try:
+            path = self._pending_path_for_operation(op.operation)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+            os.replace(temporary, path)
+        except OSError as error:
+            # Active restart recovery may be unavailable, but never erase a
+            # valid already-received response or turn it into transport failure.
+            op.lookup_response = {**(op.lookup_response or {}),
+                                  "recoveryAuditError": str(error)}
+
+    def _restore_pending_operations(self) -> None:
+        pending_dir = self.settings.request_dir / "pending"
+        if not pending_dir.is_dir():
+            return
+        for path in sorted(pending_dir.glob("*.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                if record.get("pending_state") not in ("pending", "retry_scheduled"):
+                    continue
+                operation = self._operation_from_json(record["operation"])
+                expected = _journal_identity(operation, record["physical_stats"] is not None and
+                                             int(record["operation_identity"]["prefill_completed_at_ms"]))
+                if record.get("operation_identity") != expected:
+                    continue
+                response = record["lookup_response"]
+                payload = response.get("payload") if isinstance(response, dict) else None
+                if (not isinstance(response, dict) or response.get("result") != "OK" or
+                        response.get("transportError") not in (None, "", "RESULT_UNSPECIFIED") or
+                        response.get("shadowOnly") is not True or
+                        response.get("noReplication") is not False or
+                        not isinstance(payload, dict) or
+                        payload.get("requestedTtl") != operation["lookup_request"]["requestedTtl"] or
+                        payload.get("issuedAtMs") != response.get("authoritativeNowMs") or
+                        payload.get("canonicalPathDigest") !=
+                        operation["lookup_request"]["path"]["canonicalPathDigest"] or
+                        payload.get("completePageEvidenceDigest") !=
+                        operation["lookup_request"]["path"]["completePageEvidenceDigest"]):
+                    continue
+                op = _Operation(operation=operation)
+                op.attempts = set(record["attempts"])
+                op.lookup_started = op.lookup_done = True
+                op.lookup_response = response
+                op.token = record["token"]
+                op.payload = record["payload"]
+                op.evidence = record["evidence"]
+                op.evidence_ready = self.settings.required_contributors.issubset(op.evidence)
+                op.physical_stats = record["physical_stats"]
+                op.prefill_completed_at_ms = record["operation_identity"]["prefill_completed_at_ms"]
+                op.put_completed_tokens = record["put_completed_tokens"]
+                op.committed_complete_pages = record["committed_complete_pages"]
+                op.put_failed_tokens = record["put_failed_tokens"]
+                op.commit_started = op.commit_done = True
+                op.commit_attempts = min(int(record["commit_attempts"]), MAX_COMMIT_ATTEMPTS - 1)
+                op.retry_due_monotonic = time.monotonic()
+                op.pending_state = "retry_scheduled"
+                key = op.dedupe_key
+                if key in self._operations:
+                    continue
+                self._operations[key] = op
+                for attempt_id in op.attempts:
+                    self._attempts[attempt_id] = key
+                    finished = self._finished_record_locked(attempt_id)
+                    if finished is not None:
+                        if finished.get("operation_identity") != expected:
+                            self._journal_errors.add(attempt_id)
+                            continue
+                        op.publication = copy.deepcopy(finished["publication"])
+                        op.reconciles = copy.deepcopy(finished["reconcile"]["reconciles"])
+                        op.late_applied = finished["reconcile"]["late_applied"]
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
 
     def _publication_path(self, attempt_id: str) -> Path:
         # Request ids never become paths; a stable digest avoids traversal and
@@ -541,6 +801,26 @@ class CycleShadowCoordinator:
                     record.get("attempt_id") != attempt_id or
                     not isinstance(record.get("reconcile"), dict)):
                 raise ValueError("durable shadow publication identity mismatch")
+            identity = record["operation_identity"]
+            request = record["lookup_request"]
+            encoded_request = json.dumps(request, sort_keys=True).encode("utf-8")
+            if (identity.get("lookup_request_digest") !=
+                    hashlib.sha256(encoded_request).hexdigest()):
+                raise ValueError("journal operation request digest mismatch")
+            if (publication.get("operation_id") != identity.get("operation_id") or
+                    publication.get("scope_id") != identity.get("scope_id") or
+                    publication.get("cache_domain_id") != identity.get("cache_domain_id") or
+                    publication.get("family_root_hash") != identity.get("family_root_hash") or
+                    publication.get("prefill_completed_at_ms") !=
+                    identity.get("prefill_completed_at_ms")):
+                raise ValueError("journal publication identity mismatch")
+            projection = publication.get("lookup_projection")
+            if (projection is not None and
+                    (projection.get("canonical_path_digest") !=
+                     identity.get("canonical_path_digest") or
+                     projection.get("complete_page_evidence_digest") !=
+                     identity.get("complete_page_evidence_digest"))):
+                raise ValueError("journal candidate evidence identity mismatch")
             physical = publication.get("physical")
             if isinstance(physical, dict) and all(
                     physical.get(key) is not None for key in
@@ -554,10 +834,20 @@ class CycleShadowCoordinator:
             self._journal_errors.add(attempt_id)
             return None
 
-    def _write_finished_record_locked(self, attempt_id: str,
-                                      publication: dict[str, Any],
-                                      reconcile: dict[str, Any]) -> None:
+    def _write_finished_record_locked(
+        self, attempt_id: str, publication: dict[str, Any],
+        reconcile: dict[str, Any], operation_identity: dict[str, Any] | None = None,
+        lookup_request: dict[str, Any] | None = None,
+    ) -> None:
+        if operation_identity is None or lookup_request is None:
+            existing = self._finished_record_locked(attempt_id)
+            if existing is None:
+                raise ValueError("finished publication lacks immutable operation identity")
+            operation_identity = existing["operation_identity"]
+            lookup_request = existing["lookup_request"]
         record = {"schema_version": 1, "attempt_id": attempt_id,
+                  "operation_identity": copy.deepcopy(operation_identity),
+                  "lookup_request": copy.deepcopy(lookup_request),
                   "publication": copy.deepcopy(publication),
                   "reconcile": copy.deepcopy(reconcile)}
         path = self._publication_path(attempt_id)
@@ -576,10 +866,36 @@ class CycleShadowCoordinator:
     def _finish_attempt_locked(
         self, attempt_id: str, publication: dict[str, Any],
         reconcile: dict[str, Any] | None = None,
+        operation: dict[str, Any] | None = None,
     ) -> None:
+        if operation is not None:
+            identity = _journal_identity(operation, publication["prefill_completed_at_ms"])
+            lookup_request = operation["lookup_request"]
+        else:
+            projection = publication.get("lookup_projection") or {}
+            lookup_request = {
+                "adapterOnly": True,
+                "operationId": publication["operation_id"],
+                "attemptId": attempt_id,
+            }
+            identity = {
+                "operation_id": publication["operation_id"],
+                "scope_id": publication.get("scope_id"),
+                "cache_domain_id": publication.get("cache_domain_id"),
+                "family_root_hash": publication.get("family_root_hash"),
+                "lookup_request_digest": hashlib.sha256(
+                    json.dumps(lookup_request, sort_keys=True).encode("utf-8")).hexdigest(),
+                "canonical_path_digest": projection.get("canonical_path_digest"),
+                "complete_page_evidence_digest": projection.get("complete_page_evidence_digest"),
+                "prefill_completed_at_ms": publication.get("prefill_completed_at_ms"),
+            }
         existing = self._finished_record_locked(attempt_id)
+        if existing is not None and existing["operation_identity"] != identity:
+            self._journal_errors.add(attempt_id)
+            return
         if existing is not None and existing["publication"] != publication:
-            raise ValueError("one attempt cannot republish a different shadow result")
+            self._journal_errors.add(attempt_id)
+            return
         reconcile = (existing["reconcile"] if existing is not None else
                      copy.deepcopy(reconcile) if reconcile is not None else
                      {"late_applied": False, "reconciles": []})
@@ -587,10 +903,12 @@ class CycleShadowCoordinator:
             self._finished_durable_failures.add(attempt_id)
             self._cache_finished_locked(attempt_id, {
                 "schema_version": 1, "attempt_id": attempt_id,
+                "operation_identity": identity, "lookup_request": lookup_request,
                 "publication": publication, "reconcile": reconcile,
             })
         else:
-            self._write_finished_record_locked(attempt_id, publication, reconcile)
+            self._write_finished_record_locked(
+                attempt_id, publication, reconcile, identity, lookup_request)
         self._finished_attempts.add(attempt_id)
         self._orphan_publications.pop(attempt_id, None)
 
@@ -602,27 +920,53 @@ class CycleShadowCoordinator:
                 continue
             if op.attempts.intersection(self._journal_errors):
                 continue
-            if not op.lookup_done or (op.commit_started and not op.commit_done):
+            if (not op.lookup_done or
+                    (op.commit_started and
+                     (not op.commit_done or op.retry_due_monotonic is not None))):
                 continue
             for attempt_id in op.attempts:
                 self._attempts.pop(attempt_id, None)
                 self._finished_attempts.discard(attempt_id)
             del self._operations[key]
 
+    def consumer_reference(self, attempt_id: str) -> dict[str, Any]:
+        """Consumer output is explicitly not an independent publication."""
+        with self._condition:
+            op = self._operations.get(self._attempts.get(attempt_id))
+            return {
+                "schema_version": 1, "operation_id": (
+                    op.operation["operation_id"] if op is not None else None),
+                "attempt_id": attempt_id,
+                "role": "kv_consumer", "publication_emitted": False,
+                "publication_authority": "producer",
+                "producer_publication_transported": False,
+                "shadow_only": True,
+            }
+
     def request_finished(self, attempt_id: str) -> dict[str, Any]:
         """Read/freeze publication only; never substitutes for prefill completion."""
         with self._condition:
+            if attempt_id in self._journal_conflicts:
+                return copy.deepcopy(self._orphan_publications[attempt_id])
             finished = self._finished_record_locked(attempt_id)
+            op = self._operations.get(self._attempts.get(attempt_id))
+            if op is not None and finished is not None:
+                expected_identity = _journal_identity(
+                    op.operation, op.prefill_completed_at_ms)
+                if finished["operation_identity"] != expected_identity:
+                    self._journal_conflicts.add(attempt_id)
+                    return copy.deepcopy(self._orphan_publications.setdefault(
+                        attempt_id, self._orphan_envelope(
+                            attempt_id, "journal_prefill_identity_conflict")))
             if finished is not None:
                 return copy.deepcopy(finished["publication"])
-            op = self._operations.get(self._attempts.get(attempt_id))
             if op is None:
                 publication = self._orphan_publications.setdefault(
                     attempt_id, self._orphan_envelope(attempt_id, "operation_not_admitted"))
             else:
                 if op.publication is None:
                     response = op.commit_response or {}
-                    receipt = _authoritative_receipt(response)
+                    receipt = _allowlisted_final(response, op.operation)[0]
                     if receipt and receipt.get("outcome") in POSITIVE_OUTCOMES:
                         self._publish_locked(op, "shadow_success", "replicated_receipt")
                     elif response.get("receipt") is not None:
@@ -638,7 +982,8 @@ class CycleShadowCoordinator:
             self._finish_attempt_locked(
                 attempt_id, publication,
                 {"late_applied": op.late_applied,
-                 "reconciles": copy.deepcopy(op.reconciles)} if op is not None else None)
+                 "reconciles": copy.deepcopy(op.reconciles)} if op is not None else None,
+                op.operation if op is not None else None)
             self._reclaim_quiescent_locked()
             return copy.deepcopy(publication)
 
@@ -658,11 +1003,32 @@ class CycleShadowCoordinator:
         with self._condition:
             while time.monotonic() < deadline:
                 if all((op.lookup_done or op.publication is not None) and
-                       (not op.commit_started or op.commit_done)
+                       (not op.commit_started or
+                        (op.commit_done and op.retry_due_monotonic is None))
                        for op in self._operations.values()):
                     return True
                 self._condition.wait(deadline - time.monotonic())
         return False
+
+    def _publication_deadline_loop(self) -> None:
+        budget_ms = self.settings.publication_budget_ms
+        if budget_ms is None:
+            return
+        with self._condition:
+            while not self._closed:
+                now = time.monotonic()
+                deadlines = []
+                for op in self._operations.values():
+                    if op.publication is not None:
+                        continue
+                    deadline = op.admission_started_monotonic + budget_ms / 1000
+                    if deadline <= now:
+                        self._publish_locked(op, "degraded", "publication_budget_exceeded")
+                    else:
+                        deadlines.append(deadline)
+                self._condition.notify_all()
+                next_deadline = min(deadlines, default=now + 0.05)
+                self._condition.wait(timeout=max(0.001, min(0.05, next_deadline - now)))
 
     def _operation_for_attempt_locked(self, attempt_id: str) -> _Operation:
         key = self._attempts.get(attempt_id)
@@ -679,9 +1045,35 @@ class CycleShadowCoordinator:
             op.commit_done = op.commit_started
             self._publish_locked(op, "degraded", "queue_full")
 
+    def _schedule_retry_locked(self, op: _Operation) -> None:
+        if self._closed or op.commit_attempts >= MAX_COMMIT_ATTEMPTS:
+            op.retry_due_monotonic = None
+            self._persist_pending(op, "closed" if self._closed
+                                  else "transport_unknown_exhausted")
+            return
+        delay = self.settings.retry_backoff_ms * (2 ** max(0, op.commit_attempts - 1)) / 1000
+        op.retry_due_monotonic = time.monotonic() + delay
+        self._persist_pending(op, "retry_scheduled")
+        self._condition.notify_all()
+
     def _run(self) -> None:
         while True:
-            item = self._queue.get()
+            try:
+                item = self._queue.get(timeout=0.025)
+            except queue.Empty:
+                with self._condition:
+                    if self._closed:
+                        continue
+                    now = time.monotonic()
+                    for key, op in list(self._operations.items()):
+                        if (op.retry_due_monotonic is not None and
+                                op.retry_due_monotonic <= now):
+                            try:
+                                self._queue.put_nowait(("commit_retry", key))
+                                op.retry_due_monotonic = None
+                            except queue.Full:
+                                op.retry_due_monotonic = now + 0.01
+                continue
             try:
                 if item is None:
                     return
@@ -694,7 +1086,12 @@ class CycleShadowCoordinator:
                         "token": op.token, "path": op.operation["lookup_request"]["path"],
                         "prefillCompletedAtMs": str(op.prefill_completed_at_ms),
                     })
-                response = self.client.call(kind, copy.deepcopy(request))
+                    if kind != "lookup":
+                        op.commit_attempts += 1
+                        op.commit_done = False
+                        self._persist_pending(op, "retry_scheduled")
+                response = self.client.call(
+                    "lookup" if kind == "lookup" else "commit", copy.deepcopy(request))
                 with self._condition:
                     op = self._operations[key]
                     if kind == "lookup":
@@ -702,18 +1099,19 @@ class CycleShadowCoordinator:
                     else:
                         self._store_commit_locked(op, response)
                     self._condition.notify_all()
-            except Exception as error:  # transport/fake failure is shadow-unknown
+            except Exception as error:
                 with self._condition:
                     if item is not None:
                         kind, key = item
-                        op = self._operations[key]
-                        if kind == "lookup":
-                            self._store_lookup_locked(op, {"result": "UNAVAILABLE",
-                                                           "clientError": str(error)})
-                        else:
-                            self._store_commit_locked(op, {"transportError": "UNAVAILABLE",
-                                                           "clientError": str(error)})
-                        self._condition.notify_all()
+                        op = self._operations.get(key)
+                        if op is not None:
+                            if kind == "lookup":
+                                self._store_lookup_locked(op, {"result": "UNAVAILABLE",
+                                                               "clientError": str(error)})
+                            else:
+                                self._store_commit_locked(op, {"transportError": "UNAVAILABLE",
+                                                               "clientError": str(error)})
+                            self._condition.notify_all()
             finally:
                 self._queue.task_done()
 
@@ -754,7 +1152,7 @@ class CycleShadowCoordinator:
         op.commit_done = True
         op.commit_response = copy.deepcopy(response)
         raw_receipt = response.get("receipt")
-        receipt = _authoritative_receipt(response)
+        receipt = _allowlisted_final(response, op.operation)[0]
         if op.publication is not None and raw_receipt is not None:
             logical_applied = bool(receipt and receipt.get("logicalCommitApplied"))
             op.late_applied = logical_applied
@@ -780,6 +1178,13 @@ class CycleShadowCoordinator:
             self._publish_locked(op, "degraded", str(receipt.get("outcome")))
         # Transport-unavailable deliberately remains unpublished/unknown until
         # request_finished or another explicit first-publication point.
+        if raw_receipt is None and response.get("transportError") in (
+                "UNAVAILABLE", "CLOCK_UNAVAILABLE"):
+            self._schedule_retry_locked(op)
+        else:
+            op.retry_due_monotonic = None
+            self._persist_pending(op, "final_receipt" if receipt is not None
+                                  else "invalid_commit_envelope")
         self._reclaim_quiescent_locked()
 
     def _orphan_envelope(self, attempt_id: str, reason: str) -> dict[str, Any]:
@@ -805,16 +1210,15 @@ class CycleShadowCoordinator:
         payload = op.payload or {}
         response = op.commit_response or {}
         receipt = response.get("receipt") or {}
-        authoritative_receipt = _authoritative_receipt(response) if response else None
+        authoritative_receipt = (_allowlisted_final(response, operation)[0]
+                                 if response else None)
         physical = copy.deepcopy(op.physical_stats) if op.physical_stats is not None else {
             "prompt_tokens": None, "cached_tokens": None, "computed_tokens": None,
         }
         physical.update({
-            "write_tokens": (op.operation["complete_pages"] * op.operation["page_tokens"]
-                             if op.evidence_ready else None),
+            "write_tokens": op.put_completed_tokens,
             "complete_pages": op.operation["complete_pages"],
-            "committed_complete_pages": (op.operation["complete_pages"]
-                                         if op.evidence_ready else None),
+            "committed_complete_pages": op.committed_complete_pages,
         })
         alive_depth = _integer(payload.get("aliveDepth"))
         cached = (min(physical["prompt_tokens"], (alive_depth + 1) * op.operation["page_tokens"])
@@ -889,6 +1293,15 @@ class CycleShadowCoordinator:
             "no_replication": (op.commit_response if op.commit_response is not None
                                else op.lookup_response or {}).get("noReplication"),
         }
+        if (cached is not None and physical["cached_tokens"] is not None and
+                cached > physical["cached_tokens"]):
+            # Never hide an impossible logical prefix behind min(C', C).
+            if success:
+                envelope["result"] = "degraded"
+                envelope["reason"] = "logical_cached_exceeds_physical"
+            envelope["cycle_state"] = "physical_evidence_conflict"
+            for key in ("cached_tokens", "uncached_tokens", "cache_write_tokens"):
+                envelope["shadow_usage"][key] = None
         # Before core stats exist, the envelope is explicitly partial and does
         # not pass the arithmetic gate; it is still truthful degraded metadata.
         if all(physical.get(key) is not None
@@ -905,11 +1318,15 @@ class CycleShadowCoordinator:
             if self._closed:
                 return
             self._closed = True
+            for op in self._operations.values():
+                if op.commit_started:
+                    self._persist_pending(op, "closed")
             self._condition.notify_all()
         # Do not leave a daemon worker unsignalled when capacity is exhausted.
         # _run skips queued work after _closed; one owned CLI call is bounded by
         # rpc_timeout_ms plus the client's two-second subprocess allowance.
         self._queue.put(None)
         self._worker.join(timeout=self.settings.rpc_timeout_ms / 1000 + 4)
-        if self._worker.is_alive():
+        self._publication_worker.join(timeout=1.0)
+        if self._worker.is_alive() or self._publication_worker.is_alive():
             raise RuntimeError("CycleStore shadow executor exceeded RPC shutdown bound")

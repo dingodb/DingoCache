@@ -191,6 +191,25 @@ not replace either term. Production prefill notification requires the companion
 `cyclestore/s4-vllm-hook` patch against the explicitly selected vLLM baseline;
 unpatched upstream vLLM does not already provide this event.
 
+MultiConnector forwards the finalized prefill event to every child, including
+non-preferred dfkv children whose physical hit requires no LOAD or SAVE.
+`physical.write_tokens` and `committed_complete_pages` come from terminal
+physical completion evidence, never `candidate_pages * page_size`; a full
+physical hit with zero SAVE writes zero tokens. Logical cached must not exceed
+physical cached, and positive FINAL receipts require logicalCommitApplied plus
+an allowlisted outcome, aligned path identity, digest, apply and accepted data.
+
+Finished journals bind scope/domain/root, the complete lookup request digest,
+canonical/full-page evidence digests, original prefill and immutable publication.
+A reused attempt id with another operation is rejected before any new RPC. Commit
+transport loss replays exactly the original token/path/prefill for at most three
+attempts; pending retry evidence can be recovered by a fresh coordinator, while
+close never reopens it. Response audit-write errors are separate degradation
+markers and cannot erase a received response. A monotonic worker enforces the
+publication deadline without another admission poll. PD consumers emit only a
+reference with `publication_emitted=false`; this does not claim producer envelope
+transport or Msh streaming support.
+
 The current client always sends complete `PathEvidence` for server validation;
 it does not claim `EvidenceCapability` reuse, invented digest-cache verification,
 or capability-client support. Full-evidence remains its required fallback path.
