@@ -75,6 +75,10 @@ std::uint32_t Crc32(const std::uint8_t* data, std::size_t size);
 JournalReadResult ReadJournal(const std::string& path);
 bool AppendJournalEntry(const std::string& path, const JournalEntry& entry,
                         JournalIssue* issue);
+// Unit-test fault injection for the file and parent-directory fsync calls.
+// Production callers use AppendJournalEntry and the real fsync syscall.
+bool AppendJournalEntryForTesting(const std::string& path, const JournalEntry& entry,
+                                  JournalIssue* issue, int (*fsync_fn)(int fd));
 
 // Replay applies each entry as one all-or-nothing batch. Identical duplicate
 // entries are idempotent; conflicting indexes, holes, and batch conflicts fail.
