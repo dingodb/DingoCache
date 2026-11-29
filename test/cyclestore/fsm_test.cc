@@ -10,6 +10,11 @@ namespace dfkv::cyclestore {
 namespace {
 namespace fs = std::filesystem;
 
+bool StoreOk(const StoreStatus& status) {
+  if (!status.ok()) std::printf("STORE ERROR: %s: %s\n", StoreErrorName(status.error), status.detail.c_str());
+  return status.ok();
+}
+
 struct TempDirectory {
   TempDirectory() {
     path = fs::current_path() / ("dfkv-cyclestore-s2-fsm-" + std::to_string(::getpid()));
@@ -35,6 +40,7 @@ PathEvidenceRecord Path(const std::vector<std::string>& labels) {
 struct Fixture {
   Fixture() { Restart(true); }
   void Restart(bool initialize = false) {
+    fault_store = nullptr;
     machine.reset();
     OpenStoreOptions options;
     options.path = (temp.path / "db").string();
@@ -44,6 +50,7 @@ struct Fixture {
     if (!store_status.ok()) std::printf("OPEN STORE: %s: %s\n", StoreErrorName(store_status.error), store_status.detail.c_str());
     if (!test::suite.Check(store_status.ok(), "open FSM store", __FILE__, __LINE__)) return;
     FsmConfig config;
+    Store* const fault_target = store.get();
     std::unique_ptr<CycleStateMachine> opened;
     const StoreStatus fsm_status = CycleStateMachine::Open(std::move(store), config, &opened);
     if (!fsm_status.ok()) {
@@ -51,21 +58,27 @@ struct Fixture {
       std::fflush(stdout);
     }
     if (!test::suite.Check(fsm_status.ok(), "open FSM", __FILE__, __LINE__)) return;
+    fault_store = opened ? fault_target : nullptr;
     machine = std::move(opened);
+    if (machine) next_index = machine->MetaForTest().last_applied_index + 1;
   }
   LookupResult Lookup(const std::string& operation, const PathEvidenceRecord& path,
-                      std::int64_t now, TtlClass ttl = TtlClass::k5m) {
+                      std::int64_t now, TtlClass ttl = TtlClass::k5m,
+                      const FamilyKey& family = TestFamily()) {
     LookupCommand command;
-    command.family = TestFamily();
+    command.family = family;
     command.operation_id = operation;
     command.path = path;
     command.requested_ttl = ttl;
-    command.apply_index = next_index++;
+    command.apply_index = next_index;
     command.term = 7;
     command.issued_at_ms = now;
     LookupResult result = machine->IssueLookup(command);
     if (result.result == FsmResult::kUnavailable || result.result == FsmResult::kClockUnavailable)
       std::printf("LOOKUP %s: %s (%s)\n", operation.c_str(), FsmResultName(result.result), result.detail.c_str());
+    if (result.result == FsmResult::kOk)
+      CHECK(machine->MetaForTest().last_applied_index == command.apply_index);
+    next_index = machine->MetaForTest().last_applied_index + 1;
     return result;
   }
   LookupResult Read(const std::string& operation, const PathEvidenceRecord& path,
@@ -86,28 +99,35 @@ struct Fixture {
     command.canonical_lookup_token = EncodeLookupToken(token);
     command.path = path;
     command.prefill_completed_at_ms = prefill;
-    command.apply_index = next_index++;
+    command.apply_index = next_index;
     command.term = 7;
     command.accepted_at_ms = accepted;
     CommitResult result = machine->ApplyCommit(command);
     if (result.result == FsmResult::kUnavailable || result.result == FsmResult::kClockUnavailable)
       std::printf("COMMIT %s: %s (%s)\n", token.operation_id.c_str(), FsmResultName(result.result), result.detail.c_str());
+    if (result.result != FsmResult::kClockUnavailable && result.result != FsmResult::kUnavailable)
+      CHECK(machine->MetaForTest().last_applied_index == command.apply_index);
+    next_index = machine->MetaForTest().last_applied_index + 1;
     return result;
   }
   FsmResult Collect(std::int64_t now, bool drop = false) {
     GcCommand command;
     command.family = TestFamily();
     command.drop_fence = drop;
-    command.apply_index = next_index++;
+    command.apply_index = next_index;
     command.term = 7;
     command.now_ms = now;
     const FsmResult result = machine->Collect(command);
     if (result == FsmResult::kUnavailable)
       std::printf("COLLECT: %s\n", machine->LastErrorForTest().c_str());
+    if (result != FsmResult::kClockUnavailable)
+      CHECK(machine->MetaForTest().last_applied_index == command.apply_index);
+    next_index = machine->MetaForTest().last_applied_index + 1;
     return result;
   }
   TempDirectory temp;
   std::unique_ptr<CycleStateMachine> machine;
+  Store* fault_store = nullptr;  // Non-owning; machine owns the Store.
   std::uint64_t next_index = 1;
 };
 
@@ -208,6 +228,399 @@ void TestDeadlinesNegativeReceiptAndMutationFence() {
   CHECK(original.receipt.apply_index == 2);
 }
 
+void TestIllegalPrefillProducesStableFinal() {
+  Fixture fixture;
+  const auto path = Path({"root", "a"});
+  const auto lookup = fixture.Lookup("invalid-prefill", path, 0);
+  REQUIRE(lookup.result == FsmResult::kOk);
+  const auto invalid = fixture.Commit(lookup.token, path, 1, 0);
+  CHECK(invalid.result == FsmResult::kInvalidEvidence);
+  CHECK(invalid.receipt.logical_commit_applied == false);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 2);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).fence.receipt_barrier_highwater_ms == 300000);
+  const auto corrected = fixture.Commit(lookup.token, path, 0, 0);
+  CHECK(corrected.result == FsmResult::kOperationIdConflict);
+  CHECK(corrected.receipt.logical_commit_applied == false);
+  const auto checkpoint_path = fixture.temp.path / "invalid-prefill-checkpoint";
+  CheckpointInfo checkpoint;
+  REQUIRE(StoreOk(fixture.machine->CheckpointForTest(checkpoint_path.string(), &checkpoint)));
+  fixture.Restart();
+  const auto after_restart = fixture.Commit(lookup.token, path, 0, 0);
+  CHECK(after_restart.result == FsmResult::kOperationIdConflict);
+  bool found = false;
+  const auto terminal = fixture.machine->ReceiptForTest(TestFamily(), "invalid-prefill", &found);
+  REQUIRE(found);
+  CHECK(terminal.logical_commit_applied == false);
+  OpenStoreOptions options;
+  options.path = checkpoint_path.string();
+  std::unique_ptr<Store> store;
+  REQUIRE(StoreOk(Store::Open(options, &store)));
+  std::unique_ptr<CycleStateMachine> snapshot;
+  REQUIRE(StoreOk(CycleStateMachine::Open(std::move(store), FsmConfig{}, &snapshot)));
+  bool snapshot_found = false;
+  const auto snapshot_terminal = snapshot->ReceiptForTest(TestFamily(), "invalid-prefill", &snapshot_found);
+  REQUIRE(snapshot_found);
+  CHECK(snapshot_terminal.receipt_digest == terminal.receipt_digest);
+}
+
+void TestSameHashDifferentParentNeverBorrowsCoverage() {
+  Fixture fixture;
+  const auto ax = Path({"root", "a", "x"});
+  const auto b = Path({"root", "b"});
+  const auto bx = Path({"root", "b", "x"});
+  const auto initial = fixture.Lookup("ax", ax, 0);
+  REQUIRE(fixture.Commit(initial.token, ax, 0, 0).result == FsmResult::kRootCycleCreated);
+  const auto branch = fixture.Lookup("b", b, 1);
+  REQUIRE(fixture.Commit(branch.token, b, 1, 1).result == FsmResult::kPathCoverageCreated);
+  const auto expected_family_id = ComputeFamilyId(TestFamily());
+  REQUIRE(expected_family_id && *expected_family_id != Digest{});
+  std::vector<StoredRecord> records;
+  REQUIRE(StoreOk(fixture.fault_store->ScanRecords(RecordKind::kNode, &records)));
+  CHECK(records.size() == 4);
+  for (const auto& stored : records) {
+    NodeRecord record;
+    NodeRecordKey key;
+    std::string error;
+    REQUIRE(DecodeNodeRecordKey(stored.key, &key, &error));
+    REQUIRE(DecodeNodeRecord(stored.value, &record, &error));
+    CHECK(EncodeFamilyKey(key.family) == EncodeFamilyKey(TestFamily()));
+    CHECK(record.family_id == *expected_family_id);
+  }
+  REQUIRE(StoreOk(fixture.fault_store->ScanRecords(RecordKind::kNodeUniqueIndex, &records)));
+  CHECK(records.size() == 4);
+  for (const auto& stored : records) {
+    NodeUniqueIndex record;
+    std::string error;
+    REQUIRE(DecodeNodeUniqueIndex(stored.value, &record, &error));
+    CHECK(record.family_id == *expected_family_id);
+  }
+  const auto wrong_lineage = fixture.Lookup("bx", bx, 2);
+  CHECK(wrong_lineage.result == FsmResult::kEvidenceConflict);
+  CHECK(!wrong_lineage.has_token);
+  CHECK(wrong_lineage.alive_depth == -1);
+  const auto by = fixture.Lookup("by", Path({"root", "b", "y"}), 2);
+  REQUIRE(by.result == FsmResult::kOk);
+  CHECK(by.alive_depth == 1);
+  fixture.Restart();
+  const auto recovered_lineage = fixture.Lookup("bx-after-restart", bx, 3);
+  CHECK(recovered_lineage.result == FsmResult::kEvidenceConflict);
+  CHECK(!recovered_lineage.has_token);
+  CHECK(fixture.machine->ValidateInvariantsForTest());
+}
+
+void TestUnknownFamilyFinalRestartAndTokenState() {
+  Fixture fixture;
+  const auto a = Path({"root", "a"});
+  const auto lookup = fixture.Lookup("model", a, 0);
+  LookupToken stale = lookup.token;
+  stale.operation_id = "unknown-family";
+  stale.family.scope_id = "different-scope";
+  const auto negative = fixture.Commit(stale, a, 0, 0);
+  CHECK(negative.result == FsmResult::kStaleLookupToken);
+  const auto read = fixture.Lookup("unknown-family", a, 1, TtlClass::k5m, stale.family);
+  CHECK(!read.has_token);
+  CHECK(read.result != FsmResult::kOk);
+  CHECK(fixture.machine->ProjectionForTest(stale.family).present);
+  CHECK(fixture.machine->ProjectionForTest(stale.family).operations.size() == 1);
+  CHECK(fixture.machine->ProjectionForTest(stale.family).leases.empty());
+  CHECK(fixture.machine->ProjectionForTest(stale.family).fence.current_root_generation == 0);
+  fixture.Restart();
+  CHECK(fixture.machine->ValidateInvariantsForTest());
+  CHECK(fixture.machine->ProjectionForTest(stale.family).operations.size() == 1);
+  const auto replay = fixture.Lookup("unknown-family", a, 2, TtlClass::k5m, stale.family);
+  CHECK(!replay.has_token);
+  CHECK(fixture.machine->ProjectionForTest(stale.family).leases.empty());
+  const auto checkpoint_path = fixture.temp.path / "unknown-family-checkpoint";
+  CheckpointInfo checkpoint;
+  REQUIRE(StoreOk(fixture.machine->CheckpointForTest(checkpoint_path.string(), &checkpoint)));
+  OpenStoreOptions options;
+  options.path = checkpoint_path.string();
+  std::unique_ptr<Store> store;
+  REQUIRE(StoreOk(Store::Open(options, &store)));
+  std::unique_ptr<CycleStateMachine> snapshot;
+  REQUIRE(StoreOk(CycleStateMachine::Open(std::move(store), FsmConfig{}, &snapshot)));
+  CHECK(snapshot->ProjectionForTest(stale.family).fence.current_root_generation == 0);
+  CommitCommand command;
+  command.canonical_lookup_token = EncodeLookupToken(stale);
+  command.path = a;
+  command.prefill_completed_at_ms = 0;
+  command.accepted_at_ms = 0;
+  command.apply_index = snapshot->MetaForTest().last_applied_index + 1;
+  command.term = 7;
+  const CommitResult snapshot_replay = snapshot->ApplyCommit(command);
+  CHECK(snapshot_replay.result == FsmResult::kStaleLookupToken);
+  CHECK(snapshot_replay.receipt_replayed);
+  CHECK(snapshot->ProjectionForTest(stale.family).leases.empty());
+  CHECK(snapshot->ProjectionForTest(stale.family).nodes.size() == 1);  // conceptual root only
+}
+
+void TestReceiptBarrierExactProgressionAndRecovery() {
+  constexpr std::int64_t t0 = 100000;
+  Fixture fixture;
+  const auto a = Path({"root", "a"});
+  const auto initial = fixture.Lookup("barrier-positive", a, t0);
+  REQUIRE(initial.result == FsmResult::kOk);
+  REQUIRE(fixture.Commit(initial.token, a, t0, t0).result == FsmResult::kRootCycleCreated);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).fence.receipt_barrier_highwater_ms ==
+        t0 + 300000);
+
+  const auto negative = fixture.Lookup("barrier-negative", a, t0 + 250001);
+  REQUIRE(negative.result == FsmResult::kOk);
+  REQUIRE(fixture.Commit(negative.token, a, t0 + 320002, t0 + 320001).result ==
+          FsmResult::kInvalidEvidence);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).fence.receipt_barrier_highwater_ms ==
+        t0 + 620001);
+
+  const auto next = fixture.Lookup("barrier-next-positive", a, t0 + 401000);
+  REQUIRE(next.result == FsmResult::kOk);
+  REQUIRE(fixture.Commit(next.token, a, t0 + 402000, t0 + 402000).result ==
+          FsmResult::kRootCycleCreated);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).fence.receipt_barrier_highwater_ms ==
+        t0 + 702000);
+  fixture.Restart();
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).fence.receipt_barrier_highwater_ms ==
+        t0 + 702000);
+  const auto checkpoint_path = fixture.temp.path / "receipt-barrier-checkpoint";
+  CheckpointInfo checkpoint;
+  REQUIRE(StoreOk(fixture.machine->CheckpointForTest(checkpoint_path.string(), &checkpoint)));
+  OpenStoreOptions options;
+  options.path = checkpoint_path.string();
+  std::unique_ptr<Store> store;
+  REQUIRE(StoreOk(Store::Open(options, &store)));
+  std::unique_ptr<CycleStateMachine> snapshot;
+  REQUIRE(StoreOk(CycleStateMachine::Open(std::move(store), FsmConfig{}, &snapshot)));
+  CHECK(snapshot->ProjectionForTest(TestFamily()).fence.receipt_barrier_highwater_ms ==
+        t0 + 702000);
+}
+
+void TestStoreAndDerivedFaultRecovery() {
+  Fixture fixture;
+  const auto a = Path({"root", "a"});
+  const auto extended = Path({"root", "a", "a2"});
+  const auto initial = fixture.Lookup("write-fault", a, 0);
+  REQUIRE(initial.result == FsmResult::kOk);
+  fixture.fault_store->InjectFailureForTest(StoreFault::kWrite);
+  const CommitResult write_failed = fixture.Commit(initial.token, a, 0, 0);
+  CHECK(write_failed.result == FsmResult::kUnavailable);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 1);
+  bool found = false;
+  fixture.machine->ReceiptForTest(TestFamily(), "write-fault", &found);
+  CHECK(!found);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).leases.empty());
+  const CommitResult committed = fixture.Commit(initial.token, a, 0, 0);
+  REQUIRE(committed.result == FsmResult::kRootCycleCreated);
+  CHECK(committed.receipt.apply_index == 2);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).fence.receipt_barrier_highwater_ms == 300000);
+
+  const auto extension = fixture.Lookup("derive-link", extended, 1);
+  REQUIRE(extension.result == FsmResult::kOk);
+  fixture.fault_store->InjectFailureForTest(StoreFault::kDeriveLink);
+  const CommitResult link_failed = fixture.Commit(extension.token, extended, 1, 1);
+  CHECK(link_failed.result == FsmResult::kUnavailable);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 4);
+  CHECK(fixture.machine->LastErrorForTest().find("derived Link") != std::string::npos);
+  CHECK(fixture.Lookup("blocked-before-recovery", extended, 2).result == FsmResult::kUnavailable);
+  CHECK(fixture.Commit(extension.token, extended, 1, 1).result == FsmResult::kUnavailable);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 4);
+  fixture.Restart();
+  const CommitReceiptRecord durable_link = fixture.machine->ReceiptForTest(
+      TestFamily(), "derive-link", &found);
+  REQUIRE(found);
+  CHECK(durable_link.logical_commit_applied);
+  CHECK(durable_link.apply_index == 4);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).nodes.size() == 3);
+  CHECK(fixture.machine->ValidateInvariantsForTest());
+  const CommitResult link_replay = fixture.Commit(extension.token, extended, 1, 1);
+  CHECK(link_replay.receipt_replayed);
+  CHECK(link_replay.receipt.receipt_digest == durable_link.receipt_digest);
+
+  fixture.fault_store->InjectFailureForTest(StoreFault::kDerivePrune);
+  CHECK(fixture.Collect(1000000) == FsmResult::kUnavailable);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 6);
+  CHECK(fixture.machine->LastErrorForTest().find("derived PruneLeaf") != std::string::npos);
+  fixture.Restart();
+  CHECK(fixture.machine->ValidateInvariantsForTest());
+  const auto fresh = fixture.Lookup("fresh-after-derived-fault", extended, 1000000);
+  REQUIRE(fresh.result == FsmResult::kOk);
+  const CommitResult fresh_commit = fixture.Commit(fresh.token, extended, 1000000, 1000000);
+  REQUIRE(fresh_commit.result == FsmResult::kRootCycleCreated);
+  CHECK(fresh_commit.receipt.root_generation == 2);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).fence.receipt_barrier_highwater_ms == 1300000);
+
+  const auto read_fault = fixture.Lookup("read-meta-after-write", extended, 1000001);
+  REQUIRE(read_fault.result == FsmResult::kOk);
+  fixture.fault_store->InjectFailureForTest(StoreFault::kReadMetaAfterWrite);
+  const CommitResult read_failed = fixture.Commit(read_fault.token, extended, 1000001, 1000001);
+  CHECK(read_failed.result == FsmResult::kUnavailable);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 9);
+  fixture.Restart();
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 10);
+  const CommitReceiptRecord durable_read = fixture.machine->ReceiptForTest(
+      TestFamily(), "read-meta-after-write", &found);
+  REQUIRE(found);
+  CHECK(durable_read.apply_index == 10);
+  const CommitResult read_replay = fixture.Commit(read_fault.token, extended, 1000001, 1000001);
+  CHECK(read_replay.receipt_replayed);
+  CHECK(read_replay.receipt.receipt_digest == durable_read.receipt_digest);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).fence.receipt_barrier_highwater_ms == 1300001);
+}
+
+FamilyKey SecondFamily() { return FamilyKey{"scope", "domain-b", {'r', 'o', 'o', 't'}}; }
+
+LookupResult LookupForFamily(Fixture& fixture, const FamilyKey& family,
+                             const std::string& operation, std::int64_t now) {
+  LookupCommand command;
+  command.family = family;
+  command.operation_id = operation;
+  command.path = Path({"root", "a"});
+  command.requested_ttl = TtlClass::k5m;
+  command.apply_index = fixture.next_index++;
+  command.term = 7;
+  command.issued_at_ms = now;
+  LookupResult result = fixture.machine->IssueLookup(command);
+  if (result.result == FsmResult::kOk)
+    CHECK(fixture.machine->MetaForTest().last_applied_index == command.apply_index);
+  return result;
+}
+
+CommitResult CommitForFamily(Fixture& fixture, const FamilyKey& family,
+                             const LookupToken& token, std::int64_t accepted) {
+  (void)family;
+  CommitCommand command;
+  command.canonical_lookup_token = EncodeLookupToken(token);
+  command.path = Path({"root", "a"});
+  command.prefill_completed_at_ms = accepted;
+  command.accepted_at_ms = accepted;
+  command.apply_index = fixture.next_index++;
+  command.term = 7;
+  CommitResult result = fixture.machine->ApplyCommit(command);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == command.apply_index);
+  return result;
+}
+
+FsmResult CollectForFamily(Fixture& fixture, const FamilyKey& family,
+                           std::int64_t now, bool drop, std::uint32_t limit) {
+  GcCommand command;
+  command.family = family;
+  command.drop_fence = drop;
+  command.batch_limit = limit;
+  command.apply_index = fixture.next_index++;
+  command.term = 7;
+  command.now_ms = now;
+  const FsmResult result = fixture.machine->Collect(command);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == command.apply_index);
+  return result;
+}
+
+void TestBoundedExpiryQueueAndFamilyFenceLifecycle() {
+  Fixture fixture;
+  REQUIRE(LookupForFamily(fixture, TestFamily(), "a", 0).result == FsmResult::kOk);
+  CHECK(CommitForFamily(fixture, TestFamily(),
+                        fixture.machine->LookupForTest(TestFamily(), "a").token, 0).result ==
+        FsmResult::kRootCycleCreated);
+  REQUIRE(LookupForFamily(fixture, SecondFamily(), "b", 0).result == FsmResult::kOk);
+  CHECK(CommitForFamily(fixture, SecondFamily(),
+                        fixture.machine->LookupForTest(SecondFamily(), "b").token, 0).result ==
+        FsmResult::kRootCycleCreated);
+
+  std::vector<StoredRecord> initial_scan;
+  REQUIRE(StoreOk(fixture.fault_store->ScanRecords(RecordKind::kExpiryIndex, &initial_scan)));
+  std::size_t before_a = 0, before_b = 0;
+  for (const auto& item : initial_scan) {
+    ExpiryIndexKey key;
+    std::string error;
+    REQUIRE(DecodeExpiryIndexKey(item.key, &key, &error));
+    if (EncodeFamilyKey(key.family) == EncodeFamilyKey(TestFamily())) ++before_a;
+    if (EncodeFamilyKey(key.family) == EncodeFamilyKey(SecondFamily())) ++before_b;
+  }
+  CHECK(CollectForFamily(fixture, TestFamily(), 1000000, true, 1) == FsmResult::kCollected);
+  std::vector<StoredRecord> limited_scan;
+  REQUIRE(StoreOk(fixture.fault_store->ScanRecords(RecordKind::kExpiryIndex, &limited_scan)));
+  std::size_t remaining_a = 0, remaining_b = 0;
+  for (const auto& item : limited_scan) {
+    ExpiryIndexKey key;
+    std::string error;
+    REQUIRE(DecodeExpiryIndexKey(item.key, &key, &error));
+    if (EncodeFamilyKey(key.family) == EncodeFamilyKey(TestFamily())) ++remaining_a;
+    if (EncodeFamilyKey(key.family) == EncodeFamilyKey(SecondFamily())) ++remaining_b;
+  }
+  CHECK(remaining_a > 0);
+  CHECK(remaining_a + 1 == before_a);
+  CHECK(remaining_b == before_b);
+  fixture.Restart();  // Continue the same bounded queue from durable halfway state.
+  CHECK(fixture.machine->ValidateInvariantsForTest());
+
+  bool dropped = false;
+  for (int batch = 0; batch < 12; ++batch) {
+    const FsmResult result = CollectForFamily(fixture, TestFamily(), 1000000, true, 1);
+    CHECK(result == FsmResult::kCollected || result == FsmResult::kFenceDropped);
+    if (result == FsmResult::kFenceDropped) {
+      dropped = true;
+      break;
+    }
+  }
+  REQUIRE(dropped);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).fence.family_incarnation == 2);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).operations.empty());
+  CHECK(fixture.machine->ProjectionForTest(SecondFamily()).present);
+
+  std::vector<StoredRecord> expiry;
+  fixture.machine.reset();
+  std::unique_ptr<Store> store;
+  OpenStoreOptions options;
+  options.path = (fixture.temp.path / "db").string();
+  REQUIRE(StoreOk(Store::Open(options, &store)));
+  REQUIRE(StoreOk(store->ScanRecords(RecordKind::kExpiryIndex, &expiry)));
+  CHECK(!expiry.empty());
+  for (const auto& item : expiry) {
+    ExpiryIndexKey key;
+    std::string error;
+    REQUIRE(DecodeExpiryIndexKey(item.key, &key, &error));
+    CHECK(EncodeFamilyKey(key.family) == EncodeFamilyKey(SecondFamily()));
+    store->InjectFailureForTest(StoreFault::kNone);
+  }
+  store.reset();
+  fixture.Restart();
+  CHECK(fixture.machine->ValidateInvariantsForTest());
+  bool dropped_b = false;
+  for (int batch = 0; batch < 12; ++batch) {
+    const FsmResult result = CollectForFamily(fixture, SecondFamily(), 1600001, true, 2);
+    CHECK(result == FsmResult::kCollected || result == FsmResult::kFenceDropped);
+    if (result == FsmResult::kFenceDropped) {
+      dropped_b = true;
+      break;
+    }
+  }
+  REQUIRE(dropped_b);
+  CHECK(fixture.machine->ProjectionForTest(SecondFamily()).fence.family_incarnation == 2);
+}
+
+void TestShardGcPreservesOtherFamilyBarrier() {
+  Fixture fixture;
+  const FamilyKey& target = SecondFamily();
+  REQUIRE(LookupForFamily(fixture, TestFamily(), "held-commit", 0).result == FsmResult::kOk);
+  CHECK(CommitForFamily(fixture, TestFamily(),
+                        fixture.machine->LookupForTest(TestFamily(), "held-commit").token, 0).result ==
+        FsmResult::kRootCycleCreated);
+  REQUIRE(LookupForFamily(fixture, target, "target-commit", 0).result == FsmResult::kOk);
+  CHECK(CommitForFamily(fixture, target,
+                        fixture.machine->LookupForTest(target, "target-commit").token, 0).result ==
+        FsmResult::kRootCycleCreated);
+  REQUIRE(LookupForFamily(fixture, TestFamily(), "held-token", 650000).result == FsmResult::kOk);
+
+  for (int batch = 0; batch < 20; ++batch) {
+    CHECK(CollectForFamily(fixture, target, 700000, false, 1) == FsmResult::kCollected);
+  }
+  CHECK(fixture.machine->ProjectionForTest(target).leases.empty());
+  const auto held = fixture.machine->ProjectionForTest(TestFamily());
+  CHECK(held.leases.size() == 1);
+  CHECK(held.operations.size() == 2);
+  const auto held_token = fixture.machine->LookupForTest(TestFamily(), "held-token");
+  CHECK(held_token.result == FsmResult::kOk);
+  CHECK(held_token.has_token);
+  CHECK(fixture.machine->ValidateInvariantsForTest());
+}
+
 void TestLockedTtl() {
   Fixture fixture;
   const auto a = Path({"root", "a"});
@@ -216,6 +629,11 @@ void TestLockedTtl() {
   REQUIRE(fixture.Commit(initial.token, a, 0, 0).result == FsmResult::kRootCycleCreated);
   const auto ttl_switch = fixture.Lookup("switch-early", b, 100000, TtlClass::k1h);
   CHECK(ttl_switch.result == FsmResult::kTtlConflict);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 2);
+  CHECK(fixture.next_index == 3);
+  const auto after_negative = fixture.Lookup("after-negative", b, 100000, TtlClass::k5m);
+  REQUIRE(after_negative.result == FsmResult::kOk);
+  CHECK(fixture.machine->MetaForTest().last_applied_index == 3);
   const auto ttl_after = fixture.Lookup("switch-after", b, 301000, TtlClass::k1h);
   REQUIRE(ttl_after.result == FsmResult::kOk);
   CHECK(fixture.Commit(ttl_after.token, b, 301000, 301000).receipt.locked_ttl == TtlClass::k1h);
@@ -246,6 +664,31 @@ void TestEpochAndReadBarriers() {
   stale.linearizable = true;
   stale.leader_known = false;
   CHECK(fixture.machine->ReadLookup(stale).result == FsmResult::kUnavailable);
+}
+
+void TestTokenExpirySurvivesDataEpochWithoutRestart() {
+  Fixture fixture;
+  const auto path = Path({"root", "a"});
+  REQUIRE(fixture.Lookup("never-committed", path, 0).result == FsmResult::kOk);
+  EpochCommand epoch;
+  epoch.expected_epoch = 1;
+  epoch.apply_index = fixture.next_index++;
+  epoch.term = 7;
+  epoch.now_ms = 1;
+  CHECK(fixture.machine->AdvanceDataEpoch(epoch) == FsmResult::kEpochAdvanced);
+  REQUIRE(fixture.Lookup("second-never-committed", path, 2).result == FsmResult::kOk);
+  epoch.expected_epoch = 2;
+  epoch.apply_index = fixture.next_index++;
+  epoch.now_ms = 3;
+  CHECK(fixture.machine->AdvanceDataEpoch(epoch) == FsmResult::kEpochAdvanced);
+  epoch.expected_epoch = 3;
+  epoch.apply_index = fixture.next_index++;
+  epoch.now_ms = 4;
+  CHECK(fixture.machine->AdvanceDataEpoch(epoch) == FsmResult::kEpochAdvanced);
+  CHECK(fixture.Collect(500000) == FsmResult::kCollected);
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).operations.empty());
+  fixture.Restart();
+  CHECK(fixture.machine->ProjectionForTest(TestFamily()).operations.empty());
 }
 
 void TestWrongPathRequiresNewOperation() {
@@ -302,8 +745,16 @@ int main() {
   test::suite.Case("BranchesLateRenewAndCreateRace", TestBranchesLateRenewAndCreateRace);
   test::suite.Case("TwoCreatorsOneWinner", TestTwoCreatorsOneWinner);
   test::suite.Case("DeadlinesNegativeReceiptAndMutationFence", TestDeadlinesNegativeReceiptAndMutationFence);
+  test::suite.Case("IllegalPrefillProducesStableFinal", TestIllegalPrefillProducesStableFinal);
+  test::suite.Case("SameHashDifferentParentNeverBorrowsCoverage", TestSameHashDifferentParentNeverBorrowsCoverage);
+  test::suite.Case("UnknownFamilyFinalRestartAndTokenState", TestUnknownFamilyFinalRestartAndTokenState);
+  test::suite.Case("ReceiptBarrierExactProgressionAndRecovery", TestReceiptBarrierExactProgressionAndRecovery);
+  test::suite.Case("StoreAndDerivedFaultRecovery", TestStoreAndDerivedFaultRecovery);
+  test::suite.Case("BoundedExpiryQueueAndFamilyFenceLifecycle", TestBoundedExpiryQueueAndFamilyFenceLifecycle);
+  test::suite.Case("ShardGcPreservesOtherFamilyBarrier", TestShardGcPreservesOtherFamilyBarrier);
   test::suite.Case("LockedTtl", TestLockedTtl);
   test::suite.Case("EpochAndReadBarriers", TestEpochAndReadBarriers);
+  test::suite.Case("TokenExpirySurvivesDataEpochWithoutRestart", TestTokenExpirySurvivesDataEpochWithoutRestart);
   test::suite.Case("WrongPathRequiresNewOperation", TestWrongPathRequiresNewOperation);
   test::suite.Case("PruneBarrierAndFenceIncarnationReset", TestPruneBarrierAndFenceIncarnationReset);
   test::suite.Case("FamilyDropRejectsOldIncarnation", TestFamilyDropRejectsOldIncarnation);

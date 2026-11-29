@@ -34,6 +34,14 @@ struct OpenStoreOptions {
   bool sync_writes = true;
 };
 
+enum class StoreFault : std::uint8_t {
+  kNone = 0,
+  kWrite = 1,
+  kReadMetaAfterWrite = 2,
+  kDeriveLink = 3,
+  kDerivePrune = 4,
+};
+
 struct CheckpointInfo {
   Checkpoint descriptor;
   std::vector<CheckpointManifestEntry> manifest;
@@ -62,6 +70,10 @@ class Store {
   StoreStatus ReadMeta(ShardMeta* meta) const;
   StoreStatus ReadRecord(RecordKind kind, const Bytes& key, Bytes* value) const;
   StoreStatus ScanRecords(RecordKind kind, std::vector<StoredRecord>* records) const;
+  StoreStatus ReadExpiryDueBatch(std::int64_t now_ms, std::size_t limit,
+                                 std::vector<StoredRecord>* records,
+                                 const Bytes* after_key = nullptr,
+                                 Bytes* next_key = nullptr) const;
   StoreStatus CanonicalStateDigest(Digest* digest) const;
   StoreStatus CreateCheckpoint(const std::string& destination,
                                CheckpointInfo* info);
@@ -76,6 +88,11 @@ class Store {
 
   const std::string& path() const;
   bool read_only() const;
+  // Explicit test-only one-shot injection; never inferred from request data.
+  void InjectFailureForTest(StoreFault fault);
+  // Consumes exactly the selected post-persist derivation fault at the FSM's
+  // real Link/PruneLeaf call boundary. Other injected faults remain pending.
+  bool ConsumeFailureForTest(StoreFault fault);
 
  private:
   struct Impl;

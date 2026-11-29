@@ -110,17 +110,33 @@ void NormalizeProjection(FsmProjection* projection) {
 
 std::uint64_t TtlMs(TtlClass ttl);
 
+template <std::size_t N>
+std::string HexArray(const std::array<std::uint8_t, N>& value) {
+  static const char* digits = "0123456789abcdef";
+  std::string out;
+  out.reserve(N * 2);
+  for (const std::uint8_t byte : value) {
+    out.push_back(digits[byte >> 4]);
+    out.push_back(digits[byte & 15]);
+  }
+  return out;
+}
+
 std::string ReceiptJson(const CommitReceiptRecord& receipt) {
   std::ostringstream out;
   out << "{\"outcome\":" << receipt.outcome
       << ",\"logical_commit_applied\":" << (receipt.logical_commit_applied ? "true" : "false")
       << ",\"billing\":" << (receipt.billing_eligible_for_new_cycle ? "true" : "false")
       << ",\"root_generation\":" << receipt.root_generation
+      << ",\"observed_current_generation\":" << receipt.observed_current_generation
       << ",\"accepted_at_ms\":" << receipt.accepted_at_ms
       << ",\"apply_index\":" << receipt.apply_index
       << ",\"locked_ttl_ms\":" << TtlMs(receipt.locked_ttl)
+      << ",\"lease_id\":" << Quote(HexArray(receipt.lease_id))
       << ",\"lease_expire_at_ms\":" << receipt.lease_expire_at_ms
-      << ",\"new_node_count\":" << receipt.new_node_count << "}";
+      << ",\"new_node_count\":" << receipt.new_node_count
+      << ",\"path_digest\":" << Quote(HexArray(receipt.path_digest))
+      << ",\"receipt_digest\":" << Quote(HexArray(receipt.receipt_digest)) << "}";
   return out.str();
 }
 
@@ -138,6 +154,9 @@ std::string TokenJson(const FsmOperationProjection& operation) {
   std::ostringstream out;
   out << "{\"operation_id\":" << Quote(token.operation_id)
       << ",\"has_issued_token\":" << (operation.has_issued_token ? "true" : "false")
+      << ",\"token_expired\":" << (operation.record.token_expired ? "true" : "false")
+      << ",\"token_apply_index\":" << operation.record.token_apply_index
+      << ",\"receipt_gc_at_ms\":" << operation.record.receipt_gc_at_ms
       << ",\"final\":" << (operation.record.has_final_receipt ? "true" : "false")
       << ",\"requested_ttl_ms\":" << TtlMs(operation.record.requested_ttl)
       << ",\"read_root_generation\":" << token.read_root_generation
@@ -177,6 +196,13 @@ std::string StateJson(FsmProjection projection) {
     if (i != 0) out << ",";
     out << Quote(PathName(projection.nodes[i].path));
   }
+  out << "],\"node_births\":[";
+  for (std::size_t i = 0; i < projection.nodes.size(); ++i) {
+    if (i != 0) out << ",";
+    out << "{\"path\":" << Quote(PathName(projection.nodes[i].path))
+        << ",\"apply_index\":" << projection.nodes[i].birth_apply_index
+        << ",\"command_ordinal\":" << projection.nodes[i].birth_command_ordinal << "}";
+  }
   out << "],\"leases\":[";
   for (std::size_t i = 0; i < projection.leases.size(); ++i) {
     const auto& lease = projection.leases[i];
@@ -197,9 +223,11 @@ std::string StateJson(FsmProjection projection) {
 }
 
 std::string Reply(const std::string& result, std::int64_t alive, bool include_receipt,
-                  const CommitReceiptRecord& receipt, FsmProjection projection) {
+                  const CommitReceiptRecord& receipt, FsmProjection projection,
+                  bool receipt_replayed = false) {
   std::ostringstream out;
   out << "{\"result\":" << Quote(result) << ",\"alive_depth\":" << alive
+      << ",\"receipt_replayed\":" << (receipt_replayed ? "true" : "false")
       << ",\"receipt\":";
   if (include_receipt) out << ReceiptJson(receipt);
   else out << "null";
@@ -289,11 +317,10 @@ int Run() {
       command.term = 7;
       command.accepted_at_ms = accepted;
       const CommitResult result = current->machine->ApplyCommit(command);
-      if (result.result != FsmResult::kClockUnavailable &&
-          !(result.result == FsmResult::kInvalidEvidence && accepted >= 0 &&
-            static_cast<std::uint64_t>(accepted) < prefill)) ++current->next_apply_index;
+      if (result.result != FsmResult::kClockUnavailable) ++current->next_apply_index;
       std::cout << Reply(FsmResultName(result.result), -2, true, result.receipt,
-                         current->machine->ProjectionForTest(token->second.family)) << std::endl;
+                         current->machine->ProjectionForTest(token->second.family),
+                         result.receipt_replayed) << std::endl;
       continue;
     }
     if (verb == "EPOCH") {
@@ -313,18 +340,23 @@ int Run() {
     }
     if (verb == "COLLECT") {
       std::int64_t now = 0;
-      std::uint64_t drop = 0;
-      input >> now >> drop;
+      std::uint64_t drop = 0, budget = 1;
+      input >> now >> drop >> budget;
       GcCommand command;
       command.family = TestFamily();
       command.apply_index = current->next_apply_index;
       command.term = 7;
       command.now_ms = now;
       command.drop_fence = drop != 0;
+      command.batch_limit = static_cast<std::size_t>(budget);
       const FsmResult result = current->machine->Collect(command);
       if (result != FsmResult::kClockUnavailable) ++current->next_apply_index;
+      if (result == FsmResult::kUnavailable) {
+        const std::string detail = current->machine->LastErrorForTest();
+        throw std::runtime_error("GC failed: " + (detail.empty() ? std::string("record validation failed") : detail));
+      }
       std::cout << Reply(FsmResultName(result), -2, false, {},
-                         current->machine->ProjectionForTest(command.family)) << std::endl;
+                         current->machine->ProjectionForTest(TestFamily())) << std::endl;
       continue;
     }
     if (verb == "CLOCK") {

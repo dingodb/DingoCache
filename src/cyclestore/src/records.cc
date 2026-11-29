@@ -364,6 +364,22 @@ std::string HexDigest(const Digest& digest) {
   return out.str();
 }
 
+std::optional<Digest> ComputeFamilyId(const FamilyKey& family) {
+  return DomainDigest("cyclestore.family_id.v1", EncodeFamilyKey(family));
+}
+
+std::optional<Digest> ComputeNodePathDigest(const Digest& parent_path_digest,
+                                            const Bytes& page_hash) {
+  static const std::string domain = "cyclestore.node_path.v1";
+  Writer w;
+  w.Raw(reinterpret_cast<const std::uint8_t*>(domain.data()), domain.size());
+  w.DigestValue(parent_path_digest);
+  w.LP(page_hash);
+  const Bytes encoded = w.Finish();
+  if (encoded.empty()) return std::nullopt;
+  return Sha256(encoded);
+}
+
 Bytes EncodeFamilyKey(const FamilyKey& family) {
   Writer w;
   WriteFamily(&w, family);
