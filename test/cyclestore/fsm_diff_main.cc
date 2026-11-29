@@ -74,7 +74,8 @@ PathEvidenceRecord ParsePath(const std::string& input, const Bytes& root) {
   return path;
 }
 
-std::unique_ptr<CycleStateMachine> OpenMachine(const fs::path& path, bool initialize) {
+std::unique_ptr<CycleStateMachine> OpenMachine(const fs::path& path, bool initialize,
+                                                Store** raw_store = nullptr) {
   OpenStoreOptions options;
   options.path = path.string();
   options.initialize_new = initialize;
@@ -82,6 +83,7 @@ std::unique_ptr<CycleStateMachine> OpenMachine(const fs::path& path, bool initia
   std::unique_ptr<Store> store;
   StoreStatus status = Store::Open(options, &store);
   if (!status.ok()) throw std::runtime_error(status.detail);
+  if (raw_store != nullptr) *raw_store = store.get();
   std::unique_ptr<CycleStateMachine> machine;
   status = CycleStateMachine::Open(std::move(store), FsmConfig{}, &machine);
   if (!status.ok()) throw std::runtime_error(status.detail);
@@ -92,10 +94,14 @@ FamilyKey TestFamily() { return FamilyKey{"scope", "domain", {'r', 'o', 'o', 't'
 
 struct Case {
   Case(const fs::path& root, std::string name, std::size_t ordinal)
-      : path(root / (std::to_string(ordinal) + "-" + name)), machine(OpenMachine(path, true)) {}
+      : path(root / (std::to_string(ordinal) + "-" + name)),
+        machine(OpenMachine(path, true, &store)) {}
   fs::path path;
+  fs::path checkpoint_path;
+  Store* store = nullptr;
   std::unique_ptr<CycleStateMachine> machine;
   std::map<std::string, LookupToken> tokens;
+  std::map<std::string, EvidenceCapabilityRecord> capabilities;
   std::uint64_t next_apply_index = 1;
 };
 
@@ -154,6 +160,9 @@ std::string TokenJson(const FsmOperationProjection& operation) {
   std::ostringstream out;
   out << "{\"operation_id\":" << Quote(token.operation_id)
       << ",\"has_issued_token\":" << (operation.has_issued_token ? "true" : "false")
+      << ",\"canonical_path_digest\":" << Quote(HexArray(token.canonical_path_digest))
+      << ",\"complete_page_evidence_digest\":" << Quote(HexArray(token.complete_page_evidence_digest))
+      << ",\"commit_input_semantic_v2\":" << (operation.record.commit_input_semantic_v2 ? "true" : "false")
       << ",\"token_expired\":" << (operation.record.token_expired ? "true" : "false")
       << ",\"token_apply_index\":" << operation.record.token_apply_index
       << ",\"receipt_gc_at_ms\":" << operation.record.receipt_gc_at_ms
@@ -235,6 +244,51 @@ std::string Reply(const std::string& result, std::int64_t alive, bool include_re
   return out.str();
 }
 
+std::string CapabilityListJson(const CycleStateMachine& machine) {
+  std::ostringstream out;
+  out << "[";
+  bool first = true;
+  for (const auto& [key, capability] : machine.CapabilitiesForTest()) {
+    if (!first) out << ",";
+    first = false;
+    out << "{\"root_generation\":" << capability.root_generation
+        << ",\"data_epoch\":" << capability.data_epoch
+        << ",\"family_incarnation\":" << capability.family_incarnation
+        << ",\"locked_ttl_ms\":" << TtlMs(capability.root_locked_ttl)
+        << ",\"tip_node_id\":" << Quote(HexArray(capability.expected_tip.node_id))
+        << ",\"tip_incarnation\":" << Quote(HexArray(capability.expected_tip.node_incarnation))
+        << ",\"tip_depth\":" << capability.expected_tip.depth
+        << ",\"canonical_path_digest\":" << Quote(HexArray(capability.canonical_path_digest))
+        << ",\"complete_page_evidence_digest\":" << Quote(HexArray(capability.complete_page_evidence_digest))
+        << ",\"validated_apply_index\":" << capability.validated_apply_index
+        << ",\"page_count\":" << capability.page_count << "}";
+  }
+  out << "]";
+  return out.str();
+}
+
+std::string CapabilityReply(const std::string& result, bool replayed, bool fallback,
+                            const std::optional<EvidenceCapabilityRecord>& capability,
+                            const CommitReceiptRecord* receipt,
+                            const CycleStateMachine& machine) {
+  std::ostringstream out;
+  out << "{\"result\":" << Quote(result)
+      << ",\"alive_depth\":-2"
+      << ",\"receipt_replayed\":" << (replayed ? "true" : "false")
+      << ",\"fallback_required\":" << (fallback ? "true" : "false")
+      << ",\"has_capability\":" << (capability.has_value() ? "true" : "false")
+      << ",\"capability_validated_apply_index\":"
+      << (capability.has_value() ? std::to_string(capability->validated_apply_index) : "0")
+      << ",\"capability_root_generation\":"
+      << (capability.has_value() ? std::to_string(capability->root_generation) : "0")
+      << ",\"receipt\":";
+  if (receipt != nullptr) out << ReceiptJson(*receipt);
+  else out << "null";
+  out << ",\"capabilities\":" << CapabilityListJson(machine)
+      << ",\"state\":" << StateJson(machine.ProjectionForTest(TestFamily())) << "}";
+  return out.str();
+}
+
 TtlClass ParseTtl(std::uint64_t ttl_ms) {
   if (ttl_ms == 300000) return TtlClass::k5m;
   if (ttl_ms == 3600000) return TtlClass::k1h;
@@ -256,6 +310,9 @@ int Run() {
       input >> name;
       if (name.empty()) throw std::runtime_error("CASE requires a name");
       current = std::make_unique<Case>(workspace.path, name, case_ordinal++);
+      current->tokens.clear();
+      current->capabilities.clear();
+      current->checkpoint_path.clear();
       std::cout << Reply("case", -2, false, {}, current->machine->ProjectionForTest(TestFamily())) << std::endl;
       continue;
     }
@@ -279,6 +336,8 @@ int Run() {
       LookupResult result = replay ? current->machine->ReadLookup(command)
                                    : current->machine->IssueLookup(command);
       if (result.result == FsmResult::kOk && result.has_token) current->tokens[operation] = result.token;
+      if (result.evidence_capability.has_value())
+        current->capabilities[operation] = *result.evidence_capability;
       if (result.result == FsmResult::kOk && !replay) ++current->next_apply_index;
       const std::int64_t projected_alive = result.has_token || result.result == FsmResult::kOk
           ? result.alive_depth : -2;
@@ -317,10 +376,140 @@ int Run() {
       command.term = 7;
       command.accepted_at_ms = accepted;
       const CommitResult result = current->machine->ApplyCommit(command);
+      if (result.result == FsmResult::kUnavailable)
+        throw std::runtime_error(result.detail + "; " + current->machine->LastErrorForTest());
+      if (result.evidence_capability.has_value())
+        current->capabilities[operation] = *result.evidence_capability;
       if (result.result != FsmResult::kClockUnavailable) ++current->next_apply_index;
-      std::cout << Reply(FsmResultName(result.result), -2, true, result.receipt,
-                         current->machine->ProjectionForTest(token->second.family),
-                         result.receipt_replayed) << std::endl;
+      std::cout << CapabilityReply(FsmResultName(result.result), result.receipt_replayed,
+                                   result.evidence_fallback_required,
+                                   result.evidence_capability, &result.receipt,
+                                   *current->machine) << std::endl;
+      continue;
+    }
+    if (verb == "CAP_LOOKUP") {
+      std::string operation, reference;
+      std::uint64_t ttl = 0, duplicate = 0;
+      std::int64_t now = 0;
+      input >> operation >> reference >> ttl >> now >> duplicate;
+      const auto capability = current->capabilities.find(reference);
+      if (capability == current->capabilities.end())
+        throw std::runtime_error("unknown capability_ref: " + reference);
+      LookupCommand command;
+      command.family = TestFamily();
+      command.operation_id = operation;
+      command.evidence_capability = capability->second;
+      command.requested_ttl = ParseTtl(ttl);
+      command.apply_index = current->next_apply_index;
+      command.term = 7;
+      command.issued_at_ms = now;
+      const bool replay = duplicate != 0 && current->tokens.count(operation) != 0;
+      const LookupResult result = replay ? current->machine->ReadLookup(command)
+                                         : current->machine->IssueLookup(command);
+      if (result.result == FsmResult::kOk && result.has_token)
+        current->tokens[operation] = result.token;
+      if (result.evidence_capability.has_value())
+        current->capabilities[operation] = *result.evidence_capability;
+      if (result.result == FsmResult::kOk && !replay) ++current->next_apply_index;
+      std::cout << CapabilityReply(FsmResultName(result.result), false,
+                                   result.evidence_fallback_required,
+                                   result.evidence_capability, nullptr,
+                                   *current->machine) << std::endl;
+      continue;
+    }
+    if (verb == "CAP_COMMIT") {
+      std::string operation, reference, token_reference;
+      std::uint64_t prefill = 0;
+      std::int64_t accepted = 0;
+      input >> operation >> reference >> token_reference >> prefill >> accepted;
+      const auto capability = current->capabilities.find(reference);
+      const auto token = current->tokens.find(token_reference);
+      if (capability == current->capabilities.end() || token == current->tokens.end())
+        throw std::runtime_error("unknown capability or token reference");
+      CommitCommand command;
+      command.canonical_lookup_token = EncodeLookupToken(token->second);
+      command.evidence_capability = capability->second;
+      command.prefill_completed_at_ms = prefill;
+      command.apply_index = current->next_apply_index;
+      command.term = 7;
+      command.accepted_at_ms = accepted;
+      const CommitResult result = current->machine->ApplyCommit(command);
+      if (result.evidence_capability.has_value())
+        current->capabilities[operation] = *result.evidence_capability;
+      if (result.result != FsmResult::kClockUnavailable)
+        current->next_apply_index = current->machine->MetaForTest().last_applied_index + 1;
+      std::cout << CapabilityReply(FsmResultName(result.result), result.receipt_replayed,
+                                   result.evidence_fallback_required,
+                                   result.evidence_capability, &result.receipt,
+                                   *current->machine) << std::endl;
+      continue;
+    }
+    if (verb == "CAP_MUTATE") {
+      std::string reference, field;
+      input >> reference >> field;
+      auto capability = current->capabilities.find(reference);
+      if (capability == current->capabilities.end())
+        throw std::runtime_error("unknown capability mutation");
+      auto& value = capability->second;
+      if (field == "canonical_path_digest") value.canonical_path_digest[0] ^= 1;
+      else if (field == "complete_page_evidence_digest") value.complete_page_evidence_digest[0] ^= 1;
+      else if (field == "tip_incarnation") value.expected_tip.node_incarnation[0] ^= 1;
+      else if (field == "root_generation") ++value.root_generation;
+      else if (field == "data_epoch") ++value.data_epoch;
+      else if (field == "family_incarnation") ++value.family_incarnation;
+      else if (field == "root_locked_ttl") value.root_locked_ttl = TtlClass::k1h;
+      else if (field == "validated_apply_index") value.validated_apply_index = 1;
+      else if (field == "future_apply_index") value.validated_apply_index = ~std::uint64_t{};
+      else if (field == "page_count") ++value.page_count;
+      else if (field == "tip_page_hash") value.expected_tip.page_hash[0] ^= 1;
+      else if (field == "family") value.family.scope_id = "other";
+      else throw std::runtime_error("unknown capability mutation field");
+      std::cout << CapabilityReply("capability_mutated", false, false, std::nullopt,
+                                   nullptr, *current->machine) << std::endl;
+      continue;
+    }
+    if (verb == "CAP_SWAP_TIP") {
+      std::string reference, source;
+      input >> reference >> source;
+      auto& first = current->capabilities.at(reference);
+      first.expected_tip = current->capabilities.at(source).expected_tip;
+      std::cout << CapabilityReply("capability_tip_swapped", false, false, std::nullopt,
+                                   nullptr, *current->machine) << std::endl;
+      continue;
+    }
+    if (verb == "CAP_MARK_LEGACY") {
+      std::string operation, path;
+      std::uint64_t prefill = 0;
+      input >> operation >> path >> prefill;
+      auto projection = current->machine->ProjectionForTest(TestFamily());
+      OperationRecord* operation_record = nullptr;
+      for (auto& candidate : projection.operations) {
+        if (candidate.has_issued_token && candidate.token.operation_id == operation)
+          operation_record = &candidate.record;
+      }
+      if (operation_record == nullptr) throw std::runtime_error("legacy operation not found");
+      const auto legacy = ComputeCommitInputDigest(
+          operation_record->canonical_lookup_token_payload,
+          ParsePath(path, TestFamily().family_root_hash), prefill);
+      if (!legacy) throw std::runtime_error("legacy identity encoding failed");
+      operation_record->commit_input_digest = *legacy;
+      operation_record->commit_input_semantic_v2 = false;
+      JournalEntry rewrite;
+      rewrite.apply_index = current->next_apply_index++;
+      rewrite.term = 7;
+      rewrite.command_ordinal = 1;
+      rewrite.mutations.push_back({RecordKind::kOperation,
+          EncodeOperationRecordKey(OperationRecordKey{TestFamily(), operation}), false,
+          EncodeOperationRecord(*operation_record)});
+      const StoreStatus status = current->store->ApplyLocalBatch(rewrite);
+      if (!status.ok()) throw std::runtime_error(status.detail);
+      std::cout << CapabilityReply("legacy_marked", false, false, std::nullopt,
+                                   nullptr, *current->machine) << std::endl;
+      continue;
+    }
+    if (verb == "CAP_STATE") {
+      std::cout << CapabilityReply("capability_state", false, false, std::nullopt,
+                                   nullptr, *current->machine) << std::endl;
       continue;
     }
     if (verb == "EPOCH") {
@@ -355,8 +544,8 @@ int Run() {
         const std::string detail = current->machine->LastErrorForTest();
         throw std::runtime_error("GC failed: " + (detail.empty() ? std::string("record validation failed") : detail));
       }
-      std::cout << Reply(FsmResultName(result), -2, false, {},
-                         current->machine->ProjectionForTest(TestFamily())) << std::endl;
+      std::cout << CapabilityReply(FsmResultName(result), false, false, std::nullopt,
+                                   nullptr, *current->machine) << std::endl;
       continue;
     }
     if (verb == "CLOCK") {
@@ -381,21 +570,36 @@ int Run() {
     }
     if (verb == "RECOVER") {
       current->machine.reset();
-      current->machine = OpenMachine(current->path, false);
-      std::cout << Reply("recovered", -2, false, {},
-                         current->machine->ProjectionForTest(TestFamily())) << std::endl;
+      current->machine = OpenMachine(current->path, false, &current->store);
+      std::cout << CapabilityReply("recovered", false, false, std::nullopt, nullptr,
+                                   *current->machine) << std::endl;
       continue;
     }
     if (verb == "CHECKPOINT") {
       CheckpointInfo info;
       const fs::path destination = current->path.parent_path() /
           (current->path.filename().string() + "-checkpoint-" + std::to_string(current->next_apply_index));
+      current->checkpoint_path = destination;
       StoreStatus status = current->machine->CheckpointForTest(destination.string(), &info);
       if (!status.ok()) throw std::runtime_error(status.detail);
       auto checkpoint_machine = OpenMachine(destination, false);
       auto projection = checkpoint_machine->ProjectionForTest(TestFamily());
       checkpoint_machine.reset();
       std::cout << Reply("checkpoint", -2, false, {}, std::move(projection)) << std::endl;
+      continue;
+    }
+    if (verb == "RESTORE") {
+      if (current->checkpoint_path.empty()) throw std::runtime_error("RESTORE requires CHECKPOINT");
+      const fs::path destination = current->path.parent_path() /
+          (current->path.filename().string() + "-restore-" + std::to_string(current->next_apply_index));
+      fs::copy(current->checkpoint_path, destination,
+               fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+      current->machine.reset();
+      current->path = destination;
+      current->machine = OpenMachine(current->path, false, &current->store);
+      current->next_apply_index = current->machine->MetaForTest().last_applied_index + 1;
+      std::cout << CapabilityReply("restored", false, false, std::nullopt, nullptr,
+                                   *current->machine) << std::endl;
       continue;
     }
     throw std::runtime_error("unknown command: " + verb);

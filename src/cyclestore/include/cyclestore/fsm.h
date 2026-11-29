@@ -179,6 +179,9 @@ class CycleStateMachine {
                                      const std::string& operation_id,
                                      bool* found) const;
   ShardMeta MetaForTest() const;
+  const std::map<Bytes, EvidenceCapabilityRecord>& CapabilitiesForTest() const {
+    return capabilities_;
+  }
   const std::string& LastErrorForTest() const;
   FsmProjection ProjectionForTest(const FamilyKey& family) const;
   StoreStatus ReadExpiryForTest(std::int64_t now_ms, std::size_t limit,

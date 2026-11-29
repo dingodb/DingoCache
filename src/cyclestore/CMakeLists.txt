@@ -136,6 +136,14 @@ if(DFKV_BUILD_TESTS)
   set_tests_properties(CycleStoreS2.FullDifferential PROPERTIES
     LABELS cyclestore_s2 TIMEOUT 600)
 
+  add_test(NAME CycleStoreS2.CapabilityDifferential
+    COMMAND ${DFKV_CYCLESTORE_PYTHON3}
+            ${CYCLESTORE_TEST_DIR}/capability_diff.py
+            --binary $<TARGET_FILE:cyclestore_fsm_diff>
+            --artifacts ${CMAKE_CURRENT_BINARY_DIR}/capability-diff-artifacts)
+  set_tests_properties(CycleStoreS2.CapabilityDifferential PROPERTIES
+    LABELS cyclestore_s2 TIMEOUT 180)
+
   add_executable(cyclestore_snapshot_binding_test test/raft_snapshot_binding_test.cc)
   target_link_libraries(cyclestore_snapshot_binding_test PRIVATE dfkv_cyclestore_raft)
   add_test(NAME CycleStoreS3.SnapshotIdentity
