@@ -434,7 +434,9 @@ class OwnedArgvCaptureTest(unittest.TestCase):
                                   side_effect=reads) as self.read_bytes, \
                 mock.patch.object(HARNESS.time, "monotonic",
                                   side_effect=ticks), \
-                mock.patch.object(HARNESS.time, "sleep") as self.sleep:
+                mock.patch.object(HARNESS.time, "sleep") as self.sleep, \
+                mock.patch.object(HARNESS.OwnedProcess, "terminate",
+                                  return_value={"status": "terminated"}) as self.terminate:
             return HARNESS.OwnedProcess.start(
                 "capture-child", self.argv, cwd=root, env={}, allow_early_exit=allow_early_exit,
                 log_path=root / "capture-child.log")
@@ -491,6 +493,54 @@ class OwnedArgvCaptureTest(unittest.TestCase):
         self.assertIn("exitcode=None", str(caught.exception))
         self.popen.wait.assert_not_called()
         self.sleep.assert_not_called()
+
+
+class OwnedStartupFailureLifetimeTest(unittest.TestCase):
+    def assert_failed_start_stops_and_reaps(self, argv_result, message):
+        # argv evidence is controlled to force each exceptional branch; Popen,
+        # identity checking, signalling, wait and reap below are all real.
+        real_popen = HARNESS.subprocess.Popen
+        children = []
+
+        def spawn(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            try:
+                with mock.patch.object(HARNESS.subprocess, "Popen", side_effect=spawn), \
+                        mock.patch.object(HARNESS.Path, "read_bytes",
+                                          side_effect=lambda *args: argv_result()):
+                    with self.assertRaises(HARNESS.AcceptanceFailure) as caught:
+                        HARNESS.OwnedProcess.start(
+                            "startup-failure", [sys.executable, "-c",
+                                                "import time; time.sleep(60)"],
+                            cwd=root, env=dict(os.environ),
+                            log_path=root / "startup-failure.log")
+                self.assertIn(message, str(caught.exception))
+                self.assertEqual(len(children), 1)
+                child = children[0]
+                self.assertIsNotNone(child.returncode)
+                self.assertIsNone(HARNESS.ProcIdentity.read(child.pid),
+                                  "failed-start child was not terminated and reaped")
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(child.pid, os.WNOHANG)
+            finally:
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=3)
+
+    def test_unpublished_argv_timeout_stops_and_reaps_real_child(self):
+        self.assert_failed_start_stops_and_reaps(lambda: b"", "within 1.0s")
+
+    def test_missing_argv_while_alive_stops_and_reaps_real_child(self):
+        def missing():
+            raise FileNotFoundError("controlled missing cmdline")
+
+        self.assert_failed_start_stops_and_reaps(missing, "argv read failed")
 
 
 class OwnedPythonLifetimeTest(unittest.TestCase):
