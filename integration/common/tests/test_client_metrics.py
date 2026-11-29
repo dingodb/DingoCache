@@ -107,6 +107,28 @@ class ClientMetricsTest(unittest.TestCase):
             ],
         )
 
+    def test_pending_grant_gauge_drops_without_counter_accumulation(self):
+        delta = SnapshotDelta()
+        first_pending = 'dfkv_rdma_client_fused_pull_pending_grants 1\n'
+        more_fused = 'dfkv_rdma_client_fused_pull_connections_total 3\n'
+        delta.consume(first_pending)
+        updates = delta.consume(
+            first_pending + 'dfkv_rdma_client_fused_pull_connections_total 1\n')
+        self.assertEqual(delta.gauges(), {
+            "dfkv_rdma_client_fused_pull_pending_grants": 1.0,
+        })
+        delta.consume('dfkv_rdma_client_fused_pull_pending_grants 0\n' +
+                      more_fused)
+        self.assertEqual(delta.gauges(), {
+            "dfkv_rdma_client_fused_pull_pending_grants": 0.0,
+        })
+        self.assertEqual(delta.totals(), {
+            "dfkv_rdma_client_fused_pull_connections_total": 3.0,
+        })
+        self.assertNotIn("dfkv_rdma_client_fused_pull_pending_grants",
+                         delta.totals())
+        self.assertEqual([update.value for update in updates], [1.0, 1.0])
+
     def test_parser_accepts_gpu_dedup_fence_and_stuck_counters(self):
         text = (
             'dfkv_client_gpu_dedup_load_fences_total 12\n'
