@@ -35,7 +35,7 @@ class CycleRaftFsm final : public braft::StateMachine {
                            const std::string& operation_id) const;
   std::int64_t SnapshotLoadsForTest() const;
 #ifndef DFKV_CYCLESTORE_STORE_FAULT_API
-#define DFKV_CYCLESTORE_STORE_FAULT_API 0
+#define DFKV_CYCLESTORE_STORE_FAULT_API 1
 #endif
 #if DFKV_CYCLESTORE_STORE_FAULT_API
   void InjectFailureForTest(StoreFault fault);
