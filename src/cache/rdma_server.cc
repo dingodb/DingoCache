@@ -1751,9 +1751,12 @@ void RdmaServer::Serve(
     close_boot();
     return;
   }
+  auto qp_trace = [](const std::string& message) {
+    if (std::getenv("DFKV_TRN14_QP_DIAG") != nullptr) DFKV_LOG_WARN(message);
+  };
   auto post_request_recv = [&](size_t slot) {
     const bool posted = ep.PostRecv(slot);
-    DFKV_LOG_WARN("TRN14_SERVER_RECV_POST qp=" +
+    qp_trace("TRN14_SERVER_RECV_POST qp=" +
                   std::to_string(ep.Local().qpn) + " peer_qp=" +
                   std::to_string(peer_info.qpn) + " recv_slot=" +
                   std::to_string(slot) + " post_recv_return=" +
@@ -2124,7 +2127,7 @@ void RdmaServer::Serve(
     PullSlotState& state = pull_slots[slot];
     const uint64_t started_ns = SteadyNs();
     const size_t bytes = std::max<size_t>(len, 1);
-    DFKV_LOG_WARN("TRN14_SERVER_AUTHORIZE enter qp=" +
+    qp_trace("TRN14_SERVER_AUTHORIZE enter qp=" +
                   std::to_string(ep.Local().qpn) + " peer_qp=" +
                   std::to_string(peer_info.qpn) + " pull_slot=" +
                   std::to_string(slot) + " len=" + std::to_string(len) +
@@ -2148,7 +2151,7 @@ void RdmaServer::Serve(
           MwRailSnapshot(*state.rail_grant_bytes, bytes);
       MwReservation reservation = MwReserveQuarantine(rail_bytes, held);
       ibv_mr* region = MwRegionFor(rail_index, at, bytes);
-      DFKV_LOG_WARN("TRN14_SERVER_REGION qp=" +
+      qp_trace("TRN14_SERVER_REGION qp=" +
                     std::to_string(ep.Local().qpn) + " pull_slot=" +
                     std::to_string(slot) + " region=" +
                     std::to_string(reinterpret_cast<uintptr_t>(region)) +
@@ -2158,7 +2161,7 @@ void RdmaServer::Serve(
       auto post_bind = [&] {
         const bool posted = ep.PostBindWindow(slot, region, at, bytes,
                                              kMwWrTag | slot, rkey);
-        DFKV_LOG_WARN("TRN14_SERVER_BIND qp=" +
+        qp_trace("TRN14_SERVER_BIND qp=" +
                       std::to_string(ep.Local().qpn) + " pull_slot=" +
                       std::to_string(slot) + " post_bind_return=" +
                       std::to_string(posted));
@@ -2196,7 +2199,7 @@ void RdmaServer::Serve(
     grant_register_ns_.fetch_add(SteadyNs() - started_ns,
                                  std::memory_order_relaxed);
     grant_registers_.fetch_add(1, std::memory_order_relaxed);
-    DFKV_LOG_WARN("TRN14_SERVER_AUTHORIZE result qp=" +
+    qp_trace("TRN14_SERVER_AUTHORIZE result qp=" +
                   std::to_string(ep.Local().qpn) + " pull_slot=" +
                   std::to_string(slot) + " ok=" + std::to_string(ok) +
                   " windowed=" + std::to_string(state.windowed) +
@@ -2775,7 +2778,7 @@ void RdmaServer::Serve(
   auto post_reply = [&](size_t send_slot, const Reply& reply) -> bool {
     if (reply.drain_after_send) stopped_fused_replies[send_slot] = true;
     const bool posted = ep.PostSend(send_slot, reply.first_len);
-    DFKV_LOG_WARN("TRN14_SERVER_REPLY_POST qp=" +
+    qp_trace("TRN14_SERVER_REPLY_POST qp=" +
                   std::to_string(ep.Local().qpn) + " peer_qp=" +
                   std::to_string(peer_info.qpn) + " send_slot=" +
                   std::to_string(send_slot) + " bytes=" +
@@ -2840,7 +2843,7 @@ void RdmaServer::Serve(
           (fused_pending.active || pending_recv_count != 0 ||
            free_send.empty() || waits_for_revocation(wc))) {
         if (pending_recv_count == K) {
-          DFKV_LOG_WARN("TRN14_SERVER_FATAL stage=pending_recv_full qp=" +
+          qp_trace("TRN14_SERVER_FATAL stage=pending_recv_full qp=" +
                         std::to_string(ep.Local().qpn));
           return false;
         }
@@ -3120,7 +3123,7 @@ void RdmaServer::Serve(
     };
 
     auto process_wc = [&](const ibv_wc& wc) -> bool {
-      DFKV_LOG_WARN("TRN14_SERVER_PROCESS qp=" +
+      qp_trace("TRN14_SERVER_PROCESS qp=" +
                     std::to_string(ep.Local().qpn) + " peer_qp=" +
                     std::to_string(peer_info.qpn) + " wr_id=" +
                     std::to_string(wc.wr_id) + " status=" +
@@ -3163,7 +3166,7 @@ void RdmaServer::Serve(
         if (posted_sends == 0) return fail_stage("unexpected_send_fence");
         --posted_sends;
         uring_send_fences_.fetch_add(1, std::memory_order_relaxed);
-        DFKV_LOG_WARN("TRN14_SERVER_SEND_FENCE qp=" +
+        qp_trace("TRN14_SERVER_SEND_FENCE qp=" +
                       std::to_string(ep.Local().qpn) + " send_slot=" +
                       std::to_string(sid) + " posted_sends=" +
                       std::to_string(posted_sends));
@@ -3186,7 +3189,7 @@ void RdmaServer::Serve(
       qd.send_slot = free_send.back();
       free_send.pop_back();
       qd.recv_slot = request.recv_slot;
-      DFKV_LOG_WARN("TRN14_SERVER_ADMIT qp=" +
+      qp_trace("TRN14_SERVER_ADMIT qp=" +
                     std::to_string(ep.Local().qpn) + " sequence=" +
                     std::to_string(qd.sequence) + " op=" +
                     std::to_string(request.fields.op) + " recv_slot=" +
@@ -3391,7 +3394,7 @@ void RdmaServer::Serve(
             next_emit_sequence == std::numeric_limits<uint64_t>::max())
           return fail_stage("emit_sequence_invariant");
         Reply& reply = qd.reply;
-        DFKV_LOG_WARN("TRN14_SERVER_EMIT qp=" +
+        qp_trace("TRN14_SERVER_EMIT qp=" +
                       std::to_string(ep.Local().qpn) + " sequence=" +
                       std::to_string(qd.sequence) + " recv_slot=" +
                       std::to_string(qd.recv_slot) + " send_slot=" +
@@ -3420,7 +3423,7 @@ void RdmaServer::Serve(
           !queue.empty() || ring.inflight() != 0 || posted_sends != 0 ||
           revoking_slots != 0);
       if (fail || (!running_ && !grants.holding)) {
-        exit_reason = fail ? "prior_failure" : "stopped_without_grants";
+        if (!fail) exit_reason = "stopped_without_grants";
         break;
       }
       bool progressed = false;
@@ -3429,7 +3432,7 @@ void RdmaServer::Serve(
       // receives and SEND completions moving while disk reads are outstanding.
       const uint64_t poll_started_us = SteadyUs();
       int g = ep.PollComp(wcs.data(), static_cast<int>(K));
-      DFKV_LOG_WARN("TRN14_SERVER_POLL qp=" +
+      qp_trace("TRN14_SERVER_POLL qp=" +
                     std::to_string(ep.Local().qpn) + " max=" +
                     std::to_string(K) + " return=" + std::to_string(g) +
                     " elapsed_us=" +
@@ -3526,7 +3529,7 @@ void RdmaServer::Serve(
               : bound_ms;
       const bool disk_wait = ring.inflight() != 0;
       const uint64_t wait_started_us = SteadyUs();
-      DFKV_LOG_WARN("TRN14_SERVER_WAIT enter qp=" +
+      qp_trace("TRN14_SERVER_WAIT enter qp=" +
                     std::to_string(ep.Local().qpn) + " max=" +
                     std::to_string(K) + " verbs_wait_ms=" +
                     std::to_string(verbs_wait_ms) + " bound_ms=" +
@@ -3538,7 +3541,7 @@ void RdmaServer::Serve(
                     std::to_string(revoking_slots));
       g = ep.WaitComp(wcs.data(), static_cast<int>(K), verbs_wait_ms,
                       disk_wait ? ring.event_fd() : -1);
-      DFKV_LOG_WARN("TRN14_SERVER_WAIT result qp=" +
+      qp_trace("TRN14_SERVER_WAIT result qp=" +
                     std::to_string(ep.Local().qpn) + " return=" +
                     std::to_string(g) + " elapsed_us=" +
                     std::to_string(SteadyUs() - wait_started_us) +
@@ -3577,7 +3580,7 @@ void RdmaServer::Serve(
       }
     }
 
-    DFKV_LOG_WARN("TRN14_SERVER_LOOP_EXIT qp=" +
+    qp_trace("TRN14_SERVER_LOOP_EXIT qp=" +
                   std::to_string(ep.Local().qpn) + " peer_qp=" +
                   std::to_string(peer_info.qpn) + " reason=" + exit_reason +
                   " fail=" + std::to_string(fail) + " running=" +
