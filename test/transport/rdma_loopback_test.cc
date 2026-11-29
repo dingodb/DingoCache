@@ -14285,7 +14285,9 @@ bool PrepareWindowed(RdmaNode& node, PinnedPullPeer& peer, const BlockKey& key,
               << " region_failures=" << MwCounter(*node.rsrv, "dfkv_rdma_server_mw_region_register_failures_total")
               << " pinned_served=" << CounterVal(node.rsrv->MetricsText(), "dfkv_rdma_pull_zerocopy_served_total")
               << " pinned_register_failures=" << CounterVal(node.rsrv->MetricsText(), "dfkv_rdma_pull_zerocopy_register_failures_total")
-              << " exact_mr=" << rdma::RcEndpoint::LeaseReadMrActive() << '\n';
+              << " exact_mr=" << rdma::RcEndpoint::LeaseReadMrActive()
+              << " server_completion_errors=" << node.rsrv->CompletionErrors()
+              << " server_active_conns=" << node.rsrv->ActiveConns() << '\n';
   };
   const auto until =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
