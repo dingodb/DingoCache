@@ -200,8 +200,16 @@ def _build_actual_multi_parent(monkeypatch):
 def test_actual_parent_wrapper_propagates_prefill_support(monkeypatch, missing):
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
     if missing:
-        monkeypatch.setattr(MultiConnector, "on_prefill_executed", None)
+        monkeypatch.setattr(MultiConnector, "on_prefill_executed", None,
+                            raising=False)
     parent = _build_actual_multi_parent(monkeypatch)
+    if not missing:
+        # A documented, real forwarder—not an upstream presence assumption.
+        support_environment = _with_actual_companion_hook(parent)
+        from dfkv_vllm.cyclestore_multi_connector import apply_prefill_hook_support
+        apply_prefill_hook_support(parent)
+        assert support_environment in (
+            "native-companion-hook", "test-injected-companion-09accb543")
     dfkv_child = parent._connectors[-1]
     assert dfkv_child._kv_transfer_config.kv_connector == "DfkvStoreConnector"
     scheduler = dfkv_child.connector_scheduler
