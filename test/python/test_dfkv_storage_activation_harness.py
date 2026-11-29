@@ -416,10 +416,11 @@ class TraceAndVerdictTest(unittest.TestCase):
 
 
 class OwnedPythonLifetimeTest(unittest.TestCase):
-    def python(self, source, root, name="python-child"):
+    def python(self, source, root, name="python-child", *, allow_early_exit=False):
         return HARNESS.OwnedProcess.start(
             name, [sys.executable, "-c", source], cwd=root,
-            env=dict(os.environ), log_path=root / f"{name}.log")
+            env=dict(os.environ), log_path=root / f"{name}.log",
+            allow_early_exit=allow_early_exit)
 
     def test_short_lived_owned_python_is_signalled_and_reaped(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -460,7 +461,8 @@ class OwnedPythonLifetimeTest(unittest.TestCase):
     def test_expected_exit_has_exit_code_not_healthy_success(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            child = self.python("import time; time.sleep(0.15); raise SystemExit(7)", root)
+            child = self.python("import time; time.sleep(0.15); raise SystemExit(7)", root,
+                            allow_early_exit=True)
             observations = []
             row = child.record_expected_exit(
                 timeout_s=3, poll_observation=lambda: observations.append(time.monotonic()))
@@ -474,7 +476,8 @@ class OwnedPythonLifetimeTest(unittest.TestCase):
             root = Path(temporary)
             supervisor = HARNESS.ProcessSupervisor()
             child = supervisor.add(self.python(
-                "import time; time.sleep(0.15); raise SystemExit(7)", root))
+                "import time; time.sleep(0.15); raise SystemExit(7)", root,
+                allow_early_exit=True))
             self.assertEqual(child.popen.wait(timeout=3), 7)
             ring = object.__new__(HARNESS.Ring)
             ring.supervisor = supervisor
