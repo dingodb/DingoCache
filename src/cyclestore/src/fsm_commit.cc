@@ -121,7 +121,8 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
       replay.detail = "legacy FINAL replay requires complete page evidence";
       return replay;
     }
-    if (capability_only_request && !operation_history_validated) {
+    if (capability_only_request && !operation_history_validated && identical_input &&
+        replay_result != FsmResult::kEvidenceConflict) {
       // Generic live coverage proves neither this operation's capability
       // history nor its token read watermark. Never let it authorize replay
       // of an existing FINAL receipt or echo an unbound capability.

@@ -918,36 +918,40 @@ void TestCapabilityHotReuseReplayAndRecovery() {
   CHECK(changed_replay.result == FsmResult::kOperationIdConflict);
   CHECK(fixture.machine->ValidateInvariantsForTest());
 
-  Fixture late_fixture;
-  const auto late_cold = late_fixture.Lookup("late-cap-cold", path, 0);
+}
+
+void TestCapabilityLateFinalWatermarkOrigin() {
+  Fixture fixture;
+  const auto path = Path({"root", "a"});
+  const auto late_cold = fixture.Lookup("late-cap-cold", path, 0);
   REQUIRE(late_cold.result == FsmResult::kOk);
-  REQUIRE(late_fixture.Commit(late_cold.token, path, 0, 0).result ==
+  REQUIRE(fixture.Commit(late_cold.token, path, 0, 0).result ==
           FsmResult::kRootCycleCreated);
-  const auto late_hot = late_fixture.Lookup("late-cap-hot", path, 1000);
+  const auto late_hot = fixture.Lookup("late-cap-hot", path, 1000);
   REQUIRE(late_hot.result == FsmResult::kOk);
   REQUIRE(late_hot.evidence_capability.has_value());
   const auto original_hot_capability = *late_hot.evidence_capability;
-  const auto late_commit = late_fixture.Commit(late_hot.token, path, 1000, 1000);
+  const auto late_commit = fixture.Commit(late_hot.token, path, 1000, 1000);
   REQUIRE(late_commit.result == FsmResult::kRenewed);
   REQUIRE(late_commit.evidence_capability.has_value());
   REQUIRE(late_commit.evidence_capability->validated_apply_index >
           late_hot.token.read_apply_index);
-  const auto late_replay = late_fixture.CommitCapability(
+  const auto late_replay = fixture.CommitCapability(
       late_hot.token, *late_commit.evidence_capability, 1000, 2000);
   CHECK(late_replay.result == FsmResult::kInvalidEvidence);
   CHECK(late_replay.evidence_fallback_required);
   CHECK(!late_replay.receipt_replayed);
   CHECK(!late_replay.evidence_capability.has_value());
   CHECK(late_replay.receipt.receipt_digest != late_commit.receipt.receipt_digest);
-  const auto original_replay = late_fixture.CommitCapability(
+  const auto original_replay = fixture.CommitCapability(
       late_hot.token, original_hot_capability, 1000, 2000);
   REQUIRE(original_replay.receipt_replayed);
   CHECK(original_replay.receipt.receipt_digest == late_commit.receipt.receipt_digest);
-  const auto repeated_original_replay = late_fixture.CommitCapability(
+  const auto repeated_original_replay = fixture.CommitCapability(
       late_hot.token, original_hot_capability, 1000, 2001);
   REQUIRE(repeated_original_replay.receipt_replayed);
   CHECK(repeated_original_replay.receipt.receipt_digest == late_commit.receipt.receipt_digest);
-  CHECK(late_fixture.machine->ValidateInvariantsForTest());
+  CHECK(fixture.machine->ValidateInvariantsForTest());
 }
 
 void TestCapabilityRejectsForgeryAndStaleGeneration() {
@@ -1337,6 +1341,7 @@ int main() {
   test::suite.Case("PruneBarrierAndFenceIncarnationReset", TestPruneBarrierAndFenceIncarnationReset);
   test::suite.Case("FamilyDropRejectsOldIncarnation", TestFamilyDropRejectsOldIncarnation);
   test::suite.Case("CapabilityHotReuseReplayAndRecovery", TestCapabilityHotReuseReplayAndRecovery);
+  test::suite.Case("CapabilityLateFinalWatermarkOrigin", TestCapabilityLateFinalWatermarkOrigin);
   test::suite.Case("CapabilityRejectsForgeryAndStaleGeneration", TestCapabilityRejectsForgeryAndStaleGeneration);
   test::suite.Case("CapabilitySamePathCrossOperationOriginAfterRecovery", TestCapabilitySamePathCrossOperationOriginAfterRecovery);
   test::suite.Case("CapabilityLegacyFinalRequiresFullReplay", TestCapabilityLegacyFinalRequiresFullReplay);
