@@ -2,6 +2,7 @@
 #define DFKV_CYCLESTORE_FSM_RAFT_H_
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -22,6 +23,7 @@ class CycleRaftFsm final : public braft::StateMachine {
   ~CycleRaftFsm() override;
 
   StoreStatus Open(const std::string& db_path);
+  void SetNodeStatusProvider(std::function<braft::NodeStatus()> provider);
 
   static std::string EncodeLookup(const v1::LookupRequest& request,
                                   std::int64_t issued_at_ms);
@@ -58,6 +60,8 @@ class CycleRaftFsm final : public braft::StateMachine {
   StoreStatus PersistCommandBoundary(std::uint64_t index, std::uint64_t term);
 
   FsmConfig config_;
+  std::function<braft::NodeStatus()> node_status_provider_;
+  std::int64_t latest_raft_term_ = -1;
   std::string db_path_;
   Store* store_ = nullptr;  // Non-owning; core_ is the sole owner.
   std::unique_ptr<CycleStateMachine> core_;
@@ -65,8 +69,6 @@ class CycleRaftFsm final : public braft::StateMachine {
   std::int64_t snapshot_saves_ = 0;
   std::int64_t snapshot_loads_ = 0;
   std::int64_t last_snapshot_index_ = 0;
-  std::uint64_t outer_applied_index_ = 0;
-  std::uint64_t outer_applied_term_ = 0;
 };
 
 struct CycleRaftServerOptions {

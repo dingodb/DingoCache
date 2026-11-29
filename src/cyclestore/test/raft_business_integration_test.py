@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Five real-process business scenarios against the generated CycleStore RPC."""
+"""Six real-process business scenarios against the generated CycleStore RPC."""
 
 import base64
 import copy
@@ -23,6 +23,7 @@ RESULT = {
     "unavailable": "UNAVAILABLE",
     "op_conflict": "OPERATION_ID_CONFLICT",
     "stale": "STALE_LOOKUP_TOKEN",
+    "invalid": "INVALID_EVIDENCE",
 }
 
 
@@ -226,6 +227,44 @@ def main():
             return {"token": copy.deepcopy(lookup["token"]),
                     "path": copy.deepcopy(path if request_path is None else request_path),
                     "prefillCompletedAtMs": str(now_ms)}
+
+        # The committed first leader no-op must be sufficient for a real
+        # business snapshot before any lookup or commit is proposed.
+        snapshot_root = cluster.root / f"replica-{leader}" / "snapshot"
+        first_noop_snapshot = None
+        for _ in range(100):
+            saved_noop = cluster.admin(leader, "snapshot", "first-noop")
+            assert saved_noop["ok"], saved_noop
+            snapshots = sorted(snapshot_root.glob("snapshot_[0-9]*"))
+            if snapshots:
+                first_noop_snapshot = snapshots[-1]
+                break
+            time.sleep(0.05)
+        assert first_noop_snapshot is not None, "first no-op produced no snapshot"
+        cluster.verify_actual_snapshot_identity(leader)
+        cluster.observe("CHECK", case="first_noop_snapshot_before_business",
+                        snapshot=str(first_noop_snapshot))
+
+        missing_ttl_request = lookup_request("missing-ttl")
+        missing_ttl_request.pop("requestedTtl")
+        missing_ttl = cluster.business(
+            leader, "lookup", missing_ttl_request, "missing-ttl-lookup")
+        assert missing_ttl["result"] == RESULT["invalid"]
+        assert not missing_ttl.get("token", {}).get("canonicalPayload")
+
+        duplicate_request = lookup_request("duplicate-unique-key")
+        duplicate_request["path"]["pages"].append({
+            "pageHash": b64(b"child-page-hash"), "depth": 2,
+            "physicalEvidenceDigest": b64(b"physical-child-still-present"),
+        })
+        duplicate = cluster.business(
+            leader, "lookup", duplicate_request, "duplicate-unique-key-lookup")
+        assert duplicate["result"] == RESULT["invalid"]
+        assert not duplicate.get("token", {}).get("canonicalPayload")
+        cluster.observe("PASS", case="business_invalid_lookup_command_boundaries",
+                        first_noop_snapshot=True, missing_ttl=RESULT["invalid"],
+                        duplicate_unique_key=RESULT["invalid"])
+        passed += 1
 
         cold_lookup = cluster.business(leader, "lookup", lookup_request("cold"), "cold-lookup")
         assert cold_lookup["result"] == RESULT["ok"]
@@ -499,9 +538,9 @@ def main():
         traceback.print_exc()
     finally:
         cluster.cleanup()
-    print(f"SUMMARY PASS={passed} SKIP=0 FAIL={failed} TOTAL=5")
+    print(f"SUMMARY PASS={passed} SKIP=0 FAIL={failed} TOTAL=6")
     print(f"EVIDENCE_ROOT={root}")
-    return 0 if failed == 0 and passed == 5 else 1
+    return 0 if failed == 0 and passed == 6 else 1
 
 
 if __name__ == "__main__":

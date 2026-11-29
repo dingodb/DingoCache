@@ -319,15 +319,6 @@ StoreStatus CycleRaftFsm::OpenCore(const std::string& db_path, bool initialize_n
   core_ = std::move(core);
   store_ = raw_store;
   db_path_ = db_path;
-  ShardMeta applied;
-  status = store_->ReadMeta(&applied);
-  if (!status.ok()) {
-    core_.reset();
-    store_ = nullptr;
-    return status;
-  }
-  outer_applied_index_ = applied.last_applied_index;
-  outer_applied_term_ = applied.last_applied_term;
   return {};
 }
 
@@ -335,6 +326,12 @@ StoreStatus CycleRaftFsm::Open(const std::string& db_path) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (core_ != nullptr) return StoreStatus{StoreError::kInvalidArgument, "already open"};
   return OpenCore(db_path, true);
+}
+
+void CycleRaftFsm::SetNodeStatusProvider(
+    std::function<braft::NodeStatus()> provider) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  node_status_provider_ = std::move(provider);
 }
 
 std::string CycleRaftFsm::EncodeLookup(const v1::LookupRequest& request,
@@ -559,8 +556,6 @@ void CycleRaftFsm::on_apply(braft::Iterator& iter) {
         iter.set_error_and_rollback(1, &status);
         return;
       }
-      outer_applied_index_ = raft_index;
-      outer_applied_term_ = raft_term;
       const v1::LookupResponse response = LookupResponseFromFsm(
           result, command.requested_ttl);
       Complete(iter.done(), iter, response);
@@ -604,8 +599,6 @@ void CycleRaftFsm::on_apply(braft::Iterator& iter) {
         iter.set_error_and_rollback(1, &status);
         return;
       }
-      outer_applied_index_ = raft_index;
-      outer_applied_term_ = raft_term;
       const v1::CommitResponse response = CommitResponseFromFsm(
           result, has_final_receipt);
       Complete(iter.done(), iter, response);
@@ -643,8 +636,6 @@ void CycleRaftFsm::on_apply(braft::Iterator& iter) {
         iter.set_error_and_rollback(1, &status);
         return;
       }
-      outer_applied_index_ = raft_index;
-      outer_applied_term_ = raft_term;
       const std::string response = "GC:" + std::to_string(
           static_cast<std::uint32_t>(result)) + ":" + FsmResultName(result);
       CompleteText(iter.done(), iter, response);
@@ -659,30 +650,49 @@ void CycleRaftFsm::on_snapshot_save(braft::SnapshotWriter* writer,
                                      braft::Closure* done) {
   brpc::ClosureGuard guard(done);
   std::lock_guard<std::mutex> lock(mutex_);
-  ShardMeta before;
-  StoreStatus before_status = store_->ReadMeta(&before);
-  if (!before_status.ok() || before.last_applied_index > outer_applied_index_) {
-    done->status().set_error(EIO, "business checkpoint is ahead of braft or unreadable");
+  if (!node_status_provider_) {
+    done->status().set_error(EIO, "braft applied identity is unavailable");
     return;
   }
-  // Configuration/no-op entries do not reach on_apply, but the callbacks below
-  // track their exact outer applied index/term. Close only that demonstrated
-  // non-DATA interval before taking the checkpoint. A real missing DATA entry
-  // would have produced the same unresolved Store position and is fatal here.
-  for (std::uint64_t next = before.last_applied_index + 1;
-       next < outer_applied_index_ || next == outer_applied_index_;
-       ++next) {
+  const braft::NodeStatus outer = node_status_provider_();
+  if (outer.known_applied_index < 0) {
+    done->status().set_error(EIO, "invalid braft applied identity");
+    return;
+  }
+  const std::uint64_t outer_index =
+      static_cast<std::uint64_t>(outer.known_applied_index);
+  ShardMeta before;
+  StoreStatus before_status = store_->ReadMeta(&before);
+  if (!before_status.ok() || before.last_applied_index > outer_index) {
+    done->status().set_error(EIO, "business checkpoint is ahead of braft or unreadable: %s",
+                             before_status.detail.c_str());
+    return;
+  }
+  // An unchanged durable index already has the exact term from its DATA apply
+  // or snapshot load. Otherwise braft's applied index proves a non-DATA suffix;
+  // the ordered leader/follower callback term binds its final no-op without
+  // sampling a newer election that cannot execute during this FSM callback.
+  if (before.last_applied_index < outer_index && latest_raft_term_ < 0) {
+    done->status().set_error(EIO, "non-DATA suffix has no known leadership term");
+    return;
+  }
+  const std::uint64_t outer_term = before.last_applied_index == outer_index
+      ? before.last_applied_term : static_cast<std::uint64_t>(latest_raft_term_);
+  // braft has committed and skipped non-DATA entries through this exact
+  // identity. Close only the now-proven non-DATA suffix; add no business state.
+  while (before.last_applied_index < outer_index) {
     JournalEntry gap;
-    gap.apply_index = next;
-    gap.term = next == 1 ? 1 : outer_applied_term_;
+    gap.apply_index = before.last_applied_index + 1;
+    gap.term = gap.apply_index == outer_index ? outer_term :
+               (gap.apply_index == 1 ? 1 : before.last_applied_term);
     gap.command_ordinal = 1;
     before_status = store_->ApplyLocalBatch(gap);
     if (!before_status.ok()) break;
     ++before.last_applied_index;
     before.last_applied_term = gap.term;
   }
-  if (!before_status.ok() || before.last_applied_index != outer_applied_index_ ||
-      before.last_applied_term != outer_applied_term_) {
+  if (!before_status.ok() || before.last_applied_index != outer_index ||
+      before.last_applied_term != outer_term) {
     done->status().set_error(EIO,
         "cannot bind checkpoint to braft applied index/term: %s",
         before_status.detail.c_str());
@@ -696,8 +706,8 @@ void CycleRaftFsm::on_snapshot_save(braft::SnapshotWriter* writer,
                              status.detail.c_str());
     return;
   }
-  if (info.descriptor.last_included_index != outer_applied_index_ ||
-      info.descriptor.last_included_term != outer_applied_term_) {
+  if (info.descriptor.last_included_index != outer_index ||
+      info.descriptor.last_included_term != outer_term) {
     done->status().set_error(EIO, "braft/business snapshot identity mismatch");
     return;
   }
@@ -826,8 +836,6 @@ int CycleRaftFsm::on_snapshot_load(braft::SnapshotReader* reader) {
     return -1;
   }
   ++snapshot_loads_;
-  outer_applied_index_ = static_cast<std::uint64_t>(outer_meta.last_included_index());
-  outer_applied_term_ = static_cast<std::uint64_t>(outer_meta.last_included_term());
   last_snapshot_index_ = expected.descriptor.last_included_index;
   LOG(INFO) << "CYCLE_BUSINESS_SNAPSHOT_LOAD index=" << last_snapshot_index_
             << " term=" << expected.descriptor.last_included_term
@@ -839,7 +847,7 @@ int CycleRaftFsm::on_snapshot_load(braft::SnapshotReader* reader) {
 void CycleRaftFsm::on_leader_start(std::int64_t term) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (term >= 0) outer_applied_term_ = static_cast<std::uint64_t>(term);
+    if (term >= 0) latest_raft_term_ = term;
   }
   LOG(INFO) << "CYCLE_BUSINESS_LEADER_START term=" << term;
 }
@@ -850,17 +858,11 @@ void CycleRaftFsm::on_leader_stop(const butil::Status& status) {
 
 void CycleRaftFsm::on_start_following(const braft::LeaderChangeContext& ctx) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (ctx.term() >= 0) outer_applied_term_ = static_cast<std::uint64_t>(ctx.term());
+  if (ctx.term() >= 0) latest_raft_term_ = ctx.term();
 }
 
 void CycleRaftFsm::on_configuration_committed(const braft::Configuration&,
-                                               std::int64_t index) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (index >= 0) {
-    outer_applied_index_ = std::max<std::uint64_t>(
-        outer_applied_index_, static_cast<std::uint64_t>(index));
-  }
-}
+                                               std::int64_t) {}
 
 void CycleRaftFsm::on_error(const braft::Error& error) {
   LOG(ERROR) << "CYCLE_BUSINESS_RAFT_ERROR " << error;
@@ -902,6 +904,7 @@ int RunCycleRaftServer(const CycleRaftServerOptions& options, int port) {
   raft_options.election_timeout_ms = options.election_timeout_ms;
   raft_options.catchup_timeout_ms = options.catchup_timeout_ms;
   raft_options.snapshot_interval_s = 0;
+  fsm.SetNodeStatusProvider([&node] { return node.get_status(); });
   if (node.init(raft_options) != 0) {
     server.Stop(0);
     server.Join();
