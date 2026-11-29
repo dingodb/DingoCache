@@ -191,8 +191,15 @@ not replace either term. Production prefill notification requires the companion
 `cyclestore/s4-vllm-hook` patch against the explicitly selected vLLM baseline;
 unpatched upstream vLLM does not already provide this event.
 
-MultiConnector forwards the finalized prefill event to every child, including
-non-preferred dfkv children whose physical hit requires no LOAD or SAVE.
+MultiConnector forwards the finalized prefill event to every child **only where
+that optional companion hook actually exists**, including non-preferred dfkv
+children whose physical hit requires no LOAD or SAVE. Upstream MultiConnector
+versions without `on_prefill_executed` are an explicitly **unsupported**
+environment: attempting prefill delivery returns degradation
+`unsupported_prefill_hook`, never a prefill fallback/new operation/Commit. Direct
+connector behavior and unrelated RETAIN traffic are unchanged. Tests that
+exercise a positive Multi fan-out must use the real companion or an equivalently
+reviewed test-only forwarder; injected support does not imply upstream support.
 `physical.write_tokens` and `committed_complete_pages` come from terminal
 physical completion evidence, never `candidate_pages * page_size`; a full
 physical hit with zero SAVE writes zero tokens. Logical cached must not exceed

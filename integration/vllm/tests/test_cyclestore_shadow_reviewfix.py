@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import threading
+import types
 from types import SimpleNamespace
 import time
 from unittest.mock import MagicMock
@@ -13,10 +14,28 @@ from unittest.mock import MagicMock
 import pytest
 
 from dfkv_vllm.cyclestore_shadow import (
-    CycleShadowCoordinator, build_operation, validate_publication)
+    CycleShadowCoordinator, build_operation, forward_prefill_executed,
+    validate_publication)
 from test_cyclestore_shadow import (
     FakeCycleClient, LAYOUT, _admit, _coordinator, _ready, _request,
     _settings, _stats)
+
+
+def _with_actual_companion_hook(multi):
+    """Mark native support or inject the exact, already-reviewed forwarder.
+
+    The second branch is a test-only optional compatible wrapper, not an
+    upstream-feature assertion: 09accb543's hook is a three-line fan-out over
+    existing ``_connectors`` children. Its presence and injection source are
+    made explicit in the case metadata/checks rather than hidden by a mock core.
+    """
+    if getattr(multi, "on_prefill_executed", None) is not None:
+        return "native-companion-hook"
+    def forward(self, request, prefill_stats):
+        for connector in self._connectors:
+            connector.on_prefill_executed(request, prefill_stats)
+    multi.on_prefill_executed = types.MethodType(forward, multi)
+    return "test-injected-companion-09accb543"
 
 
 def test_m1_multi_forwards_prefill_to_nonpreferred_dfkv_without_save():
@@ -56,7 +75,10 @@ def test_m1_multi_forwards_prefill_to_nonpreferred_dfkv_without_save():
         assert preferred.on_prefill_executed.call_count == 0
 
         coordinator._wall_clock_ms = lambda: 299_500
-        multi.on_prefill_executed(request, _stats())
+        support_environment = _with_actual_companion_hook(multi)
+        assert support_environment in (
+            "native-companion-hook", "test-injected-companion-09accb543")
+        assert forward_prefill_executed(multi, request, _stats()) is True
         preferred.on_prefill_executed.assert_called_once()
         op = coordinator._operations[coordinator._attempts[request.request_id]]
         scheduler.mark_cyclestore_evidence_ready(
@@ -66,6 +88,46 @@ def test_m1_multi_forwards_prefill_to_nonpreferred_dfkv_without_save():
         assert coordinator.wait_for_idle()
         assert len(client.commit_calls) == 1
         assert coordinator.request_finished(request.request_id)["result"] == "shadow_success"
+
+
+def test_upstream_missing_multi_hook_is_explicitly_unsupported_not_commit():
+    from dfkv_vllm.connector import DfkvStoreConnector
+    from dfkv_vllm.scheduler import DfkvStoreScheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+
+    # manager-api/legacy has no method. The second branch mirrors that shape on
+    # the companion branch too, without pretending the upstream has a core hook.
+    missing_type = MultiConnector
+    if getattr(MultiConnector, "on_prefill_executed", None) is not None:
+        missing_type = type("UpstreamMissingPrefillHook", (MultiConnector,),
+                            {"on_prefill_executed": None})
+    upstream = object.__new__(missing_type)
+    scheduler = object.__new__(DfkvStoreScheduler)
+    scheduler.kv_role = "kv_both"
+    with _coordinator() as (coordinator, client):
+        scheduler.cyclestore_shadow = coordinator
+        connector = object.__new__(DfkvStoreConnector)
+        connector.connector_scheduler = scheduler
+        upstream._connectors = [MagicMock(), connector]
+        request = _request()
+        assert forward_prefill_executed(upstream, request, _stats()) is False
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["reason"] == "unsupported_prefill_hook"
+        assert envelope["cycle_state"] == "unknown"
+        assert client.commit_calls == []
+        assert envelope["commit_projection"] is None
+
+
+def test_direct_connector_prefill_hook_stays_noop_not_missing():
+    class DirectNoop:
+        calls = 0
+        def on_prefill_executed(self, _request, _stats):
+            self.calls += 1
+
+    direct = DirectNoop()
+    request = _request()
+    assert forward_prefill_executed(direct, request, _stats()) is True
+    assert direct.calls == 1
 
 
 def test_m2_restart_id_reuse_rejects_before_rpc_and_same_operation_replays():

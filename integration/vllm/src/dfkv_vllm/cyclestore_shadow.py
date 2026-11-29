@@ -79,6 +79,26 @@ def canonical_path_digests(pages: list[Mapping[str, Any]]) -> tuple[bytes, bytes
     )
 
 
+def forward_prefill_executed(connector: Any, request: Any, prefill_stats: Any) -> bool:
+    """Invoke an existing prefill hook, or explicitly reject unsupported Multi.
+
+    Upstream vLLM ``MultiConnector`` inherits ``KVConnectorBase_V1`` but does not
+    forward this optional hook. Absence is an explicit unsupported environment,
+    not completed prefill evidence. Direct connectors retain their normal call.
+    No token, operation, timing evidence or fallback commit is fabricated.
+    """
+    callback = getattr(connector, "on_prefill_executed", None)
+    if callback is not None:
+        callback(request, prefill_stats)
+        return True
+    for child in getattr(connector, "_connectors", ()):
+        scheduler = getattr(child, "connector_scheduler", None)
+        shadow = getattr(scheduler, "cyclestore_shadow", None)
+        if shadow is not None:
+            shadow.degrade_attempt(request.request_id, "unsupported_prefill_hook")
+    return False
+
+
 def _page_hash(value: Any) -> bytes:
     if not isinstance(value, bytes) or not value:
         raise ValueError("vLLM block hashes must be nonempty bytes")
