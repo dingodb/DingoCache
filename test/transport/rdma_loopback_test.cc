@@ -2883,10 +2883,17 @@ struct PinnedPullPeer {
     rdma::EncodePullPrepareControl({}, ep.sbuf(0) + kReqPrefix);
     Status status = Status::kIOError;
     uint64_t bytes = 0;
-    return Exchange(kReqPrefix + rdma::kPullPrepareBytes, &status, &bytes) &&
-        status == Status::kOk && bytes == rdma::kDynamicPullReadyBytes &&
+    last_prepare_exchanged = Exchange(kReqPrefix + rdma::kPullPrepareBytes,
+                                      &status, &bytes);
+    last_prepare_status = status;
+    last_prepare_body_bytes = bytes;
+    return last_prepare_exchanged && status == Status::kOk &&
+        bytes == rdma::kDynamicPullReadyBytes &&
         rdma::DecodeDynamicPullReady(ep.rbuf(0) + kRespPrefix, ready);
   }
+  bool last_prepare_exchanged = false;
+  Status last_prepare_status = Status::kIOError;
+  uint64_t last_prepare_body_bytes = 0;
   bool PrepareFused(const BlockKey& key, size_t offset, size_t length,
                     const rdma::DynamicPullReady& previous,
                     rdma::FusedPullPrepareResponse* response) {
@@ -14249,6 +14256,9 @@ bool PrepareWindowed(RdmaNode& node, PinnedPullPeer& peer, const BlockKey& key,
                      rdma::DynamicPullReady* ready) {
   auto diagnostics = [&] {
     std::cout << "TRN14_MW_PREPARE_DIAG key=" << key.Filename()
+              << " exchanged=" << peer.last_prepare_exchanged
+              << " status=" << static_cast<int>(peer.last_prepare_status)
+              << " body_bytes=" << peer.last_prepare_body_bytes
               << " range_calls=" << node.RangeDirectCalls(key)
               << " uring_reads=" << node.rsrv->UringReads()
               << " uring_replies=" << node.rsrv->UringRepliesPosted()
