@@ -1097,9 +1097,9 @@ void TestCapabilitySamePathCrossOperationOriginAfterRecovery() {
 
   // Commit the donor last so its capability is the live persisted value;
   // there is no replacement or stale-value rejection to mask FINAL origin.
-  const auto donor = fixture.Lookup("cap-origin-donor", path, 2000);
+  const auto donor = fixture.Lookup("cap-origin-donor", path, 1000);
   REQUIRE(donor.result == FsmResult::kOk);
-  const auto donor_commit = fixture.Commit(donor.token, path, 1000, 2000);
+  const auto donor_commit = fixture.Commit(donor.token, path, 1000, 1000);
   REQUIRE(donor_commit.result == FsmResult::kRenewed);
   REQUIRE(donor_commit.evidence_capability.has_value());
   const auto donor_capability = *donor_commit.evidence_capability;
