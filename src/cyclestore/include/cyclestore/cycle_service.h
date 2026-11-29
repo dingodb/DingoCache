@@ -24,8 +24,10 @@ CommitCommand CommitCommandFromProto(const v1::CommitRequest& request,
                                      std::uint64_t apply_index,
                                      std::uint64_t term,
                                      std::int64_t accepted_at_ms);
-v1::LookupResponse LookupResponseFromFsm(const LookupResult& result);
-v1::CommitResponse CommitResponseFromFsm(const CommitResult& result);
+v1::LookupResponse LookupResponseFromFsm(const LookupResult& result,
+                                         TtlClass requested_ttl);
+v1::CommitResponse CommitResponseFromFsm(const CommitResult& result,
+                                         bool has_final_receipt);
 
 // Production CycleStore RPC surface. First token issuance is replicated apply;
 // an existing operation is executed as a replicated READ_BARRIER. Both paths

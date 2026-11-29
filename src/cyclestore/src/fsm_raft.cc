@@ -224,6 +224,28 @@ class CycleAdminService final : public control::RaftControl {
                                 std::to_string(request->now_ms()) + "}");
       return;
     }
+#if DFKV_CYCLESTORE_STORE_FAULT_API
+    if (operation == "fault") {
+      StoreFault fault;
+      if (request->payload() == "write") {
+        fault = StoreFault::kWrite;
+      } else if (request->payload() == "read_meta") {
+        fault = StoreFault::kReadMetaAfterWrite;
+      } else if (request->payload() == "derive_link") {
+        fault = StoreFault::kDeriveLink;
+      } else if (request->payload() == "derive_prune") {
+        fault = StoreFault::kDerivePrune;
+      } else {
+        Fail(response, EINVAL, "unknown Store fault");
+        return;
+      }
+      fsm_->InjectFailureForTest(fault);
+      response->set_ok(true);
+      response->set_outcome("OK");
+      response->set_debug_state("{\"fault_armed\":\"" + request->payload() + "\"}");
+      return;
+    }
+#endif
     if (node_->leader_term() < 0) {
       Fail(response, EPERM, "node is not leader");
       return;
@@ -297,6 +319,15 @@ StoreStatus CycleRaftFsm::OpenCore(const std::string& db_path, bool initialize_n
   core_ = std::move(core);
   store_ = raw_store;
   db_path_ = db_path;
+  ShardMeta applied;
+  status = store_->ReadMeta(&applied);
+  if (!status.ok()) {
+    core_.reset();
+    store_ = nullptr;
+    return status;
+  }
+  outer_applied_index_ = applied.last_applied_index;
+  outer_applied_term_ = applied.last_applied_term;
   return {};
 }
 
@@ -321,6 +352,25 @@ std::string CycleRaftFsm::EncodeGc(const v1::FamilyKey& family, bool drop_fence,
   return Frame(BusinessOperation::kGc, now_ms, family, drop_fence);
 }
 
+StoreStatus CycleRaftFsm::PersistCommandBoundary(std::uint64_t index,
+                                                  std::uint64_t term) {
+  ShardMeta meta;
+  StoreStatus status = store_->ReadMeta(&meta);
+  if (!status.ok()) return status;
+  if (meta.last_applied_index == index && meta.last_applied_term == term) {
+    return {};
+  }
+  if (meta.last_applied_index + 1 != index) {
+    return StoreStatus{StoreError::kApplyIndexConflict,
+                       "replicated command is not the next durable boundary"};
+  }
+  JournalEntry boundary;
+  boundary.apply_index = index;
+  boundary.term = term;
+  boundary.command_ordinal = 1;
+  return store_->ApplyLocalBatch(boundary);
+}
+
 bool CycleRaftFsm::HasOperation(const FamilyKey& family,
                                 const std::string& operation_id) const {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -336,6 +386,16 @@ std::string CycleRaftFsm::DebugForTest(const FamilyKey& family,
   bool receipt_found = false;
   const CommitReceiptRecord receipt = core_->ReceiptForTest(
       family, operation_id, &receipt_found);
+  Bytes fence_bytes;
+  FamilyFence fence;
+  std::string fence_error;
+  const bool fence_found =
+      store_->ReadRecord(RecordKind::kFamilyFence,
+                         EncodeFamilyFenceKey(family), &fence_bytes).ok() &&
+      DecodeFamilyFence(fence_bytes, &fence, &fence_error);
+  Digest canonical_digest{};
+  const StoreStatus canonical_status =
+      store_->CanonicalStateDigest(&canonical_digest);
   std::ostringstream out;
   out << "{\"meta\":{\"last_applied_index\":" << meta.last_applied_index
       << ",\"last_applied_term\":" << meta.last_applied_term
@@ -346,7 +406,30 @@ std::string CycleRaftFsm::DebugForTest(const FamilyKey& family,
       << ",\"snapshot_saves\":" << snapshot_saves_
       << ",\"snapshot_loads\":" << snapshot_loads_
       << ",\"last_snapshot_index\":" << last_snapshot_index_
-      << ",\"token\":{";
+      << ",\"canonical_state_digest\":\"" << HexDigest(canonical_digest)
+      << "\",\"canonical_state_ok\":" << (canonical_status.ok() ? "true" : "false")
+      << ",\"fence\":{";
+  if (fence_found) {
+    out << "\"found\":true"
+        << ",\"data_epoch\":" << fence.data_epoch
+        << ",\"family_incarnation\":" << fence.family_incarnation
+        << ",\"current_root_generation\":" << fence.current_root_generation
+        << ",\"highest_generation\":" << fence.highest_generation
+        << ",\"current_root_locked_ttl\":" <<
+            static_cast<unsigned>(fence.current_root_locked_ttl)
+        << ",\"current_root_locked_ttl_ms\":" << fence.current_root_locked_ttl_ms
+        << ",\"root_expire_at_highwater_ms\":" << fence.root_expire_at_highwater_ms
+        << ",\"last_commit_seq\":" << fence.last_commit_seq
+        << ",\"last_accepted_wall_time_ms\":" << fence.last_accepted_wall_time_ms
+        << ",\"max_issued_commit_not_after_ms\":" << fence.max_issued_commit_not_after_ms
+        << ",\"token_barrier_highwater_ms\":" << fence.token_barrier_highwater_ms
+        << ",\"receipt_barrier_highwater_ms\":" << fence.receipt_barrier_highwater_ms
+        << ",\"lease_barrier_highwater_ms\":" << fence.lease_barrier_highwater_ms
+        << ",\"prune_barrier_highwater_ms\":" << fence.prune_barrier_highwater_ms;
+  } else {
+    out << "\"found\":false";
+  }
+  out << "},\"token\":{";
   if (lookup.has_token) {
     out << "\"found\":true"
         << ",\"canonical_hex\":\"" << BytesHex(EncodeLookupToken(lookup.token)) << "\""
@@ -385,6 +468,13 @@ std::int64_t CycleRaftFsm::SnapshotLoadsForTest() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return snapshot_loads_;
 }
+
+#if DFKV_CYCLESTORE_STORE_FAULT_API
+void CycleRaftFsm::InjectFailureForTest(StoreFault fault) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  store_->InjectFailureForTest(fault);
+}
+#endif
 
 void CycleRaftFsm::on_apply(braft::Iterator& iter) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -456,20 +546,23 @@ void CycleRaftFsm::on_apply(braft::Iterator& iter) {
           request, iter.index(), iter.term(), frame.now_ms);
       const LookupResult result = command_type == RaftCommandType::kReadBarrier
           ? core_->ReadLookup(command) : core_->IssueLookup(command);
-      if (command_type == RaftCommandType::kReadBarrier) {
-        JournalEntry barrier_metadata;
-        barrier_metadata.apply_index = raft_index;
-        barrier_metadata.term = raft_term;
-        barrier_metadata.command_ordinal = 1;
-        const StoreStatus barrier_status = store_->ApplyLocalBatch(barrier_metadata);
-        if (!barrier_status.ok()) {
-          butil::Status status(EIO, "persist READ_BARRIER metadata: %s",
-                                barrier_status.detail.c_str());
-          iter.set_error_and_rollback(1, &status);
-          return;
-        }
+      if (result.result == FsmResult::kUnavailable) {
+        butil::Status status(EIO, "lookup storage failure: %s",
+                              core_->LastErrorForTest().c_str());
+        iter.set_error_and_rollback(1, &status);
+        return;
       }
-      const v1::LookupResponse response = LookupResponseFromFsm(result);
+      const StoreStatus boundary = PersistCommandBoundary(raft_index, raft_term);
+      if (!boundary.ok()) {
+        butil::Status status(EIO, "lookup command boundary failure: %s",
+                              boundary.detail.c_str());
+        iter.set_error_and_rollback(1, &status);
+        return;
+      }
+      outer_applied_index_ = raft_index;
+      outer_applied_term_ = raft_term;
+      const v1::LookupResponse response = LookupResponseFromFsm(
+          result, command.requested_ttl);
       Complete(iter.done(), iter, response);
       LOG(INFO) << "CYCLE_BUSINESS_LOOKUP mode="
                 << (command_type == RaftCommandType::kReadBarrier
@@ -489,7 +582,32 @@ void CycleRaftFsm::on_apply(braft::Iterator& iter) {
       }
       const CommitResult result = core_->ApplyCommit(CommitCommandFromProto(
           request, iter.index(), iter.term(), frame.now_ms));
-      const v1::CommitResponse response = CommitResponseFromFsm(result);
+      if (result.result == FsmResult::kUnavailable) {
+        butil::Status status(EIO, "commit storage failure: %s",
+                              core_->LastErrorForTest().c_str());
+        iter.set_error_and_rollback(1, &status);
+        return;
+      }
+      LookupToken token;
+      std::string decode_error;
+      const std::string& canonical = request.token().canonical_payload();
+      const Bytes token_bytes(canonical.begin(), canonical.end());
+      bool has_final_receipt = false;
+      if (DecodeLookupToken(token_bytes, &token, &decode_error)) {
+        (void)core_->ReceiptForTest(token.family, token.operation_id,
+                                    &has_final_receipt);
+      }
+      const StoreStatus boundary = PersistCommandBoundary(raft_index, raft_term);
+      if (!boundary.ok()) {
+        butil::Status status(EIO, "commit command boundary failure: %s",
+                              boundary.detail.c_str());
+        iter.set_error_and_rollback(1, &status);
+        return;
+      }
+      outer_applied_index_ = raft_index;
+      outer_applied_term_ = raft_term;
+      const v1::CommitResponse response = CommitResponseFromFsm(
+          result, has_final_receipt);
       Complete(iter.done(), iter, response);
       LOG(INFO) << "CYCLE_BUSINESS_COMMIT index=" << iter.index()
                 << " result=" << FsmResultName(result.result)
@@ -512,6 +630,21 @@ void CycleRaftFsm::on_apply(braft::Iterator& iter) {
       command.term = iter.term();
       command.now_ms = frame.now_ms;
       const FsmResult result = core_->Collect(command);
+      if (result == FsmResult::kUnavailable) {
+        butil::Status status(EIO, "GC storage failure: %s",
+                              core_->LastErrorForTest().c_str());
+        iter.set_error_and_rollback(1, &status);
+        return;
+      }
+      const StoreStatus boundary = PersistCommandBoundary(raft_index, raft_term);
+      if (!boundary.ok()) {
+        butil::Status status(EIO, "GC command boundary failure: %s",
+                              boundary.detail.c_str());
+        iter.set_error_and_rollback(1, &status);
+        return;
+      }
+      outer_applied_index_ = raft_index;
+      outer_applied_term_ = raft_term;
       const std::string response = "GC:" + std::to_string(
           static_cast<std::uint32_t>(result)) + ":" + FsmResultName(result);
       CompleteText(iter.done(), iter, response);
@@ -526,12 +659,46 @@ void CycleRaftFsm::on_snapshot_save(braft::SnapshotWriter* writer,
                                      braft::Closure* done) {
   brpc::ClosureGuard guard(done);
   std::lock_guard<std::mutex> lock(mutex_);
+  ShardMeta before;
+  StoreStatus before_status = store_->ReadMeta(&before);
+  if (!before_status.ok() || before.last_applied_index > outer_applied_index_) {
+    done->status().set_error(EIO, "business checkpoint is ahead of braft or unreadable");
+    return;
+  }
+  // Configuration/no-op entries do not reach on_apply, but the callbacks below
+  // track their exact outer applied index/term. Close only that demonstrated
+  // non-DATA interval before taking the checkpoint. A real missing DATA entry
+  // would have produced the same unresolved Store position and is fatal here.
+  for (std::uint64_t next = before.last_applied_index + 1;
+       next < outer_applied_index_ || next == outer_applied_index_;
+       ++next) {
+    JournalEntry gap;
+    gap.apply_index = next;
+    gap.term = next == 1 ? 1 : outer_applied_term_;
+    gap.command_ordinal = 1;
+    before_status = store_->ApplyLocalBatch(gap);
+    if (!before_status.ok()) break;
+    ++before.last_applied_index;
+    before.last_applied_term = gap.term;
+  }
+  if (!before_status.ok() || before.last_applied_index != outer_applied_index_ ||
+      before.last_applied_term != outer_applied_term_) {
+    done->status().set_error(EIO,
+        "cannot bind checkpoint to braft applied index/term: %s",
+        before_status.detail.c_str());
+    return;
+  }
   CheckpointInfo info;
   const std::string db_destination = writer->get_path() + "/db";
   const StoreStatus status = store_->CreateCheckpoint(db_destination, &info);
   if (!status.ok()) {
     done->status().set_error(EIO, "business checkpoint failed: %s",
                              status.detail.c_str());
+    return;
+  }
+  if (info.descriptor.last_included_index != outer_applied_index_ ||
+      info.descriptor.last_included_term != outer_applied_term_) {
+    done->status().set_error(EIO, "braft/business snapshot identity mismatch");
     return;
   }
   for (const CheckpointManifestEntry& entry : info.manifest) {
@@ -568,6 +735,11 @@ void CycleRaftFsm::on_snapshot_save(braft::SnapshotWriter* writer,
 
 int CycleRaftFsm::on_snapshot_load(braft::SnapshotReader* reader) {
   std::lock_guard<std::mutex> lock(mutex_);
+  braft::SnapshotMeta outer_meta;
+  if (reader->load_meta(&outer_meta) != 0) {
+    LOG(ERROR) << "CYCLE_BUSINESS_SNAPSHOT_OUTER_META_INVALID";
+    return -1;
+  }
   std::vector<std::string> files;
   reader->list_files(&files);
   const auto has = [&files](const std::string& name) {
@@ -589,6 +761,17 @@ int CycleRaftFsm::on_snapshot_load(braft::SnapshotReader* reader) {
       !ParseDigest(std::string(canonical_bytes.begin(), canonical_bytes.end()),
                    &expected.canonical_state_digest)) {
     LOG(ERROR) << "CYCLE_BUSINESS_SNAPSHOT_DESCRIPTOR_INVALID error=" << error;
+    return -1;
+  }
+  if (expected.descriptor.last_included_index !=
+          static_cast<std::uint64_t>(outer_meta.last_included_index()) ||
+      expected.descriptor.last_included_term !=
+          static_cast<std::uint64_t>(outer_meta.last_included_term())) {
+    LOG(ERROR) << "CYCLE_BUSINESS_SNAPSHOT_IDENTITY_MISMATCH braft_index="
+               << outer_meta.last_included_index()
+               << " braft_term=" << outer_meta.last_included_term()
+               << " business_index=" << expected.descriptor.last_included_index
+               << " business_term=" << expected.descriptor.last_included_term;
     return -1;
   }
   expected.manifest = expected.descriptor.manifest;
@@ -643,6 +826,8 @@ int CycleRaftFsm::on_snapshot_load(braft::SnapshotReader* reader) {
     return -1;
   }
   ++snapshot_loads_;
+  outer_applied_index_ = static_cast<std::uint64_t>(outer_meta.last_included_index());
+  outer_applied_term_ = static_cast<std::uint64_t>(outer_meta.last_included_term());
   last_snapshot_index_ = expected.descriptor.last_included_index;
   LOG(INFO) << "CYCLE_BUSINESS_SNAPSHOT_LOAD index=" << last_snapshot_index_
             << " term=" << expected.descriptor.last_included_term
@@ -652,11 +837,29 @@ int CycleRaftFsm::on_snapshot_load(braft::SnapshotReader* reader) {
 }
 
 void CycleRaftFsm::on_leader_start(std::int64_t term) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (term >= 0) outer_applied_term_ = static_cast<std::uint64_t>(term);
+  }
   LOG(INFO) << "CYCLE_BUSINESS_LEADER_START term=" << term;
 }
 
 void CycleRaftFsm::on_leader_stop(const butil::Status& status) {
   LOG(INFO) << "CYCLE_BUSINESS_LEADER_STOP status=" << status;
+}
+
+void CycleRaftFsm::on_start_following(const braft::LeaderChangeContext& ctx) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (ctx.term() >= 0) outer_applied_term_ = static_cast<std::uint64_t>(ctx.term());
+}
+
+void CycleRaftFsm::on_configuration_committed(const braft::Configuration&,
+                                               std::int64_t index) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (index >= 0) {
+    outer_applied_index_ = std::max<std::uint64_t>(
+        outer_applied_index_, static_cast<std::uint64_t>(index));
+  }
 }
 
 void CycleRaftFsm::on_error(const braft::Error& error) {

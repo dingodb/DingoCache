@@ -205,6 +205,54 @@ int CrashChildMain(const std::string& path) {
   return 92;
 }
 
+void TestFaultInjectionPreservesWriteBoundaries() {
+  TempDirectory temp("fault-injection");
+  REQUIRE(fs::create_directories(temp.path));
+  auto store = OpenStore(temp.path, true);
+  REQUIRE(store != nullptr);
+  store->InjectFailureForTest(StoreFault::kWrite);
+  StoreStatus status = store->ApplyLocalBatch(FixtureEntry(1));
+  CHECK(status.error == StoreError::kIoError);
+  CHECK(status.detail.find("injected Store fault: RocksDB Write failed") != std::string::npos);
+  ShardMeta meta;
+  REQUIRE(StoreOk(store->ReadMeta(&meta)));
+  CHECK(meta.last_applied_index == 0);
+  Bytes value;
+  CHECK(store->ReadRecord(RecordKind::kFamilyFence, FixtureFamilyKey(), &value).error == StoreError::kNotFound);
+
+  REQUIRE(StoreOk(store->ApplyLocalBatch(FixtureEntry(1))));
+  store->InjectFailureForTest(StoreFault::kReadMetaAfterWrite);
+  status = store->ApplyLocalBatch(FixtureEntry(2));
+  REQUIRE(status.ok());
+  status = store->ReadMeta(&meta);
+  CHECK(status.error == StoreError::kIoError);
+  CHECK(status.detail.find("ReadMeta after successful Write") != std::string::npos);
+  REQUIRE(StoreOk(store->ReadMeta(&meta)));
+  CHECK(meta.last_applied_index == 2);
+  REQUIRE(StoreOk(store->ApplyLocalBatch(FixtureEntry(3))));
+  REQUIRE(StoreOk(store->ReadMeta(&meta)));
+  CHECK(meta.last_applied_index == 3);
+  Digest durable{};
+  REQUIRE(StoreOk(store->CanonicalStateDigest(&durable)));
+  store.reset();
+  store = OpenStore(temp.path);
+  REQUIRE(store != nullptr);
+  Digest recovered{};
+  REQUIRE(StoreOk(store->CanonicalStateDigest(&recovered)));
+  CHECK(recovered == durable);
+  store->InjectFailureForTest(StoreFault::kDeriveLink);
+  REQUIRE(StoreOk(store->ApplyLocalBatch(FixtureEntry(4))));
+  CHECK(store->ConsumeFailureForTest(StoreFault::kDerivePrune) == false);
+  CHECK(store->ConsumeFailureForTest(StoreFault::kDeriveLink));
+  CHECK(store->ConsumeFailureForTest(StoreFault::kDeriveLink) == false);
+  store->InjectFailureForTest(StoreFault::kDerivePrune);
+  REQUIRE(StoreOk(store->ApplyLocalBatch(FixtureEntry(5))));
+  CHECK(store->ConsumeFailureForTest(StoreFault::kDerivePrune));
+  REQUIRE(StoreOk(store->ApplyLocalBatch(FixtureEntry(6))));
+  REQUIRE(StoreOk(store->ReadMeta(&meta)));
+  CHECK(meta.last_applied_index == 6);
+}
+
 void TestKillNineAfterAtomicBatch() {
   TempDirectory temp("kill-nine");
   REQUIRE(fs::create_directories(temp.path));
@@ -351,6 +399,7 @@ int main(int argc, char** argv) {
   using namespace dfkv::cyclestore;
   if (argc == 3 && std::string(argv[1]) == "--kill-child") return CrashChildMain(argv[2]);
   test::suite.Case("AtomicApplyAndConflictRecovery", TestAtomicApplyAndConflictRecovery);
+  test::suite.Case("FaultInjectionPreservesWriteBoundaries", TestFaultInjectionPreservesWriteBoundaries);
   test::suite.Case("KillNineAfterAtomicBatch", TestKillNineAfterAtomicBatch);
   test::suite.Case("MissingCurrentNeverColdInitializesExistingContent", TestMissingCurrentNeverColdInitializesExistingContent);
   test::suite.Case("CheckpointDigestAndTailReplay", TestCheckpointDigestAndTailReplay);

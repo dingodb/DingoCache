@@ -284,6 +284,31 @@ void TestAllRecordRoundTrips() {
   expiry.expected_gc_at_ms = -1;
   expiry.object_apply_index = 13;
   ExpectRoundTrip(expiry, EncodeExpiryIndex, DecodeExpiryIndex);
+
+  EvidenceCapabilityRecord capability;
+  capability.family = SampleFamily();
+  capability.data_epoch = 11;
+  capability.family_incarnation = 2;
+  capability.root_generation = 3;
+  capability.root_locked_ttl = TtlClass::k1h;
+  capability.expected_tip.node_id = PatternId(20);
+  capability.expected_tip.node_incarnation = PatternId(21);
+  capability.expected_tip.page_hash = {0xaa, 0xbb};
+  capability.expected_tip.depth = 1;
+  capability.canonical_path_digest = PatternDigest(22);
+  capability.complete_page_evidence_digest = PatternDigest(23);
+  capability.validated_apply_index = 13;
+  capability.page_count = 2;
+  const Bytes capability_key = EncodeEvidenceCapabilityKey(
+      EvidenceCapabilityKey{capability.family, capability.canonical_path_digest});
+  EvidenceCapabilityKey decoded_capability_key;
+  std::string capability_error;
+  REQUIRE(DecodeEvidenceCapabilityKey(capability_key, &decoded_capability_key,
+                                      &capability_error));
+  CHECK(EncodeFamilyKey(decoded_capability_key.family) ==
+        EncodeFamilyKey(capability.family));
+  CHECK(decoded_capability_key.canonical_path_digest == capability.canonical_path_digest);
+  ExpectRoundTrip(capability, EncodeEvidenceCapability, DecodeEvidenceCapability);
 }
 
 void TestMalformedAndVersionedDecoding() {
@@ -312,6 +337,103 @@ void TestMalformedAndVersionedDecoding() {
   CHECK(!DecodeFamilyKey(Bytes{0, 0, 0, 5, 'a'}, &decoded_family_key, &error));
   std::uint64_t snapshot = 0;
   CHECK(!DecodeCheckpointKey(EncodeCheckpointLatestKey(), &snapshot, &error));
+}
+
+void TestIndependentValueGoldenRecords() {
+  FamilyFence fence;
+  fence.data_epoch = 2;
+  fence.family_incarnation = 3;
+  fence.current_root_generation = 4;
+  fence.highest_generation = 5;
+  fence.current_root_locked_ttl = TtlClass::k5m;
+  fence.current_root_locked_ttl_ms = 300000;
+  fence.root_expire_at_highwater_ms = -1;
+  fence.last_commit_seq = 6;
+  fence.last_accepted_wall_time_ms = -2;
+  fence.max_issued_commit_not_after_ms = 7;
+  fence.token_barrier_highwater_ms = 8;
+  fence.receipt_barrier_highwater_ms = 9;
+  fence.lease_barrier_highwater_ms = 10;
+  fence.prune_barrier_highwater_ms = 11;
+  fence.final_fence_gc_at_ms = 12;
+  const std::string fence_golden =
+      "00000001"                    // schema v1
+      "0000000000000002"            // data_epoch
+      "0000000000000003"            // family_incarnation
+      "0000000000000004"            // current_root_generation
+      "0000000000000005"            // highest_generation
+      "01"                        // TTL_5M
+      "00000000000493e0"          // locked TTL 300000ms
+      "7fffffffffffffff"          // root expire -1 (signed-key encoding)
+      "0000000000000006"            // last_commit_seq
+      "7ffffffffffffffe"          // last accepted -2
+      "8000000000000007"            // max issued commit-not-after
+      "8000000000000008"            // token barrier
+      "8000000000000009"            // receipt barrier
+      "800000000000000a"            // lease barrier
+      "800000000000000b"            // prune barrier
+      "800000000000000c";           // final fence gc_at
+  CHECK(EncodeFamilyFence(fence) == BytesFromHex(fence_golden));
+
+  OperationRecord operation;
+  operation.state = OperationState::kFinal;
+  operation.requested_ttl = TtlClass::k1h;
+  operation.canonical_lookup_token_payload = {0xaa, 0xbb};
+  operation.token_auth = {0xcc};
+  operation.auth_key_id = 4;
+  operation.has_final_receipt = true;
+  operation.final_receipt.outcome = 2;
+  operation.final_receipt.logical_commit_applied = true;
+  operation.final_receipt.billing_eligible_for_new_cycle = true;
+  operation.final_receipt.root_generation = 7;
+  operation.final_receipt.observed_current_generation = 8;
+  operation.final_receipt.accepted_at_ms = 9;
+  operation.final_receipt.apply_index = 10;
+  operation.final_receipt.locked_ttl = TtlClass::k5m;
+  operation.final_receipt.lease_id = PatternId(0);
+  operation.final_receipt.lease_expire_at_ms = 11;
+  operation.final_receipt.new_node_count = 12;
+  operation.receipt_final_state_at_ms = 13;
+  operation.receipt_gc_at_ms = 14;
+  operation.token_apply_index = 5;
+  operation.token_expired = true;
+  const std::string zero_32(64, '0');
+  const std::string operation_golden =
+      "00000001"                    // schema
+      "02"                        // FINAL
+      "02"                        // TTL_1H
+      "00000002aabb"                // canonical token LP32 + bytes
+      "00000001cc"                  // token auth LP32 + byte
+      "00000004"                    // auth_key_id
+      + zero_32 +                   // zero lookup_input_digest
+      zero_32 +                     // zero commit_input_digest
+      "01"                        // has FINAL receipt
+      "00000002"                    // outcome root_cycle_created
+      "01"                          // logical_commit_applied
+      "01"                          // billing_eligible
+      "0000000000000007"            // root generation
+      "0000000000000008"            // observed current generation
+      "0000000000000009"            // accepted_at
+      "000000000000000a"            // apply_index
+      "01"                          // locked TTL_5M
+      "000102030405060708090a0b0c0d0e0f"  // lease_id
+      "800000000000000b"            // lease_expire_at_ms
+      "0000000c"                    // new_node_count
+      + zero_32 +                   // path digest
+      zero_32 +                     // receipt digest
+      "800000000000000d"            // final_state_at
+      "800000000000000e"            // receipt_gc_at
+      "0000000000000005"            // token_apply_index
+      "01"                          // token_expired
+      "00";                         // legacy commit input digest semantics
+  const Bytes encoded_operation = EncodeOperationRecord(operation);
+  CHECK(encoded_operation == BytesFromHex(operation_golden));
+  Bytes legacy_operation = encoded_operation;
+  legacy_operation.pop_back();
+  OperationRecord decoded_legacy;
+  std::string legacy_error;
+  REQUIRE(DecodeOperationRecord(legacy_operation, &decoded_legacy, &legacy_error));
+  CHECK(!decoded_legacy.commit_input_semantic_v2);
 }
 
 void TestFieldLevelEvidenceMutation() {
@@ -506,6 +628,7 @@ int main() {
   test::suite.Case("KeyRoundTripsAndSignedOrdering", TestKeyRoundTripsAndSignedOrdering);
   test::suite.Case("AllRecordRoundTrips", TestAllRecordRoundTrips);
   test::suite.Case("MalformedAndVersionedDecoding", TestMalformedAndVersionedDecoding);
+  test::suite.Case("IndependentValueGoldenRecords", TestIndependentValueGoldenRecords);
   test::suite.Case("FieldLevelEvidenceMutation", TestFieldLevelEvidenceMutation);
   test::suite.Case("DeterministicIdentityDerivation", TestDeterministicIdentityDerivation);
   test::suite.Case("DistinctOversizedInputsFailWithoutIdentity", TestDistinctOversizedInputsFailWithoutIdentity);

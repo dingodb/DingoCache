@@ -220,6 +220,9 @@ if(DFKV_BUILD_TESTS)
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/sim_cuda)
 
   file(GLOB_RECURSE DFKV_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/*_test.cc)
+  # CycleStore tests register with their module's own include/link scope when
+  # DFKV_BUILD_CYCLESTORE=ON; they never belong to generic dfkv_core targets.
+  list(FILTER DFKV_TESTS EXCLUDE REGEX "/test/cyclestore/")
   # rdma_loopback_test needs the RDMA transport/server symbols -> RDMA build only.
   list(REMOVE_ITEM DFKV_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/test/transport/rdma_loopback_test.cc)
   list(REMOVE_ITEM DFKV_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/test/transport/rdma_mw_test.cc)

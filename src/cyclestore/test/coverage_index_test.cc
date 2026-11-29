@@ -154,6 +154,86 @@ TEST(CoverageIndex, PruneThenInsertIntoEarlierSubtree) {
   EXPECT_TRUE(index.ValidateInvariants());
 }
 
+TEST(CoverageIndex, InvalidPrimitivesLeaveGraphUnchanged) {
+  CoverageIndex index;
+  const NodeId a = index.Link(index.root()).node;
+  const NodeId a2 = index.Link(a).node;
+  index.ApplyPathMax(a2, Lease(500, 1, 7));
+  const std::size_t nodes_before = index.node_count();
+  const std::size_t identities_before = index.allocated_identity_count();
+  const std::uint64_t a_incarnation = index.incarnation(a);
+  const std::uint64_t a2_incarnation = index.incarnation(a2);
+
+  const LinkResult invalid_link = index.Link(kInvalidNodeId);
+  EXPECT_EQ(invalid_link.node, kInvalidNodeId);
+  EXPECT_EQ(invalid_link.incarnation, 0);
+  EXPECT_FALSE(index.PruneLeaf(a, a_incarnation));
+  EXPECT_FALSE(index.PruneLeaf(a, a_incarnation + 1));
+  EXPECT_FALSE(index.PruneLeaf(a2, a2_incarnation + 1));
+
+  EXPECT_EQ(index.node_count(), nodes_before);
+  EXPECT_EQ(index.allocated_identity_count(), identities_before);
+  EXPECT_EQ(index.parent(a), index.root());
+  EXPECT_EQ(index.parent(a2), a);
+  EXPECT_EQ(index.incarnation(a), a_incarnation);
+  EXPECT_EQ(index.incarnation(a2), a2_incarnation);
+  ExpectCover(index.PointQuery(index.root()), {500, 1, 7});
+  ExpectCover(index.PointQuery(a), {500, 1, 7});
+  ExpectCover(index.PointQuery(a2), {500, 1, 7});
+  EXPECT_TRUE(index.ValidateInvariants());
+}
+
+TEST(CoverageIndex, RootFenceResetRejectsStaleIncarnation) {
+  CoverageIndex index;
+  const std::uint64_t old_root_incarnation = index.incarnation(index.root());
+  const LinkResult old_a = index.Link(index.root());
+  index.ApplyPathMax(old_a.node, Lease(500, 1, 1));
+  ASSERT_TRUE(index.PruneLeaf(old_a.node, old_a.incarnation));
+  ASSERT_TRUE(index.ResetRoot(old_root_incarnation));
+  const std::uint64_t reset_root_incarnation = index.incarnation(index.root());
+  EXPECT_NE(reset_root_incarnation, old_root_incarnation);
+  ExpectCover(index.PointQuery(index.root()), {});
+  EXPECT_FALSE(index.ResetRoot(old_root_incarnation));
+  EXPECT_EQ(index.incarnation(index.root()), reset_root_incarnation);
+  EXPECT_FALSE(index.PruneLeaf(old_a.node, old_a.incarnation));
+
+  const LinkResult new_a = index.Link(index.root());
+  EXPECT_NE(new_a.incarnation, old_a.incarnation);
+  EXPECT_FALSE(index.ResetRoot(reset_root_incarnation));
+  ASSERT_TRUE(index.PruneLeaf(new_a.node, new_a.incarnation));
+  ASSERT_TRUE(index.ResetRoot(reset_root_incarnation));
+  EXPECT_TRUE(index.ValidateInvariants());
+}
+
+TEST(CoverageIndex, WriterDomainRejectsForeignMutationWhenEnabled) {
+#ifdef DFKV_CYCLESTORE_ENFORCE_WRITER_DOMAIN
+  CoverageIndex index;
+  const LinkResult a = index.Link(index.root());
+  CoverageIndex root_only;
+  const std::uint64_t root_incarnation = root_only.incarnation(root_only.root());
+  LinkResult wrong_link;
+  Cover wrong_mark;
+  bool wrong_prune = true;
+  bool wrong_reset = true;
+  std::thread foreign_writer([&] {
+    wrong_link = index.Link(index.root());
+    wrong_mark = index.ApplyPathMax(index.root(), Lease(999, 1, 99));
+    wrong_prune = index.PruneLeaf(a.node, a.incarnation);
+    wrong_reset = root_only.ResetRoot(root_incarnation);
+  });
+  foreign_writer.join();
+  EXPECT_EQ(wrong_link.node, kInvalidNodeId);
+  ExpectCover(wrong_mark, {});
+  EXPECT_FALSE(wrong_prune);
+  EXPECT_FALSE(wrong_reset);
+  EXPECT_TRUE(index.contains(a.node));
+  ExpectCover(index.PointQuery(index.root()), {});
+  EXPECT_EQ(root_only.incarnation(root_only.root()), root_incarnation);
+#else
+  SUCCEED() << "Writer-domain enforcement is enabled only for Debug builds";
+#endif
+}
+
 TEST(CoverageIndex, Deep16000ColdBuildAndHotPointRenewal) {
   constexpr int kPages = 16000;
   constexpr int kHotIterations = 5000;

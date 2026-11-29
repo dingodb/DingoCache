@@ -67,10 +67,13 @@ class Projection:
         self.tokens = {}
         self.known = {ROOT}
         self.serials = {ROOT: 0}
+        self.node_ids = {ROOT: 0}
         self.next_node_id = 1
+        self.operation_leases = {}
         self.event_seq = 0
         self.projection_seq = 0
         self.comparisons = 0
+        self.invalid_primitive_probes = 0
         self.oracle_token_read_apply_indices: list[int] = []
 
     def serial(self, path: tuple[str, ...]) -> int:
@@ -152,6 +155,9 @@ class Projection:
                 "accepted_at_ms": accepted_at_ms,
             }
         )
+        had_receipt = token.operation_id in self.store.receipts
+        lease_ids_before = set(self.store.leases)
+        nodes_before = dict(self.store.nodes)
         decision = self.store.commit(
             token,
             seconds(prefill_completed_at_ms),
@@ -159,27 +165,45 @@ class Projection:
             path,
         )
         self.events[-1]["result"] = asdict(decision)
+        self.events[-1]["receipt_replay"] = had_receipt
+        new_lease_ids = set(self.store.leases) - lease_ids_before
         if decision.logical_commit_applied:
-            new_paths = sorted(set(self.store.nodes) - self.known, key=lambda p: (len(p), p))
-            for new_path in new_paths:
-                parent = new_path[:-1]
-                self.serial(new_path)
-                node = self.store.nodes[new_path]
-                self.last_incarnations[new_path] = node.incarnation
-                node_id = self.next_node_id
-                self.next_node_id += 1
-                self.emit(
-                    f"L {self.projection_seq + 1} {self.serial(new_path)} "
-                    f"{self.serial(parent)} {node.incarnation}",
-                    (self.serial(new_path), node.incarnation, node_id),
+            if had_receipt:
+                # A successful frozen receipt is authoritative: no new lease,
+                # graph mutation, deadline extension, or accidental latest-tip M.
+                assert not new_lease_ids
+                assert self.store.nodes == nodes_before
+                assert token.operation_id in self.operation_leases
+                self.events[-1]["projection"] = "original_receipt_no_side_effect"
+            else:
+                assert len(new_lease_ids) == 1
+                new_paths = sorted(
+                    set(self.store.nodes) - self.known, key=lambda p: (len(p), p)
                 )
-                self.known.add(new_path)
-            lease = self.store.leases[max(self.store.leases)]
-            self.emit(
-                f"M {self.projection_seq + 1} {self.serial(lease.tip)} "
-                f"{milliseconds(lease.expire_at)} {lease.root_generation} {lease.lease_id}",
-                (self.serial(lease.tip), 1),
-            )
+                for new_path in new_paths:
+                    parent = new_path[:-1]
+                    self.serial(new_path)
+                    node = self.store.nodes[new_path]
+                    self.last_incarnations[new_path] = node.incarnation
+                    node_id = self.next_node_id
+                    self.next_node_id += 1
+                    self.emit(
+                        f"L {self.projection_seq + 1} {self.serial(new_path)} "
+                        f"{self.serial(parent)} {node.incarnation}",
+                        (self.serial(new_path), node.incarnation, node_id),
+                    )
+                    self.known.add(new_path)
+                    self.node_ids[new_path] = node_id
+                lease_id = next(iter(new_lease_ids))
+                self.operation_leases[token.operation_id] = lease_id
+                lease = self.store.leases[lease_id]
+                self.emit(
+                    f"M {self.projection_seq + 1} {self.serial(lease.tip)} "
+                    f"{milliseconds(lease.expire_at)} {lease.root_generation} {lease.lease_id}",
+                    (self.serial(lease.tip), 1),
+                )
+        else:
+            assert not new_lease_ids
         if compare:
             self.compare_path(path, max(accepted_at_ms, prefill_completed_at_ms))
         return decision
@@ -194,18 +218,31 @@ class Projection:
                 "drop_fence": drop_fence,
             }
         )
-        before = set(self.store.nodes)
+        before_nodes = dict(self.store.nodes)
         result = self.store.collect(seconds(now_ms), drop_fence=drop_fence)
         self.events[-1]["result"] = result
-        removed = sorted(before - set(self.store.nodes), key=lambda p: (-len(p), p))
+        removed = sorted(
+            set(before_nodes) - set(self.store.nodes), key=lambda p: (-len(p), p)
+        )
         for path in removed:
-            # The pre-collect incarnation is recoverable from the trace's Link.
             incarnation = self.last_incarnations[path]
             self.emit(
                 f"R {self.projection_seq + 1} {self.serial(path)} {incarnation}",
                 (self.serial(path), 1),
             )
             self.known.remove(path)
+            del self.node_ids[path]
+        if result == "fence_dropped":
+            assert self.known == {ROOT}
+            old_root_incarnation = before_nodes[ROOT].incarnation
+            new_root_incarnation = self.store.nodes[ROOT].incarnation
+            assert new_root_incarnation != old_root_incarnation
+            self.emit(
+                f"F {self.projection_seq + 1} {old_root_incarnation} "
+                f"{new_root_incarnation}",
+                (1, new_root_incarnation),
+            )
+            self.last_incarnations[ROOT] = new_root_incarnation
         self.full_check(now_ms)
         return result
 
@@ -287,8 +324,62 @@ class Projection:
         self.emit(f"A {self.projection_seq + 1} {serial} {now_ms}", (serial, depth))
         self.comparisons += 2
 
+    def compare_identity(self, path: tuple[str, ...]) -> None:
+        node = self.store.nodes[path]
+        parent_id = self.node_ids[path[:-1]] if path != ROOT else 2**32 - 1
+        child_count = sum(
+            candidate.parent == path for candidate in self.store.nodes.values()
+        )
+        serial = self.serial(path)
+        self.emit(
+            f"I {self.projection_seq + 1} {serial}",
+            (serial, node.incarnation, parent_id, len(path) - 1, child_count),
+        )
+        self.comparisons += 4
+
+    def invalid_parent_link(self, now_ms: int, full: bool) -> None:
+        self.invalid_primitive_probes += 1
+        self.event_seq += 1
+        self.events.append(
+            {"seq": self.event_seq, "op": "invalid_parent_link", "parent": "0xffffffff"}
+        )
+        serial = (1 << 60) + self.event_seq
+        self.emit(
+            f"L {self.projection_seq + 1} {serial} 4294967295 0", (serial, 0, 4294967295)
+        )
+        if full:
+            self.full_check(now_ms)
+        else:
+            self.compare_identity(ROOT)
+            self.compare_path(ROOT, now_ms)
+
+    def stale_prune_probe(self, path: tuple[str, ...], now_ms: int, full: bool) -> None:
+        self.invalid_primitive_probes += 1
+        self.event_seq += 1
+        incarnation = self.store.nodes[path].incarnation
+        children = sum(node.parent == path for node in self.store.nodes.values())
+        self.events.append(
+            {
+                "seq": self.event_seq,
+                "op": "stale_prune_probe",
+                "path": list(path),
+                "expected_incarnation": incarnation + 1,
+                "child_count": children,
+            }
+        )
+        self.emit(
+            f"R {self.projection_seq + 1} {self.serial(path)} {incarnation + 1}",
+            (self.serial(path), 0),
+        )
+        if full:
+            self.full_check(now_ms)
+        else:
+            self.compare_identity(path)
+            self.compare_path(path, now_ms)
+
     def full_check(self, now_ms: int) -> None:
         for path in sorted(self.known):
+            self.compare_identity(path)
             self.compare_path(path, now_ms)
         self.emit(f"C {self.projection_seq + 1} {now_ms}", (1, len(self.known)))
 
@@ -374,7 +465,52 @@ def deterministic_cases() -> list[tuple[str, int, object]]:
         p.commit("next", milliseconds(300))
         p.full_check(milliseconds(300))
 
+    def receipt_replay(p: Projection) -> None:
+        p.lookup("a-original", A, 0)
+        p.commit("a-original", 0)
+        p.lookup("b-latest", B, milliseconds(10))
+        p.commit("b-latest", milliseconds(10))
+        leases_before = dict(p.store.leases)
+        root_expire_before = p.store.root_expire_at()
+        command_count_before = len(p.commands)
+        replayed = p.commit("a-original", milliseconds(11))
+        assert replayed.outcome == "root_cycle_created"
+        assert replayed.logical_commit_applied
+        assert replayed.accepted_at == 0
+        assert p.store.leases == leases_before
+        assert p.store.root_expire_at() == root_expire_before
+        assert p.store.cover_expire_at(ROOT) == 310
+        assert p.store.cover_expire_at(A) == 300
+        assert p.store.cover_expire_at(B) == 310
+        new_commands = p.commands[command_count_before:]
+        assert new_commands
+        assert all(not command.startswith(("L ", "M ")) for command in new_commands)
+        p.full_check(milliseconds(11))
+
+    def fence_drop(p: Projection) -> None:
+        p.lookup("old-root-operation", A, 0)
+        p.commit("old-root-operation", 0)
+        old_root_incarnation = p.store.nodes[ROOT].incarnation
+        assert p.collect(milliseconds(1000), drop_fence=True) == "fence_dropped"
+        assert p.store.nodes[ROOT].incarnation != old_root_incarnation
+        assert p.commit("old-root-operation", milliseconds(1001)).outcome == "stale_lookup_token"
+        p.lookup("new-root-operation", A, milliseconds(1002))
+        assert p.commit("new-root-operation", milliseconds(1002)).outcome == "root_cycle_created"
+        p.full_check(milliseconds(1002))
+
+    def invalid_primitives(p: Projection) -> None:
+        p.lookup("invalid-parent-base", A, 0)
+        p.commit("invalid-parent-base", 0)
+        p.lookup("invalid-parent-child", A2, milliseconds(1))
+        p.commit("invalid-parent-child", milliseconds(1))
+        p.invalid_parent_link(milliseconds(2), full=True)
+        p.stale_prune_probe(A, milliseconds(2), full=True)
+        p.stale_prune_probe(A2, milliseconds(2), full=True)
+
     return [
+        ("invalid-primitives-preserve-graph", 111, invalid_primitives),
+        ("receipt-replay-zero-side-effect", 109, receipt_replay),
+        ("fence-drop-new-root-incarnation", 110, fence_drop),
         ("sidebranch-shallow-renewal", 101, sidebranch),
         ("late-renew-generation-and-old-mark", 102, late_and_generation),
         ("non-creation-preorder", 103, non_creation_preorder),
@@ -415,9 +551,20 @@ def run_random(p: Projection, operations: int) -> None:
                 p.commit(operation, accepted, compare=False)
                 now_ms = accepted
             compare = step % 16 == 0
-        elif choice < 0.72:
+        elif choice < 0.69:
             if p.known:
                 p.compare_path(rng.choice(sorted(p.known)), now_ms)
+            compare = False
+        elif choice < 0.73:
+            if rng.random() < 0.5:
+                p.invalid_parent_link(now_ms, full=False)
+            else:
+                nonleaves = [
+                    path for path in sorted(p.known)
+                    if any(node.parent == path for node in p.store.nodes.values())
+                ]
+                target = rng.choice(nonleaves) if nonleaves else ROOT
+                p.stale_prune_probe(target, now_ms, full=False)
             compare = False
         elif choice < 0.83:
             p.collect(now_ms, drop_fence=rng.random() < 0.05)
@@ -442,6 +589,111 @@ def run_random(p: Projection, operations: int) -> None:
 
 def respond(lines: list[str], prefix: str) -> list[list[str]]:
     return [line.split() for line in lines if line.startswith(prefix + " ")]
+
+
+def expected_fields(expected: tuple) -> list[str]:
+    op, seq, *values = expected
+    return [op, str(seq), *[str(value) for value in values]]
+
+
+def compare_responses(stdout: str, expected: list[tuple]) -> list[str]:
+    responses = [
+        line.split() for line in stdout.splitlines()
+        if line and not line.startswith(("V ", "Q "))
+    ]
+    problems = []
+    if len(responses) != len(expected):
+        problems.append(f"response count {len(responses)} != {len(expected)}")
+    for actual, wanted in zip(responses, expected):
+        wanted_fields = expected_fields(wanted)
+        if actual != wanted_fields:
+            problems.append(f"actual={actual} expected={wanted_fields}")
+            if len(problems) >= 20:
+                break
+    return problems
+
+
+def minimize_failure(binary: Path, artifacts: Path, stem: str,
+                     commands: list[str], expected: list[tuple],
+                     mode: str, full_projection: Path) -> dict:
+    """Keep causal structural commands; shrink to a failing prefix then drop probes.
+
+    L/M/R/F are retained because removing them can destroy a different failure's
+    preconditions. P/A/I/C are differential probes and are ddmin-removable. The
+    result is minimal within that grammar, not an arbitrary semantic ddmin.
+    """
+    assert len(commands) >= 2 and commands[0].startswith("V ")
+    pairs = list(zip(commands[1:-1], expected))
+    assert len(pairs) == len(commands) - 2
+
+    def run(candidate):
+        command_text = "\n".join([commands[0], *(pair[0] for pair in candidate)]) + "\n"
+        completed = subprocess.run(
+            [str(binary)], input=command_text, text=True,
+            capture_output=True, check=False,
+        )
+        if mode == "runner":
+            failed = completed.returncode != 0
+            problems = [] if failed else compare_responses(
+                completed.stdout, [pair[1] for pair in candidate]
+            )
+        else:
+            problems = compare_responses(
+                completed.stdout, [pair[1] for pair in candidate]
+            )
+            failed = bool(problems)
+        return failed, completed, problems
+
+    failed, _, _ = run(pairs)
+    assert failed, "minimizer requires the original failure to reproduce"
+
+    low, high = 0, len(pairs)
+    while low < high:
+        middle = (low + high) // 2
+        if run(pairs[:middle])[0]:
+            high = middle
+        else:
+            low = middle + 1
+    minimal = list(pairs[:low])
+
+    index = 0
+    while index < len(minimal):
+        if minimal[index][0].split()[0] not in {"P", "A", "I", "C"}:
+            index += 1
+            continue
+        candidate = minimal[:index] + minimal[index + 1:]
+        if run(candidate)[0]:
+            minimal = candidate
+        else:
+            index += 1
+
+    still_fails, actual, problems = run(minimal)
+    assert still_fails
+    min_projection = artifacts / f"{stem}.min.projection"
+    min_output = artifacts / f"{stem}.min.output"
+    min_stderr = artifacts / f"{stem}.min.stderr"
+    min_summary = artifacts / f"{stem}.min.json"
+    next_seq = 1 + max((pair[1][1] for pair in minimal), default=0)
+    min_projection.write_text(
+        "\n".join([commands[0], *(pair[0] for pair in minimal), f"Q {next_seq} 0"]) + "\n",
+        encoding="utf-8",
+    )
+    min_output.write_text(actual.stdout, encoding="utf-8")
+    min_stderr.write_text(actual.stderr, encoding="utf-8")
+    metadata = {
+        "format": "cyclestore-s1-minimized-failure-v1",
+        "failure_mode": mode,
+        "algorithm": "failing prefix + remove P/A/I/C probes while preserving all L/M/R/F",
+        "original_projection_commands": len(pairs),
+        "minimized_projection_commands": len(minimal),
+        "same_failure_reproduced": True,
+        "problems": problems,
+        "full_projection": str(full_projection),
+        "minimized_projection": str(min_projection),
+        "minimized_output": str(min_output),
+    }
+    min_summary.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return metadata
 
 
 def execute_case(binary: Path, artifacts: Path, case: str, seed: int,
@@ -470,10 +722,14 @@ def execute_case(binary: Path, artifacts: Path, case: str, seed: int,
         output_path.with_suffix(".stderr").write_text(completed.stderr, encoding="utf-8")
     actual_lines = completed.stdout.splitlines()
     if completed.returncode != 0:
+        minimized = minimize_failure(
+            binary, artifacts, f"{safe_case}-seed-{seed}", projection.commands,
+            projection.expected, "runner", commands_path,
+        )
         raise AssertionError(
             f"{case}/{seed}: runner rc={completed.returncode}\n"
             f"stderr={completed.stderr[-4000:]}\nstdout={completed.stdout[-1000:]}\n"
-            f"trace={trace_path}"
+            f"trace={trace_path}\nminimized={minimized['minimized_projection']}"
         )
     q = respond(actual_lines, "Q")
     if len(q) != 1 or int(q[0][3]) != 0:
@@ -494,10 +750,15 @@ def execute_case(binary: Path, artifacts: Path, case: str, seed: int,
             if len(mismatches) >= 20:
                 break
     if mismatches:
+        minimized = minimize_failure(
+            binary, artifacts, f"{safe_case}-seed-{seed}", projection.commands,
+            projection.expected, "comparison", commands_path,
+        )
         raise AssertionError(
             f"{case}/{seed}: {len(mismatches)} mismatches\n"
             + "\n".join(mismatches)
-            + f"\ntrace={trace_path}\nprojection={commands_path}"
+            + f"\ntrace={trace_path}\nprojection={commands_path}\n"
+            + f"minimized={minimized['minimized_projection']}"
         )
     return {
         "case": case,
@@ -505,6 +766,7 @@ def execute_case(binary: Path, artifacts: Path, case: str, seed: int,
         "semantic_events": projection.event_seq,
         "projection_commands": len(responses),
         "comparisons": projection.comparisons,
+        "invalid_primitive_probes": projection.invalid_primitive_probes,
         "oracle_token_values": len(projection.oracle_token_read_apply_indices),
         "inconsistencies": 0,
         "trace": str(trace_path),
@@ -521,18 +783,28 @@ def main() -> int:
     parser.add_argument("--seeds", type=int, default=64)
     parser.add_argument("--operations", type=int, default=2000)
     parser.add_argument("--first-seed", type=int, default=20261129)
+    parser.add_argument("--progress-every", type=int, default=0)
     args = parser.parse_args()
     if args.seeds < 1 or args.operations < 1:
         parser.error("seeds and operations must be positive")
+    if args.progress_every < 0:
+        parser.error("progress-every must be non-negative")
     args.artifacts.mkdir(parents=True, exist_ok=True)
     results = []
     for case, seed, driver in deterministic_cases():
         results.append(execute_case(args.binary, args.artifacts, case, seed, driver, 0))
+    completed_events = 0
     for offset in range(args.seeds):
         seed = args.first_seed + offset
-        results.append(
-            execute_case(args.binary, args.artifacts, "random", seed, None, args.operations)
-        )
+        result = execute_case(args.binary, args.artifacts, "random", seed, None, args.operations)
+        results.append(result)
+        completed_events += result["semantic_events"]
+        if args.progress_every and (offset + 1) % args.progress_every == 0:
+            print(
+                f"DIFF_PROGRESS seeds={offset + 1}/{args.seeds} last_seed={seed} "
+                f"semantic_events={completed_events}",
+                flush=True,
+            )
     summary = {
         "format": "cyclestore-s1-diff-result-v1",
         "deterministic_cases": len(deterministic_cases()),
@@ -544,6 +816,7 @@ def main() -> int:
         "semantic_events": sum(result["semantic_events"] for result in results),
         "projection_commands": sum(result["projection_commands"] for result in results),
         "comparisons": sum(result["comparisons"] for result in results),
+        "invalid_primitive_probes": sum(result["invalid_primitive_probes"] for result in results),
         "inconsistencies": sum(result["inconsistencies"] for result in results),
         "read_apply_index_handling": (
             "S0 lookup token values use its apply_index+1 convention and were recorded "
