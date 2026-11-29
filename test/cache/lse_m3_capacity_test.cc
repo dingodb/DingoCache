@@ -1739,8 +1739,9 @@ class RecoveryChildGuard {
   pid_t pid_;
 };
 
-bool RecoveryWaitForReport(int fd, RecoveryChildReport* report,
-                           std::string* error) {
+template <typename Report>
+bool RecoveryWaitForReport(int fd, Report* report, std::string* error,
+                           const char* readiness = "sync-ready") {
   const auto deadline =
       Clock::now() + std::chrono::milliseconds(kRecoveryReadyTimeoutMs);
   for (;;) {
@@ -1748,7 +1749,8 @@ bool RecoveryWaitForReport(int fd, RecoveryChildReport* report,
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
             .count();
     if (remaining <= 0) {
-      *error = "timed out waiting for the crash child's sync-ready report";
+      *error = std::string("timed out waiting for the crash child's ") +
+               readiness + " report";
       return false;
     }
     pollfd waiter{fd, POLLIN, 0};
@@ -2638,6 +2640,10 @@ struct QualityReadback {
   uint64_t verified_payload_bytes = 0;
   QualityCallMetrics metrics;
   std::vector<QualityCallInterval> calls;
+  // Distinct key ids from the same enumeration used by the readback above.
+  // Kept in memory for recovery-generation accounting; raw call samples remain
+  // the timing authority and this vector is not serialized as a substitute.
+  std::vector<uint64_t> resident_ids;
 };
 
 QualityReadback ReadEveryResidentValue(StoreEngine* store, uint64_t first_key,
@@ -2651,6 +2657,8 @@ QualityReadback ReadEveryResidentValue(StoreEngine* store, uint64_t first_key,
     if (keys[i] == keys[i - 1]) ++out.duplicates;
   keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
   out.distinct = keys.size();  // exactly this snapshot is read-eligible
+  out.resident_ids.reserve(keys.size());
+  for (const BlockKey& key : keys) out.resident_ids.push_back(key.digest_lo);
 
   AlignedBuffer read_buffer(kQualityIoCapacity);
   if (!read_buffer) {
@@ -2790,6 +2798,8 @@ struct QualityFinalStats {
   uint64_t slab_payload_crc_failures = 0;
   uint64_t slab_metadata_io_errors = 0;
   uint64_t log_read_crc_failures = 0;
+  uint64_t log_records_relocated = 0;
+  uint64_t log_relocated_bytes = 0;
 };
 
 QualityFinalStats QualityStatsOf(EngineKind kind, const QualityStore& opened) {
@@ -2804,7 +2814,10 @@ QualityFinalStats QualityStatsOf(EngineKind kind, const QualityStore& opened) {
     stats.slab_payload_crc_failures = slab.payload_crc_failures;
     stats.slab_metadata_io_errors = slab.metadata_io_errors;
   } else {
-    stats.log_read_crc_failures = opened.log->GetStats().read_crc_failures;
+    const auto log = opened.log->GetStats();
+    stats.log_read_crc_failures = log.read_crc_failures;
+    stats.log_records_relocated = log.records_relocated;
+    stats.log_relocated_bytes = log.relocated_bytes;
   }
   return stats;
 }
@@ -2817,6 +2830,38 @@ void QualityFinalStatsJson(std::ostringstream* out, const QualityFinalStats& sta
        << ",\"slab_payload_crc_failures\":" << stats.slab_payload_crc_failures
        << ",\"slab_metadata_io_errors\":" << stats.slab_metadata_io_errors
        << ",\"log_read_crc_failures\":" << stats.log_read_crc_failures;
+}
+
+// Relocation write amplification is deliberately per raw run: the denominator
+// is successful CacheDirect payload on this same fresh engine, not a historical
+// fill, requested bytes, or a different run. Unavailable values stay null.
+void QualityRelocationJson(std::ostringstream* out, EngineKind kind,
+                           const QualityFinalStats& stats,
+                           uint64_t admitted_values) {
+  if (kind != EngineKind::kLog) {
+    *out << ",\"log_records_relocated\":null,\"log_relocated_bytes\":null"
+         << ",\"admitted_payload_bytes\":null"
+         << ",\"relocated_bytes_per_admitted_payload_byte\":null"
+         << ",\"relocation_ratio_status\":\"UNKNOWN_NOT_LOG_ENGINE\"";
+    return;
+  }
+  const uint64_t admitted_payload_bytes = admitted_values * kValueBytes;
+  *out << ",\"log_records_relocated\":" << stats.log_records_relocated
+       << ",\"log_relocated_bytes\":" << stats.log_relocated_bytes
+       << ",\"admitted_payload_bytes\":" << admitted_payload_bytes
+       << ",\"relocation_ratio_numerator\":\"log_relocated_bytes (bytes)\""
+       << ",\"relocation_ratio_denominator\":"
+          "\"successful CacheDirect payload bytes on this same fresh run\""
+       << ",\"relocation_ratio_units\":\"bytes/byte\"";
+  if (admitted_payload_bytes == 0) {
+    *out << ",\"relocated_bytes_per_admitted_payload_byte\":null"
+         << ",\"relocation_ratio_status\":\"UNKNOWN_ZERO_ADMITTED_PAYLOAD\"";
+  } else {
+    *out << ",\"relocated_bytes_per_admitted_payload_byte\":"
+         << static_cast<double>(stats.log_relocated_bytes) /
+                static_cast<double>(admitted_payload_bytes)
+         << ",\"relocation_ratio_status\":\"MEASURED\"";
+  }
 }
 
 bool QualityFinalStatsClean(EngineKind kind, const QualityFinalStats& stats) {
@@ -2975,6 +3020,7 @@ QualityIoResult RunQualityIo(EngineKind kind, uint32_t pair, uint32_t order,
   QualityWriteJson(&out, "steady", steady);
   QualityReadbackJson(&out, readback);
   QualityFinalStatsJson(&out, stats);
+  QualityRelocationJson(&out, kind, stats, cold.puts.ok + steady.puts.ok);
   out << ",\"result\":" << JsonString(result.valid ? "VALID" : "FAIL")
       << ",\"violations\":" << JsonStrings(result.violations) << '}';
   reporter->Emit(out.str());
@@ -3110,6 +3156,8 @@ struct QualityZipfPhase {
   QualityLatency hit_latency;
   QualityLatency miss_latency;
   QualityLatency admission_latency;
+  QualityCallMetrics read_metrics;
+  QualityCallMetrics admission_metrics;
   std::vector<QualityCallInterval> read_calls;
   std::vector<QualityCallInterval> admission_calls;
   double wall_seconds = 0;
@@ -3179,6 +3227,12 @@ QualityZipfPhase RunQualityZipfPhase(StoreEngine* store, const QualityTrace& tra
   out.miss_latency = QualityLatencyForStatus(out.read_calls, Status::kNotFound);
   out.admission_latency =
       QualityLatencyForStatus(out.admission_calls, Status::kOk);
+  // Keep the emitted sample order identical to the one-worker request trace.
+  // QualityMetricsOf sorts its input solely to calculate interval unions.
+  auto read_timing = out.read_calls;
+  auto admission_timing = out.admission_calls;
+  out.read_metrics = QualityMetricsOf(&read_timing);
+  out.admission_metrics = QualityMetricsOf(&admission_timing);
   out.wall_seconds = Seconds(Clock::now() - wall_start);
   return out;
 }
@@ -3205,7 +3259,17 @@ void QualityZipfPhaseJson(std::ostringstream* out, const std::string& prefix,
        << phase.payload_mismatch
        << ',' << JsonString(prefix + "_verified_hit_bytes") << ':'
        << phase.verified_hit_bytes
-       << ',' << JsonString(prefix + "_wall_seconds") << ':' << phase.wall_seconds;
+       << ',' << JsonString(prefix + "_wall_seconds") << ':' << phase.wall_seconds
+       << ',' << JsonString(prefix + "_get_api_union_seconds") << ':'
+       << QualitySeconds(phase.read_metrics.api_union_ns)
+       << ',' << JsonString(prefix + "_get_verified_hit_payload_mib_per_second")
+       << ':' << QualityMiBPerSecond(phase.verified_hit_bytes,
+                                     phase.read_metrics.api_union_ns)
+       << ',' << JsonString(prefix + "_admission_api_union_seconds") << ':'
+       << QualitySeconds(phase.admission_metrics.api_union_ns)
+       << ',' << JsonString(prefix + "_admission_successful_payload_mib_per_second")
+       << ':' << QualityMiBPerSecond(phase.admissions.ok * kValueBytes,
+                                     phase.admission_metrics.api_union_ns);
   QualityPutJson(out, prefix + "_admission_put", phase.admissions);
   QualityLatencyJson(out, prefix + "_hit_range_direct_latency", phase.hit_latency);
   QualityLatencyJson(out, prefix + "_miss_range_direct_latency", phase.miss_latency);
@@ -3224,6 +3288,8 @@ struct QualityZipfResult {
   std::vector<std::string> violations;
   uint64_t evictions = 0;
   double hit_fraction = 0;
+  double get_mib_s = 0;
+  double admission_mib_s = 0;
   double hit_p50_ns = 0;
   double hit_p99_ns = 0;
   double miss_p50_ns = 0;
@@ -3293,6 +3359,11 @@ QualityZipfResult RunQualityZipf(EngineKind kind, uint32_t pair, uint32_t order,
   result.hit_fraction =
       measured.requests == 0 ? 0.0
                             : static_cast<double>(measured.hits) / measured.requests;
+  result.get_mib_s = QualityMiBPerSecond(measured.verified_hit_bytes,
+                                         measured.read_metrics.api_union_ns);
+  result.admission_mib_s =
+      QualityMiBPerSecond(measured.admissions.ok * kValueBytes,
+                          measured.admission_metrics.api_union_ns);
   result.hit_p50_ns = measured.hit_latency.p50_ns;
   result.hit_p99_ns = measured.hit_latency.p99_ns;
   result.miss_p50_ns = measured.miss_latency.p50_ns;
@@ -3319,6 +3390,8 @@ QualityZipfResult RunQualityZipf(EngineKind kind, uint32_t pair, uint32_t order,
   QualityZipfPhaseJson(&out, "warmup", warmup);
   QualityZipfPhaseJson(&out, "measured", measured);
   QualityFinalStatsJson(&out, stats);
+  QualityRelocationJson(&out, kind, stats,
+                        warmup.admissions.ok + measured.admissions.ok);
   out << ",\"result\":" << JsonString(result.valid ? "VALID" : "FAIL")
       << ",\"violations\":" << JsonStrings(result.violations) << '}';
   reporter->Emit(out.str());
@@ -3340,6 +3413,114 @@ void QualitySeriesJson(std::ostringstream* out, const std::string& name,
        << ',' << JsonString(name + "_min") << ':' << minimum
        << ',' << JsonString(name + "_max") << ':' << maximum
        << ',' << JsonString(name + "_spread") << ':' << maximum - minimum;
+}
+
+// The performance verdict is fixed before any timing is collected. A metric
+// passes only when every valid paired run meets strict non-inferiority; it fails
+// only when every pair is on the failing side. Mixed signs or missing/invalid
+// pairs are INCONCLUSIVE, never replaced with a tolerance or median-only claim.
+enum class QualityPerformanceVerdict { kPass, kFail, kInconclusive };
+
+const char* QualityPerformanceVerdictName(QualityPerformanceVerdict verdict) {
+  switch (verdict) {
+    case QualityPerformanceVerdict::kPass: return "PASS";
+    case QualityPerformanceVerdict::kFail: return "FAIL";
+    case QualityPerformanceVerdict::kInconclusive: return "INCONCLUSIVE";
+  }
+  return "INCONCLUSIVE";
+}
+
+struct QualityPairedValue {
+  uint32_t pair = 0;
+  double slab = 0;
+  double log = 0;
+};
+
+struct QualityPerformanceComparison {
+  QualityPerformanceVerdict verdict = QualityPerformanceVerdict::kInconclusive;
+  std::vector<QualityPairedValue> values;
+};
+
+QualityPerformanceComparison CompareQualityPairs(
+    std::vector<QualityPairedValue> values, bool higher_is_better) {
+  QualityPerformanceComparison comparison;
+  comparison.values = std::move(values);
+  bool present[kStandardRepetitions] = {};
+  bool complete = comparison.values.size() == kStandardRepetitions;
+  for (const auto& value : comparison.values) {
+    if (value.pair >= kStandardRepetitions || present[value.pair]) {
+      complete = false;
+    } else {
+      present[value.pair] = true;
+    }
+  }
+  if (!complete) return comparison;
+  bool all_pass = true;
+  bool all_fail = true;
+  for (const auto& value : comparison.values) {
+    const bool pass = higher_is_better ? value.log >= value.slab
+                                       : value.log <= value.slab;
+    all_pass = all_pass && pass;
+    all_fail = all_fail && !pass;
+  }
+  comparison.verdict = all_pass ? QualityPerformanceVerdict::kPass
+                                : all_fail ? QualityPerformanceVerdict::kFail
+                                           : QualityPerformanceVerdict::kInconclusive;
+  return comparison;
+}
+
+QualityPerformanceVerdict CombineQualityPerformance(
+    const std::vector<QualityPerformanceComparison>& comparisons) {
+  bool all_pass = !comparisons.empty();
+  for (const auto& comparison : comparisons) {
+    if (comparison.verdict == QualityPerformanceVerdict::kFail)
+      return QualityPerformanceVerdict::kFail;
+    all_pass = all_pass && comparison.verdict == QualityPerformanceVerdict::kPass;
+  }
+  return all_pass ? QualityPerformanceVerdict::kPass
+                  : QualityPerformanceVerdict::kInconclusive;
+}
+
+void QualityComparisonJson(std::ostringstream* out, const std::string& name,
+                           const QualityPerformanceComparison& comparison,
+                           const char* direction) {
+  *out << "{\"metric\":" << JsonString(name)
+       << ",\"direction\":" << JsonString(direction)
+       << ",\"verdict\":" << JsonString(QualityPerformanceVerdictName(comparison.verdict))
+       << ",\"pairs\":[";
+  for (size_t i = 0; i < comparison.values.size(); ++i) {
+    if (i != 0) *out << ',';
+    const auto& value = comparison.values[i];
+    *out << "{\"pair\":" << value.pair << ",\"slab\":" << value.slab
+         << ",\"log\":" << value.log << '}';
+  }
+  *out << "]}";
+}
+
+TEST(LseM3Quality, PreregisteredVerdictNegativeControls) {
+  const std::vector<QualityPairedValue> all_pass{{0, 10, 11}, {1, 10, 10}, {2, 9, 10}};
+  const std::vector<QualityPairedValue> all_fail{{0, 11, 10}, {1, 10, 9}, {2, 10, 8}};
+  const std::vector<QualityPairedValue> mixed{{0, 10, 11}, {1, 10, 9}, {2, 9, 10}};
+  EXPECT_EQ(CompareQualityPairs(all_pass, true).verdict,
+            QualityPerformanceVerdict::kPass);
+  EXPECT_EQ(CompareQualityPairs(all_fail, true).verdict,
+            QualityPerformanceVerdict::kFail);
+  EXPECT_EQ(CompareQualityPairs(mixed, true).verdict,
+            QualityPerformanceVerdict::kInconclusive);
+  EXPECT_EQ(CompareQualityPairs({all_pass[0], all_pass[1]}, true).verdict,
+            QualityPerformanceVerdict::kInconclusive);
+  EXPECT_EQ(CompareQualityPairs(all_pass, false).verdict,
+            QualityPerformanceVerdict::kInconclusive);
+  EXPECT_EQ(CompareQualityPairs(all_fail, false).verdict,
+            QualityPerformanceVerdict::kPass);
+  EXPECT_EQ(CombineQualityPerformance({CompareQualityPairs(all_pass, true)}),
+            QualityPerformanceVerdict::kPass);
+  EXPECT_EQ(CombineQualityPerformance({CompareQualityPairs(all_fail, true),
+                                       CompareQualityPairs(mixed, true)}),
+            QualityPerformanceVerdict::kFail);
+  EXPECT_EQ(CombineQualityPerformance({CompareQualityPairs(all_pass, true),
+                                       CompareQualityPairs(mixed, true)}),
+            QualityPerformanceVerdict::kInconclusive);
 }
 
 TEST(LseM3Quality, SteadyIoAndZipfEviction) {
@@ -3420,7 +3601,23 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
                 << ",\"admission_latency_rule\":"
                    "\"kOk admissions only; every refused PUT remains separately visible in raw all-attempt samples\""
                 << ",\"jsonl\":" << JsonString(reporter.path().string())
-                << ",\"performance_comparison_threshold\":\"none\"}";
+                << ",\"performance_comparison_threshold\":"
+                   "\"zero tolerance; exact comparisons on three valid paired runs\""
+                << ",\"performance_pass_rule\":"
+                   "\"each required metric has log>=slab for throughput or log<=slab for p99 in all three pairs\""
+                << ",\"performance_fail_rule\":"
+                   "\"at least one required metric is on its failing side in all three pairs\""
+                << ",\"performance_inconclusive_rule\":"
+                   "\"mixed pair directions or missing/invalid/unpaired measurements\""
+                << ",\"performance_median_is_not_a_gate\":true"
+                << ",\"performance_metric_names\":["
+                   "\"steady_write_mib_per_second\","
+                   "\"resident_read_mib_per_second\","
+                   "\"zipf_get_verified_hit_payload_mib_per_second\","
+                   "\"zipf_admission_successful_payload_mib_per_second\","
+                   "\"steady_write_p99_ns\",\"resident_read_p99_ns\","
+                   "\"zipf_hit_p99_ns\",\"zipf_miss_p99_ns\","
+                   "\"zipf_admission_p99_ns\"]}";
   reporter.Emit(configuration.str());
 
   std::vector<QualityIoResult> io_results;
@@ -3484,7 +3681,8 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
             << ",\"actual_pairs\":" << io_results.size() / 2
             << ",\"steady_runs\":" << io_results.size()
             << ",\"zipf_runs\":" << zipf_results.size()
-            << ",\"performance_gate\":\"none; invariant validity only\"";
+            << ",\"performance_gate\":"
+               "\"preregistered paired non-inferiority; zero tolerance\"";
   for (const EngineKind kind : {EngineKind::kSlab, EngineKind::kLog}) {
     const std::string prefix = std::string(kind == EngineKind::kSlab ? "slab" : "log");
     std::vector<double> write_rate, write_p50, write_p99, read_rate, read_p50, read_p99;
@@ -3525,11 +3723,509 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
     QualitySeriesJson(&aggregate, prefix + "_zipf_admission_p50_ns", admission_p50);
     QualitySeriesJson(&aggregate, prefix + "_zipf_admission_p99_ns", admission_p99);
   }
-  aggregate << ",\"validity\":" << JsonString(all_valid ? "PASS" : "FAIL") << '}';
+  auto io_values = [&](double QualityIoResult::* member) {
+    std::vector<QualityPairedValue> values;
+    for (const auto& slab : io_results) {
+      if (slab.kind != EngineKind::kSlab || !slab.valid) continue;
+      for (const auto& log : io_results) {
+        if (log.kind == EngineKind::kLog && log.valid && log.pair == slab.pair)
+          values.push_back({slab.pair, slab.*member, log.*member});
+      }
+    }
+    return values;
+  };
+  auto zipf_values = [&](double QualityZipfResult::* member) {
+    std::vector<QualityPairedValue> values;
+    for (const auto& slab : zipf_results) {
+      if (slab.kind != EngineKind::kSlab || !slab.valid) continue;
+      for (const auto& log : zipf_results) {
+        if (log.kind == EngineKind::kLog && log.valid && log.pair == slab.pair)
+          values.push_back({slab.pair, slab.*member, log.*member});
+      }
+    }
+    return values;
+  };
+  std::vector<QualityPerformanceComparison> performance;
+  std::vector<std::string> performance_names;
+  std::vector<std::string> performance_directions;
+  auto compare = [&](const std::string& name,
+                     std::vector<QualityPairedValue> values,
+                     bool higher_is_better) {
+    performance_names.push_back(name);
+    performance_directions.push_back(higher_is_better ? "higher_is_better"
+                                                      : "lower_is_better");
+    performance.push_back(CompareQualityPairs(std::move(values), higher_is_better));
+  };
+  compare("steady_write_mib_per_second",
+          io_values(&QualityIoResult::write_mib_s), true);
+  compare("resident_read_mib_per_second",
+          io_values(&QualityIoResult::read_mib_s), true);
+  compare("zipf_get_verified_hit_payload_mib_per_second",
+          zipf_values(&QualityZipfResult::get_mib_s), true);
+  compare("zipf_admission_successful_payload_mib_per_second",
+          zipf_values(&QualityZipfResult::admission_mib_s), true);
+  compare("steady_write_p99_ns", io_values(&QualityIoResult::write_p99_ns), false);
+  compare("resident_read_p99_ns", io_values(&QualityIoResult::read_p99_ns), false);
+  compare("zipf_hit_p99_ns", zipf_values(&QualityZipfResult::hit_p99_ns), false);
+  compare("zipf_miss_p99_ns", zipf_values(&QualityZipfResult::miss_p99_ns), false);
+  compare("zipf_admission_p99_ns",
+          zipf_values(&QualityZipfResult::admission_p99_ns), false);
+  const auto performance_verdict = CombineQualityPerformance(performance);
+  aggregate << ",\"performance_metrics\":[";
+  for (size_t i = 0; i < performance.size(); ++i) {
+    if (i != 0) aggregate << ',';
+    QualityComparisonJson(&aggregate, performance_names[i], performance[i],
+                          performance_directions[i].c_str());
+  }
+  aggregate << "],\"performance_verdict\":"
+            << JsonString(QualityPerformanceVerdictName(performance_verdict))
+            << ",\"performance_verdict_engine\":\"log_minus_slab\""
+            << ",\"performance_verdict_tolerance\":0"
+            << ",\"validity\":" << JsonString(all_valid ? "PASS" : "FAIL") << '}';
   reporter.Emit(aggregate.str());
   if (!all_valid || !reporter.good()) {
     ADD_FAILURE() << "LSE M3 I/O evidence validity failed; see " << reporter.path();
   }
+}
+
+// ---- opt-in near-capacity clean / uncommitted-crash reopen timing ------------
+// This sibling deliberately leaves CleanReopenAndSigkillAfterExplicitSync and
+// its all-32-preserved contract untouched. Only the clean phase has a Close;
+// the crash child has no Sync barrier and no durability assertion.
+constexpr char kNearCapacityRecoveryJsonlName[] = "lse_m3_recovery_timing.jsonl";
+
+struct NearCapacitySnapshot {
+  QualityReadback readback;
+  double verification_seconds = 0;
+};
+
+NearCapacitySnapshot CaptureNearCapacitySnapshot(StoreEngine* store,
+                                                 uint64_t first_key,
+                                                 uint64_t last_key_exclusive) {
+  NearCapacitySnapshot snapshot;
+  const auto start = Clock::now();
+  snapshot.readback = ReadEveryResidentValue(store, first_key, last_key_exclusive);
+  snapshot.verification_seconds = Seconds(Clock::now() - start);
+  return snapshot;
+}
+
+bool NearCapacitySnapshotValid(const NearCapacitySnapshot& snapshot) {
+  const auto& read = snapshot.readback;
+  return read.distinct > 0 && read.enumerated == read.distinct &&
+         read.duplicates == 0 && read.unexpected == 0 &&
+         read.allocation_failures == 0 && read.lookup_ok == read.distinct &&
+         read.lookup_not_found == 0 && read.lookup_other == 0 &&
+         read.lookup_length_mismatch == 0 && read.read_ok == read.distinct &&
+         read.read_not_found == 0 && read.read_io_error == 0 &&
+         read.read_other == 0 && read.out_length_mismatch == 0 &&
+         read.value_length_mismatch == 0 && read.payload_mismatch == 0 &&
+         read.metrics.latency.calls == read.distinct &&
+         read.verified_payload_bytes == read.distinct * kValueBytes &&
+         read.metrics.api_union_ns > 0 && read.resident_ids.size() == read.distinct;
+}
+
+uint64_t NearCapacityCommonIds(const std::vector<uint64_t>& left,
+                               const std::vector<uint64_t>& right) {
+  uint64_t common = 0;
+  size_t i = 0;
+  size_t j = 0;
+  while (i < left.size() && j < right.size()) {
+    if (left[i] < right[j]) {
+      ++i;
+    } else if (right[j] < left[i]) {
+      ++j;
+    } else {
+      ++common;
+      ++i;
+      ++j;
+    }
+  }
+  return common;
+}
+
+struct NearCapacityChildReport {
+  uint32_t magic = kRecoveryReportMagic;
+  uint32_t ready = 0;
+  uint32_t step = 0;
+  uint32_t writes_completed = 0;
+  int32_t status_code = 0;
+  int32_t saved_errno = 0;
+  uint64_t planned_writes = 0;
+  uint64_t actual_calls = 0;
+  uint64_t admitted_writes = 0;
+  uint64_t cache_full = 0;
+  uint64_t unexpected_statuses = 0;
+  uint64_t allocation_failures = 0;
+  uint64_t count_before = 0;
+  uint64_t count_after = 0;
+  uint64_t evictions_before = 0;
+  uint64_t evictions_after = 0;
+  uint32_t writers_started = 0;
+  uint32_t reserved = 0;
+  double write_union_seconds = 0;
+  double write_wall_seconds = 0;
+  char detail[128] = {};
+};
+
+static_assert(sizeof(NearCapacityChildReport) <= 512,
+              "the unsynchronized-child report must fit one atomic pipe write");
+
+[[noreturn]] void NearCapacityChildFail(int fd, RecoveryChildStep step,
+                                        const std::string& detail,
+                                        NearCapacityChildReport report) {
+  report.ready = 0;
+  report.step = step;
+  report.saved_errno = errno;
+  std::snprintf(report.detail, sizeof(report.detail), "%s", detail.c_str());
+  ssize_t written;
+  do {
+    written = ::write(fd, &report, sizeof(report));
+  } while (written < 0 && errno == EINTR);
+  RecoveryChildExit(written == sizeof(report) ? 0 : 90);
+}
+
+[[noreturn]] void NearCapacityCrashChildMain(const RecoveryOptions& options,
+                                             uint64_t first_key, int fd) {
+  NearCapacityChildReport report;
+  report.planned_writes = 2 * kQualityObjectsPerCapacity;
+  bool ok = false;
+  RecoveryOpened opened = OpenRecoveryEngine(options, &ok);
+  if (!ok)
+    NearCapacityChildFail(fd, kRecoveryChildOpen, opened.store->StartupError(), report);
+  const std::string direct_error = RecoveryDirectError(options, opened);
+  if (!direct_error.empty())
+    NearCapacityChildFail(fd, kRecoveryChildDirect, direct_error, report);
+  report.count_before = opened.store->Count();
+  report.evictions_before = opened.store->Evictions();
+  QualityWriteInterval writes =
+      RunQualityWrites(opened.store.get(), first_key, report.planned_writes);
+  report.actual_calls = writes.puts.Calls();
+  report.admitted_writes = writes.puts.ok;
+  report.cache_full = writes.puts.cache_full;
+  report.unexpected_statuses = writes.puts.UnexpectedForChurn();
+  report.allocation_failures = writes.allocation_failures;
+  report.writers_started = writes.writers_started;
+  report.write_union_seconds = QualitySeconds(writes.metrics.api_union_ns);
+  report.write_wall_seconds = writes.wall_seconds_including_generation;
+  report.writes_completed = static_cast<uint32_t>(
+      std::min<uint64_t>(writes.puts.ok, std::numeric_limits<uint32_t>::max()));
+  report.count_after = opened.store->Count();
+  report.evictions_after = opened.store->Evictions();
+  if (!writes.thread_error.empty())
+    NearCapacityChildFail(fd, kRecoveryChildPut, writes.thread_error, report);
+  // No SyncPayloadsAndTable or SyncDirtySegments call occurs here. The ready
+  // report means joined CacheDirect calls only, not durable admitted values.
+  report.ready = 1;
+  report.step = kRecoveryChildReady;
+  ssize_t written;
+  do {
+    written = ::write(fd, &report, sizeof(report));
+  } while (written < 0 && errno == EINTR);
+  if (written != sizeof(report)) RecoveryChildExit(90);
+  for (;;) ::pause();
+}
+
+void RunNearCapacityRecoveryEngine(EngineKind kind, const fs::path& root,
+                                   JsonlReporter* reporter) {
+  const fs::path dir = root / EngineName(kind);
+  std::error_code ec;
+  ASSERT_TRUE(fs::create_directory(dir, ec) && !ec)
+      << "cannot create fresh near-capacity recovery directory " << dir << ": "
+      << ec.message();
+  const RecoveryOptions options = MakeRecoveryOptions(kind, dir);
+  bool ok = false;
+  RecoveryOpened initial = OpenRecoveryEngine(options, &ok);
+  ASSERT_TRUE(ok) << initial.store->StartupError();
+  ASSERT_TRUE(RecoveryDirectError(options, initial).empty())
+      << RecoveryDirectError(options, initial);
+
+  QualityWriteInterval cold =
+      RunQualityWrites(initial.store.get(), 0, kQualityObjectsPerCapacity);
+  const uint64_t evictions_before_steady = initial.store->Evictions();
+  QualityWriteInterval steady = RunQualityWrites(
+      initial.store.get(), kQualityObjectsPerCapacity,
+      2 * kQualityObjectsPerCapacity);
+  const uint64_t initial_evictions = initial.store->Evictions() - evictions_before_steady;
+  for (const auto* interval : {&cold, &steady}) {
+    ASSERT_EQ(interval->writers_started, kWriters);
+    ASSERT_TRUE(interval->thread_error.empty()) << interval->thread_error;
+    ASSERT_EQ(interval->allocation_failures, 0u);
+    ASSERT_EQ(interval->puts.Calls(), interval->planned_calls);
+    ASSERT_EQ(interval->puts.UnexpectedForChurn(), 0u);
+    ASSERT_GT(interval->metrics.api_union_ns, 0u);
+  }
+  ASSERT_GT(steady.puts.ok, 0u);
+  ASSERT_GT(initial_evictions, 0u) << "near-capacity phase produced no real eviction";
+  const auto settle_start = Clock::now();
+  if (kind == EngineKind::kSlab) {
+    const auto deadline = settle_start + std::chrono::seconds(30);
+    for (;;) {
+      const auto observation = initial.slab->GetWatermarkObservation();
+      if (observation.watermark_active == 0 &&
+          initial.store->UsedBytes() <= observation.watermark_high_bytes)
+        break;
+      ASSERT_LT(Clock::now(), deadline) << "slab watermark did not settle";
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  } else {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  const double settle_seconds = Seconds(Clock::now() - settle_start);
+  const auto initial_snapshot = CaptureNearCapacitySnapshot(
+      initial.store.get(), 0, 3 * kQualityObjectsPerCapacity);
+  ASSERT_TRUE(NearCapacitySnapshotValid(initial_snapshot));
+  const uint64_t initial_count = initial.store->Count();
+  ASSERT_EQ(initial_count, initial_snapshot.readback.distinct);
+  const auto initial_close_start = Clock::now();
+  ASSERT_TRUE(initial.store->Close());
+  const double initial_close_seconds = Seconds(Clock::now() - initial_close_start);
+  initial.store.reset();
+
+  std::ostringstream initial_record;
+  initial_record << std::setprecision(17) << std::boolalpha
+                 << "{\"record\":\"near_capacity_initial\",\"schema_version\":1"
+                 << ",\"engine\":" << JsonString(EngineName(kind))
+                 << ",\"capacity_bytes\":" << kStandardCapacity
+                 << ",\"value_bytes\":" << kValueBytes
+                 << ",\"genuine_evictions_during_steady\":" << initial_evictions
+                 << ",\"resident_count\":" << initial_count
+                 << ",\"settle_seconds\":" << settle_seconds
+                 << ",\"payload_verification_seconds\":"
+                 << initial_snapshot.verification_seconds
+                 << ",\"clean_close_seconds\":" << initial_close_seconds
+                 << ",\"payload_generation\":\"FillValue(key.digest_lo)\"";
+  QualityWriteJson(&initial_record, "cold_fill", cold);
+  QualityWriteJson(&initial_record, "steady", steady);
+  QualityReadbackJson(&initial_record, initial_snapshot.readback);
+  initial_record << ",\"result\":\"PASS\"}";
+  ASSERT_TRUE(RecoveryEmit(reporter, initial_record.str()));
+
+  const auto clean_open_start = Clock::now();
+  RecoveryOpened clean = OpenRecoveryEngine(options, &ok);
+  const double clean_open_ready_seconds = Seconds(Clock::now() - clean_open_start);
+  ASSERT_TRUE(ok) << clean.store->StartupError();
+  ASSERT_TRUE(RecoveryDirectError(options, clean).empty())
+      << RecoveryDirectError(options, clean);
+  const auto clean_snapshot = CaptureNearCapacitySnapshot(
+      clean.store.get(), 0, 3 * kQualityObjectsPerCapacity);
+  ASSERT_TRUE(NearCapacitySnapshotValid(clean_snapshot));
+  ASSERT_EQ(clean.store->Count(), initial_count);
+  ASSERT_EQ(clean_snapshot.readback.resident_ids,
+            initial_snapshot.readback.resident_ids);
+  const auto clean_close_start = Clock::now();
+  ASSERT_TRUE(clean.store->Close());
+  const double clean_verified_close_seconds = Seconds(Clock::now() - clean_close_start);
+  clean.store.reset();
+
+  std::ostringstream clean_record;
+  clean_record << std::setprecision(17) << std::boolalpha
+               << "{\"record\":\"near_capacity_clean_reopen\",\"schema_version\":1"
+               << ",\"engine\":" << JsonString(EngineName(kind))
+               << ",\"open_ready_seconds\":" << clean_open_ready_seconds
+               << ",\"payload_verification_seconds\":"
+               << clean_snapshot.verification_seconds
+               << ",\"clean_close_after_verification_seconds\":"
+               << clean_verified_close_seconds
+               << ",\"pre_close_resident_count\":" << initial_count
+               << ",\"reopened_resident_count\":" << clean_snapshot.readback.distinct
+               << ",\"missing_keys\":0,\"unexpected_keys\":"
+               << clean_snapshot.readback.unexpected
+               << ",\"corrupt_keys\":" << clean_snapshot.readback.payload_mismatch
+               << ",\"retained_generation_verified\":true"
+               << ",\"readable_resident_keys\":" << clean_snapshot.readback.read_ok
+               << ",\"retention_ratio\":1.0"
+               << ",\"payload_verification_is_open_ready_timing\":false";
+  QualityReadbackJson(&clean_record, clean_snapshot.readback);
+  clean_record << ",\"result\":\"PASS\"}";
+  ASSERT_TRUE(RecoveryEmit(reporter, clean_record.str()));
+
+  int report_pipe[2];
+  ASSERT_EQ(::pipe(report_pipe), 0) << ErrnoMessage(errno);
+  ScopedFd report_read(report_pipe[0]);
+  ScopedFd report_write(report_pipe[1]);
+  const pid_t child = ::fork();
+  ASSERT_GE(child, 0) << ErrnoMessage(errno);
+  if (child == 0) {
+    report_read.Reset(-1);
+    NearCapacityCrashChildMain(options, 3 * kQualityObjectsPerCapacity,
+                               report_write.get());
+  }
+  report_write.Reset(-1);
+  RecoveryChildGuard child_guard(child);
+  NearCapacityChildReport child_report;
+  std::string operation_error;
+  ASSERT_TRUE(RecoveryWaitForReport(report_read.get(), &child_report,
+                                    &operation_error, "unsynchronized-writes-ready"))
+      << operation_error;
+  ASSERT_EQ(child_report.ready, 1u)
+      << "unsynchronized crash child failed at step " << child_report.step
+      << ": " << child_report.detail;
+  ASSERT_EQ(child_report.step, kRecoveryChildReady);
+  ASSERT_EQ(child_report.writers_started, kWriters) << child_report.detail;
+  ASSERT_EQ(child_report.actual_calls, child_report.planned_writes);
+  ASSERT_EQ(child_report.admitted_writes, child_report.planned_writes)
+      << "retention accounting requires every dirty-child PUT admitted";
+  ASSERT_EQ(child_report.cache_full, 0u);
+  ASSERT_EQ(child_report.unexpected_statuses, 0u);
+  ASSERT_EQ(child_report.allocation_failures, 0u);
+  ASSERT_GT(child_report.evictions_after, child_report.evictions_before);
+  ASSERT_EQ(::kill(child, SIGKILL), 0) << ErrnoMessage(errno);
+  int child_status = 0;
+  ASSERT_TRUE(child_guard.Reap(&child_status)) << ErrnoMessage(errno);
+  ASSERT_TRUE(WIFSIGNALED(child_status) && WTERMSIG(child_status) == SIGKILL)
+      << "crash child status " << child_status;
+
+  std::ostringstream kill_record;
+  kill_record << std::setprecision(17) << std::boolalpha
+              << "{\"record\":\"near_capacity_sigkill\",\"schema_version\":1"
+              << ",\"engine\":" << JsonString(EngineName(kind))
+              << ",\"pid\":" << child
+              << ",\"unsynchronized_ready_step\":" << child_report.step
+              << ",\"explicit_sync_barrier_called\":false"
+              << ",\"close_before_kill\":false"
+              << ",\"signal\":" << WTERMSIG(child_status)
+              << ",\"planned_writes\":" << child_report.planned_writes
+              << ",\"admitted_writes\":" << child_report.admitted_writes
+              << ",\"write_union_seconds\":" << child_report.write_union_seconds
+              << ",\"write_wall_seconds_including_generation\":"
+              << child_report.write_wall_seconds
+              << ",\"count_before_writes\":" << child_report.count_before
+              << ",\"count_after_writes\":" << child_report.count_after
+              << ",\"evictions_before_writes\":" << child_report.evictions_before
+              << ",\"evictions_after_writes\":" << child_report.evictions_after
+              << ",\"uncommitted_durability_required\":false"
+              << ",\"result\":\"PASS\"}";
+  ASSERT_TRUE(RecoveryEmit(reporter, kill_record.str()));
+
+  const auto recovered_open_start = Clock::now();
+  RecoveryOpened recovered = OpenRecoveryEngine(options, &ok);
+  const double recovered_open_ready_seconds = Seconds(Clock::now() - recovered_open_start);
+  ASSERT_TRUE(ok) << recovered.store->StartupError();
+  ASSERT_TRUE(RecoveryDirectError(options, recovered).empty())
+      << RecoveryDirectError(options, recovered);
+  const auto recovered_snapshot = CaptureNearCapacitySnapshot(
+      recovered.store.get(), 0, 5 * kQualityObjectsPerCapacity);
+  ASSERT_TRUE(NearCapacitySnapshotValid(recovered_snapshot));
+  const uint64_t clean_retained = NearCapacityCommonIds(
+      clean_snapshot.readback.resident_ids, recovered_snapshot.readback.resident_ids);
+  std::vector<uint64_t> uncommitted_ids(2 * kQualityObjectsPerCapacity);
+  for (uint64_t i = 0; i < uncommitted_ids.size(); ++i)
+    uncommitted_ids[i] = 3 * kQualityObjectsPerCapacity + i;
+  const uint64_t uncommitted_retained = NearCapacityCommonIds(
+      uncommitted_ids, recovered_snapshot.readback.resident_ids);
+  const uint64_t clean_missing = clean_snapshot.readback.distinct - clean_retained;
+  const uint64_t uncommitted_missing = child_report.admitted_writes - uncommitted_retained;
+  uint64_t warm_restarts = 0;
+  uint64_t unclean_resets = 0;
+  std::string unclean_reset_reason;
+  if (kind == EngineKind::kSlab) {
+    const auto stats = recovered.slab->GetStats();
+    warm_restarts = stats.warm_restarts;
+    unclean_resets = stats.unclean_resets;
+    unclean_reset_reason = recovered.slab->UncleanResetReason();
+  }
+  const auto recovered_close_start = Clock::now();
+  ASSERT_TRUE(recovered.store->Close());
+  const double recovered_close_seconds = Seconds(Clock::now() - recovered_close_start);
+  recovered.store.reset();
+
+  std::ostringstream recovered_record;
+  recovered_record << std::setprecision(17) << std::boolalpha
+                   << "{\"record\":\"near_capacity_uncommitted_recovery\",\"schema_version\":1"
+                   << ",\"engine\":" << JsonString(EngineName(kind))
+                   << ",\"open_ready_seconds\":" << recovered_open_ready_seconds
+                   << ",\"payload_verification_seconds\":"
+                   << recovered_snapshot.verification_seconds
+                   << ",\"clean_close_after_verification_seconds\":"
+                   << recovered_close_seconds
+                   << ",\"resident_count\":" << recovered_snapshot.readback.distinct
+                   << ",\"pre_crash_clean_resident_baseline\":"
+                   << clean_snapshot.readback.distinct
+                   << ",\"pre_crash_clean_retained_keys\":" << clean_retained
+                   << ",\"pre_crash_clean_missing_keys\":" << clean_missing
+                   << ",\"pre_crash_clean_retention_ratio\":"
+                   << static_cast<double>(clean_retained) /
+                          static_cast<double>(clean_snapshot.readback.distinct)
+                   << ",\"uncommitted_admitted_keys\":" << child_report.admitted_writes
+                   << ",\"uncommitted_retained_keys\":" << uncommitted_retained
+                   << ",\"allowed_uncommitted_missing_keys\":" << uncommitted_missing
+                   << ",\"uncommitted_retention_ratio\":"
+                   << static_cast<double>(uncommitted_retained) /
+                          static_cast<double>(child_report.admitted_writes)
+                   << ",\"unexpected_keys\":" << recovered_snapshot.readback.unexpected
+                   << ",\"corrupt_keys\":" << recovered_snapshot.readback.payload_mismatch
+                   << ",\"length_mismatch_keys\":"
+                   << recovered_snapshot.readback.out_length_mismatch +
+                          recovered_snapshot.readback.value_length_mismatch
+                   << ",\"unreadable_enumerated_keys\":"
+                   << recovered_snapshot.readback.distinct -
+                          recovered_snapshot.readback.read_ok
+                   << ",\"retained_generation_verified\":true"
+                   << ",\"payload_generation\":\"FillValue(key.digest_lo)\""
+                   << ",\"payload_verification_is_open_ready_timing\":false"
+                   << ",\"uncommitted_durability_required\":false"
+                   << ",\"warm_restarts\":" << warm_restarts
+                   << ",\"unclean_resets\":" << unclean_resets
+                   << ",\"unclean_reset_reason\":" << JsonString(unclean_reset_reason)
+                   << ",\"power_cycle_tested\":false";
+  QualityReadbackJson(&recovered_record, recovered_snapshot.readback);
+  recovered_record << ",\"result\":\"PASS\"}";
+  ASSERT_TRUE(RecoveryEmit(reporter, recovered_record.str()));
+}
+
+TEST(LseM3Recovery, NearCapacityCleanAndUncommittedSigkillTiming) {
+  const char* const root_text = std::getenv("DFKV_LSE_M3_RECOVERY_TIMING_ROOT");
+  if (root_text == nullptr || *root_text == '\0') {
+    EmitStdout(
+        "{\"record\":\"recovery_timing_preflight\",\"schema_version\":1,"
+        "\"result\":\"SKIP\",\"reason\":\"DFKV_LSE_M3_RECOVERY_TIMING_ROOT is required\"}");
+    GTEST_SKIP() << "set DFKV_LSE_M3_RECOVERY_TIMING_ROOT to a fresh absolute "
+                    "real-NVMe directory satisfying the existing root checks";
+  }
+  RootEvidence root_evidence;
+  std::string root_error;
+  if (!PrepareFreshNvmeRoot(fs::path(root_text), &root_evidence, &root_error)) {
+    PreflightFailure(root_error, &root_evidence);
+    return;
+  }
+  const fs::path root = root_evidence.normalized_root;
+  const fs::path probe = root / "recovery_timing_direct_io.probe";
+  std::string probe_error;
+  if (!ProbeDirectIo(probe, &probe_error)) {
+    PreflightFailure("near-capacity recovery O_DIRECT probe failed: " + probe_error,
+                     &root_evidence);
+    return;
+  }
+  JsonlReporter reporter(root / kNearCapacityRecoveryJsonlName);
+  std::ostringstream configuration;
+  configuration << std::boolalpha
+                << "{\"record\":\"near_capacity_recovery_configuration\",\"schema_version\":1"
+                << ",\"root\":" << JsonString(root.string())
+                << ",\"backing_device\":\"" << root_evidence.device_major << ':'
+                << root_evidence.device_minor << '"'
+                << ",\"backing_candidates\":" << BackingCandidatesJson(root_evidence)
+                << ",\"backing_all_leaves_nvme\":true"
+                << ",\"direct_io_probe_ok\":true"
+                << ",\"capacity_bytes\":" << kStandardCapacity
+                << ",\"value_bytes\":" << kValueBytes
+                << ",\"cold_fill_calls\":" << kQualityObjectsPerCapacity
+                << ",\"steady_calls\":" << 2 * kQualityObjectsPerCapacity
+                << ",\"uncommitted_child_calls\":" << 2 * kQualityObjectsPerCapacity
+                << ",\"open_ready_definition\":"
+                   "\"OpenRecoveryEngine constructor plus Healthy; excludes all payload reads\""
+                << ",\"payload_verification_definition\":"
+                   "\"separate timed ReadEveryResidentValue after open-ready\""
+                << ",\"crash_contract\":"
+                   "\"SIGKILL after joined CacheDirect calls without explicit Sync; uncommitted loss allowed\""
+                << ",\"power_cycle_tested\":false,\"reboot_or_remount_tested\":false"
+                << ",\"explicit_sync_sibling_unchanged\":true"
+                << ",\"jsonl\":" << JsonString(reporter.path().string()) << '}';
+  ASSERT_TRUE(RecoveryEmit(&reporter, configuration.str()));
+  for (const EngineKind kind : {EngineKind::kSlab, EngineKind::kLog}) {
+    SCOPED_TRACE(EngineName(kind));
+    RunNearCapacityRecoveryEngine(kind, root, &reporter);
+  }
+  ASSERT_TRUE(reporter.good()) << reporter.path();
 }
 
 struct SizeProfile {
