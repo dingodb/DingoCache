@@ -277,6 +277,20 @@ TEST(RdmaFusedProtocol, ReadyResponseHasExactNativeCodecLiteralBytes) {
   EXPECT_EQ(decoded.ready.value_len, decoded.value_len);
 }
 
+TEST(RdmaFusedProtocol, ReadyMustNotReusePreviousGeneration) {
+  auto value = ReadyValue();
+  value.ready.slot_generation = kPreviousGeneration;
+  std::array<char, kFusedPullPrepareReadyResponseBytes> encoded{};
+  EXPECT_EQ(EncodeFusedPullPrepareResponse(value, encoded.data()), 0u)
+      << "an accepted release must produce a distinct next grant identity";
+
+  auto wire = ReadyFrame();
+  net::PutU64(wire.data() + kRespPrefix + kFusedPullPrepareBodyBytes + 8,
+              kPreviousGeneration);
+  ExpectReject(wire, wire.size(), kExpected,
+               "READY cannot reuse the retired generation");
+}
+
 TEST(RdmaFusedProtocol, WrongShapesLengthsAndOuterEnvelopeFailClosed) {
   const auto ready = ReadyFrame();
   for (size_t bytes : {0u, 1u, 17u, 18u, 19u, 31u, 49u, 50u,
