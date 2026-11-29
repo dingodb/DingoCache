@@ -32,25 +32,18 @@ bool AddRetention(std::int64_t time, std::uint64_t retention, std::int64_t* resu
   return true;
 }
 
-void Append32(Bytes* bytes, std::uint32_t value) {
-  for (int shift = 24; shift >= 0; shift -= 8) bytes->push_back(static_cast<std::uint8_t>(value >> shift));
-}
-void AppendLP(Bytes* bytes, const Bytes& value) {
-  Append32(bytes, static_cast<std::uint32_t>(value.size()));
-  bytes->insert(bytes->end(), value.begin(), value.end());
-}
-
-Digest NodePathDigest(const Digest& parent, const Bytes& page_hash) {
-  Bytes bytes{'c', 'y', 'c', 'l', 'e', 's', 't', 'o', 'r', 'e', '.', 'n', 'o', 'd', 'e', '_', 'p', 'a', 't', 'h', '.', 'v', '1'};
-  bytes.insert(bytes.end(), parent.begin(), parent.end());
-  AppendLP(&bytes, page_hash);
-  return Sha256(bytes);
-}
-
 }  // namespace
 
 CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
   CommitResult result;
+  if (recovery_required_) {
+    result.result = FsmResult::kUnavailable;
+    result.receipt.outcome = static_cast<std::uint32_t>(result.result);
+    result.detail = last_error_;
+    return result;
+  }
+  pending_index_writes_.clear();
+  pending_index_erases_.clear();
   LookupToken token;
   std::string decode_error;
   if (!DecodeLookupToken(command.canonical_lookup_token, &token, &decode_error)) {
@@ -83,6 +76,7 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
       replay_receipt.root_generation = observed_generation;
       replay_receipt.observed_current_generation = observed_generation;
       replay_receipt.apply_index = command.apply_index;
+      replay_receipt.receipt_digest = ComputeReceiptDigest(replay_receipt);
     }
     JournalEntry entry;
     entry.apply_index = command.apply_index;
@@ -156,13 +150,36 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
     FamilyFence negative_fence;
     if (family != nullptr) {
       negative_fence = family->fence;
-      negative_fence.last_accepted_wall_time_ms = std::max(
-          negative_fence.last_accepted_wall_time_ms, command.accepted_at_ms);
-      negative_fence.receipt_barrier_highwater_ms = std::max(
-          negative_fence.receipt_barrier_highwater_ms, receipt_gc);
-      entry.mutations.push_back({RecordKind::kFamilyFence, EncodeFamilyFenceKey(token.family), false,
-                                 EncodeFamilyFence(negative_fence)});
+    } else {
+      // A receipt-only stale family still has an authoritative fence, not a
+      // fabricated root cycle or graph. Recovery can bind its terminal record
+      // without pretending the stale input created a lease or generation.
+      negative_fence.data_epoch = meta_.data_epoch;
+      negative_fence.family_incarnation = 1;
     }
+    negative_fence.last_accepted_wall_time_ms = std::max(
+        negative_fence.last_accepted_wall_time_ms, command.accepted_at_ms);
+    negative_fence.receipt_barrier_highwater_ms = std::max(
+        negative_fence.receipt_barrier_highwater_ms, receipt_gc);
+    entry.mutations.push_back({RecordKind::kFamilyFence, EncodeFamilyFenceKey(token.family), false,
+                               EncodeFamilyFence(negative_fence)});
+    if (!AddFenceExpiry(token.family, &negative_fence, &entry.mutations, command.apply_index)) {
+      result.result = FsmResult::kClockUnavailable;
+      result.receipt.outcome = static_cast<std::uint32_t>(result.result);
+      result.detail = "negative fence expiry highwater overflow";
+      return;
+    }
+    entry.mutations.front().value = EncodeFamilyFence(negative_fence);
+    ExpiryIndexKey operation_expiry;
+    operation_expiry.gc_at_ms = receipt_gc;
+    operation_expiry.type = ExpiryType::kOperation;
+    operation_expiry.family = token.family;
+    operation_expiry.object_key = EncodeOperationRecordKey(
+        OperationRecordKey{token.family, token.operation_id});
+    operation_expiry.incarnation = token.anchor.node_incarnation;
+    AddIndexMutation(&entry.mutations, operation_expiry,
+                     negative_record.final_receipt.root_generation,
+                     negative_fence.data_epoch, command.apply_index);
     entry.mutations.push_back({RecordKind::kOperation,
                                EncodeOperationRecordKey(OperationRecordKey{token.family, token.operation_id}),
                                false, EncodeOperationRecord(negative_record)});
@@ -173,9 +190,11 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
       result.detail = status.detail;
       return;
     }
-    if (family != nullptr) family->fence = negative_fence;
+    if (family == nullptr) family = &RequireFamily(token.family)->second;
+    family->fence = negative_fence;
     if (existing_operation == operations_.end()) {
       operations_[operation_key] = OperationStateValue{token.family, negative_record, token};
+      ++operation_counts_by_family_[CommitMapKey(EncodeFamilyKey(token.family))];
     } else {
       existing_operation->second.record = negative_record;
     }
@@ -190,9 +209,10 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
   }
   if (command.accepted_at_ms < 0 ||
       static_cast<std::uint64_t>(command.accepted_at_ms) < command.prefill_completed_at_ms) {
-    result.result = FsmResult::kInvalidEvidence;
-    result.receipt.outcome = static_cast<std::uint32_t>(result.result);
-    result.detail = "prefill completion is after accepted time";
+    // This invalid physical-completion time is still a deterministic FINAL on
+    // this family's authoritative operation stream; only clock/transport errors
+    // can bypass persisted receipt semantics.
+    negative(FsmResult::kInvalidEvidence);
     return result;
   }
   if (existing_operation == operations_.end() || family == nullptr ||
@@ -329,14 +349,16 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
     }
     PendingNode pending;
     pending.is_new = true;
+    pending.record.family_id = ComputeFamilyId(token.family).value();
+    pending.unique.family_id = pending.record.family_id;
     pending.state.id = *id;
     pending.state.incarnation = *incarnation;
     pending.state.page_hash = page.page_hash;
     pending.state.parent_id = current == nullptr ? Id128{} : current->id;
     pending.state.depth = static_cast<std::uint32_t>(depth);
     pending.state.child_count = 0;
-    pending.state.path_digest = NodePathDigest(current == nullptr ? zero_path : current->path_digest,
-                                               page.page_hash);
+    pending.state.path_digest = ComputeNodePathDigest(
+        current == nullptr ? zero_path : current->path_digest, page.page_hash).value();
     pending.state.birth_apply_index = birth.apply_index;
     pending.state.birth_command_ordinal = birth.command_ordinal;
     pending.record.node_incarnation = *incarnation;
@@ -443,6 +465,8 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
     result.detail = "receipt retention overflow";
     return result;
   }
+  changed_fence.receipt_barrier_highwater_ms = std::max(
+      changed_fence.receipt_barrier_highwater_ms, final_operation.receipt_gc_at_ms);
 
   JournalEntry entry;
   entry.apply_index = command.apply_index;
@@ -484,6 +508,7 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
       record.child_count = recovered_state.child_count;
     }
     record.child_count = pending.state.child_count;
+    if (pending.is_new) record.node_gc_at_ms = lease.expire_at_ms - 1;
     entry.mutations.push_back({RecordKind::kNode,
                                EncodeNodeRecordKey(NodeRecordKey{token.family, item.first}), false,
                                EncodeNodeRecord(record)});
@@ -491,6 +516,16 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
       entry.mutations.push_back({RecordKind::kNodeUniqueIndex,
                                  EncodeNodeUniqueKey(NodeUniqueKey{token.family, pending.state.page_hash}),
                                  false, EncodeNodeUniqueIndex(pending.unique)});
+      if (pending.state.depth != 0) {
+        ExpiryIndexKey node_expiry;
+        node_expiry.gc_at_ms = record.node_gc_at_ms;
+        node_expiry.type = ExpiryType::kNode;
+        node_expiry.family = token.family;
+        node_expiry.object_key = EncodeNodeRecordKey(NodeRecordKey{token.family, pending.state.id});
+        node_expiry.incarnation = pending.state.incarnation;
+        AddIndexMutation(&entry.mutations, node_expiry, next_generation,
+                         changed_fence.data_epoch, command.apply_index);
+      }
     }
   }
   entry.mutations.push_back({RecordKind::kLease,
@@ -505,13 +540,36 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
   expiry_key.family = token.family;
   expiry_key.object_key.assign(lease_id->begin(), lease_id->end());
   expiry_key.incarnation = tip_incarnation;
-  ExpiryIndex expiry;
-  expiry.generation = next_generation;
-  expiry.data_epoch = changed_fence.data_epoch;
-  expiry.expected_gc_at_ms = lease.lease_gc_at_ms;
-  expiry.object_apply_index = command.apply_index;
-  entry.mutations.push_back({RecordKind::kExpiryIndex, EncodeExpiryIndexKey(expiry_key), false,
-                             EncodeExpiryIndex(expiry)});
+  AddIndexMutation(&entry.mutations, expiry_key, next_generation,
+                   changed_fence.data_epoch, command.apply_index);
+  expiry_key.gc_at_ms = final_operation.receipt_gc_at_ms;
+  expiry_key.type = ExpiryType::kOperation;
+  expiry_key.object_key = EncodeOperationRecordKey(OperationRecordKey{token.family, token.operation_id});
+  expiry_key.incarnation = token.anchor.node_incarnation;
+  AddIndexMutation(&entry.mutations, expiry_key, next_generation,
+                   changed_fence.data_epoch, command.apply_index);
+  std::int64_t token_gc_at_ms = 0;
+  if (!AddRetention(token.commit_not_after_ms, config_.retry_window_ms, &token_gc_at_ms)) {
+    result.result = FsmResult::kClockUnavailable;
+    result.receipt.outcome = static_cast<std::uint32_t>(result.result);
+    result.detail = "token retention overflow";
+    return result;
+  }
+  if (token_gc_at_ms < final_operation.receipt_gc_at_ms) {
+    // A FINAL receipt is immutable replay evidence, not a reason to keep its
+    // consumed lookup token logically live forever. Preserve both independent
+    // lifecycle rows in the same atomic command when their deadlines differ.
+    expiry_key.gc_at_ms = token_gc_at_ms;
+    AddIndexMutation(&entry.mutations, expiry_key, next_generation,
+                     changed_fence.data_epoch, command.apply_index);
+  }
+  if (!AddFenceExpiry(token.family, &changed_fence, &entry.mutations, command.apply_index)) {
+    result.result = FsmResult::kClockUnavailable;
+    result.receipt.outcome = static_cast<std::uint32_t>(result.result);
+    result.detail = "final fence expiry highwater overflow";
+    return result;
+  }
+  entry.mutations.front().value = EncodeFamilyFence(changed_fence);
 
   const StoreStatus status = Persist(std::move(entry));
   if (!status.ok()) {
@@ -521,6 +579,14 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
     return result;
   }
 
+  if (!new_nodes.empty() && store_->ConsumeFailureForTest(StoreFault::kDeriveLink)) {
+    result.result = FsmResult::kUnavailable;
+    result.receipt.outcome = static_cast<std::uint32_t>(result.result);
+    result.detail = "injected post-persist derived Link failure";
+    last_error_ = result.detail;
+    recovery_required_ = true;
+    return result;
+  }
   for (auto& item : traversed) {
     if (!item.second.is_new) {
       family->live_nodes.at(item.second.state.page_hash).child_count = item.second.state.child_count;
@@ -537,6 +603,8 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
       result.result = FsmResult::kUnavailable;
       result.receipt.outcome = static_cast<std::uint32_t>(result.result);
       result.detail = "local index refused durable graph node";
+      last_error_ = result.detail;
+      recovery_required_ = true;
       return result;
     }
     pending.state.online_id = linked.node;
