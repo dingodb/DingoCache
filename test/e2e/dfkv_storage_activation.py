@@ -625,21 +625,58 @@ class OwnedProcess:
             raise AcceptanceFailure(f"{name} exited before identity could be recorded: "
                                     f"{read_log_tail(log_path)}")
         owned_group_id(identity)
+        process = cls(name, popen, identity, [str(item) for item in argv], None, log_path)
         try:
-            raw_argv = Path(f"/proc/{popen.pid}/cmdline").read_bytes()
-            actual = [part.decode("utf-8", "surrogateescape")
-                      for part in raw_argv.rstrip(b"\0").split(b"\0")]
-        except FileNotFoundError:
-            if not allow_early_exit or popen.poll() is None:
-                popen.wait()
-                raise AcceptanceFailure(f"{name} exited before argv could be captured")
-            raw_argv = b""
-            actual = None
-        if allow_early_exit and (not raw_argv or actual == [""]) and popen.poll() is not None:
-            actual = None
-        require(actual is None or actual == [str(item) for item in argv],
-                f"actual argv mismatch for {name}: {actual!r} != {list(argv)!r}")
-        return cls(name, popen, identity, [str(item) for item in argv], actual, log_path)
+            deadline = time.monotonic() + 1.0
+            while True:
+                try:
+                    raw_argv = Path(f"/proc/{popen.pid}/cmdline").read_bytes()
+                except FileNotFoundError as error:
+                    code = popen.poll()
+                    if code is None:
+                        raise AcceptanceFailure(
+                            f"argv read failed for {name}: pid={popen.pid} "
+                            f"raw={None!r} exitcode={code}: {error}") from error
+                    popen.wait()
+                    if not allow_early_exit:
+                        raise AcceptanceFailure(
+                            f"{name} exited before argv could be captured: "
+                            f"pid={popen.pid} raw={None!r} exitcode={code}") from error
+                    actual = None
+                    break
+                if raw_argv:
+                    actual = [part.decode("utf-8", "surrogateescape")
+                              for part in raw_argv.rstrip(b"\0").split(b"\0")]
+                    break
+                code = popen.poll()
+                if code is not None:
+                    popen.wait()
+                    if not allow_early_exit:
+                        raise AcceptanceFailure(
+                            f"{name} exited before argv could be captured: "
+                            f"pid={popen.pid} raw={raw_argv!r} exitcode={code}; "
+                            f"log tail:\n{read_log_tail(log_path)}")
+                    actual = None
+                    break
+                if time.monotonic() >= deadline:
+                    raise AcceptanceFailure(
+                        f"argv not published for {name} within 1.0s: "
+                        f"pid={popen.pid} raw={raw_argv!r} exitcode={code}; "
+                        f"log tail:\n{read_log_tail(log_path)}")
+                time.sleep(0.001)
+            require(actual is None or actual == [str(item) for item in argv],
+                    f"actual argv mismatch for {name}: {actual!r} != {list(argv)!r}")
+            process.actual_argv = list(actual) if actual is not None else None
+            return process
+        except BaseException as error:
+            if popen.poll() is None:
+                supervisor = ProcessSupervisor()
+                supervisor.add(process)
+                try:
+                    supervisor.stop(process, graceful_s=1, kill_s=1)
+                except Exception as cleanup_error:
+                    error.add_note(f"startup cleanup also failed: {cleanup_error}")
+            raise
 
     def command_row(self) -> dict:
         return {"name": self.name, "pid": self.popen.pid,
