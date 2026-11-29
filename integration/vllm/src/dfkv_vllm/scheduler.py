@@ -105,6 +105,13 @@ class DfkvStoreScheduler:
         extra_config = (
             vllm_config.kv_transfer_config.kv_connector_extra_config
         )
+        self._prefill_hook_unavailable = False
+        if vllm_config.kv_transfer_config.kv_connector == "MultiConnector":
+            from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+                MultiConnector,
+            )
+            self._prefill_hook_unavailable = not callable(
+                getattr(MultiConnector, "on_prefill_executed", None))
         self.load_async = extra_config.get("load_async", True)
         if not isinstance(self.load_async, bool):
             raise ValueError("dfkv connector: load_async must be a boolean")
@@ -241,6 +248,11 @@ class DfkvStoreScheduler:
             return None, False
         if not cycle_ready and not self._cycle_admission(request, token_len, align):
             return None, False
+        shadow = getattr(self, "cyclestore_shadow", None)
+        if shadow is not None and getattr(self, "_prefill_hook_unavailable", False):
+            # A real admission with no prefill notification is not logical
+            # success: there can be no Commit, but physical lookup/RETAIN continues.
+            shadow.degrade_attempt(request.request_id, "unsupported_prefill_hook")
         num_external_hit_tokens, applied_ttl = lookup
         if requested_ttl:
             self._retention[request.request_id] = (

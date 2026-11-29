@@ -90,28 +90,54 @@ def test_m1_multi_forwards_prefill_to_nonpreferred_dfkv_without_save():
         assert coordinator.request_finished(request.request_id)["result"] == "shadow_success"
 
 
-def test_upstream_missing_multi_hook_is_explicitly_unsupported_not_commit():
-    from dfkv_vllm.connector import DfkvStoreConnector
-    from dfkv_vllm.scheduler import DfkvStoreScheduler
-    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+def test_upstream_missing_multi_hook_is_explicitly_unsupported_not_commit(monkeypatch):
+    from _cache_api import cache_group, full_attention_spec
+    from dfkv_vllm import scheduler as scheduler_module
+    import torch
+    from vllm.config import CacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
-    # manager-api/legacy has no method. The second branch mirrors that shape on
-    # the companion branch too, without pretending the upstream has a core hook.
-    missing_type = MultiConnector
+    # Exercise real DfkvStoreScheduler construction and admission, rather than
+    # merely calling the guard helper directly. Legacy has no method; an explicit
+    # None-valued override produces the same shape on a companion-equipped core.
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
     if getattr(MultiConnector, "on_prefill_executed", None) is not None:
-        missing_type = type("UpstreamMissingPrefillHook", (MultiConnector,),
-                            {"on_prefill_executed": None})
-    upstream = object.__new__(missing_type)
-    scheduler = object.__new__(DfkvStoreScheduler)
-    scheduler.kv_role = "kv_both"
+        MultiConnector.on_prefill_executed = None
+    monkeypatch.setattr(
+        scheduler_module, "LookupKeyClient",
+        lambda _config: SimpleNamespace(
+            lookup=lambda *args, **kwargs: (0, 0),
+            discard=lambda _request_id: None,
+        ),
+    )
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        cache_config=CacheConfig(
+            block_size=64, prefix_caching_hash_algo="sha256"),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MultiConnector", kv_role="kv_both",
+            kv_connector_extra_config={"load_async": False},
+        ),
+        kv_events_config=None, num_hash_lookahead_tokens=0,
+    )
+    spec = full_attention_spec(
+        block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8, kv_cache_tensors=[],
+        kv_cache_groups=[cache_group(["layer"], spec)],
+    )
     with _coordinator() as (coordinator, client):
+        scheduler = scheduler_module.DfkvStoreScheduler(vllm_config, kv_cache_config)
         scheduler.cyclestore_shadow = coordinator
-        connector = object.__new__(DfkvStoreConnector)
-        connector.connector_scheduler = scheduler
-        upstream._connectors = [MagicMock(), connector]
         request = _request()
-        assert forward_prefill_executed(upstream, request, _stats()) is False
+        first = scheduler.get_num_new_matched_tokens(request, 64)
+        assert first in ((0, False), (None, False))
+        assert coordinator.wait_for_idle()
+        if first[0] is None:
+            assert scheduler.get_num_new_matched_tokens(request, 64) == (0, False)
         envelope = coordinator.request_finished(request.request_id)
+        assert scheduler._prefill_hook_unavailable is True
         assert envelope["reason"] == "unsupported_prefill_hook"
         assert envelope["cycle_state"] == "unknown"
         assert client.commit_calls == []
