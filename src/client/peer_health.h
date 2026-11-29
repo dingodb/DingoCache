@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <iterator>
 #include <list>
 #include <map>
 #include <mutex>
@@ -297,7 +298,8 @@ class PeerHealth {
   void TrackLocked(const std::string& peer) {
     auto tracked = tracked_.find(peer);
     if (tracked != tracked_.end()) {
-      peer_lru_.splice(peer_lru_.end(), peer_lru_, tracked->second);
+      if (tracked->second != std::prev(peer_lru_.end()))
+        peer_lru_.splice(peer_lru_.end(), peer_lru_, tracked->second);
       return;
     }
     if (tracked_.size() == kMaxPeers) {
@@ -320,6 +322,8 @@ class PeerHealth {
 
   // Clear a peer's cooldown + backoff streak (recovery). Caller holds mu_.
   void ClearLocked(const std::string& peer) {
+    if (until_.find(peer) == until_.end() &&
+        fail_streak_.find(peer) == fail_streak_.end()) return;
     fail_streak_.erase(peer);
     trial_until_.erase(peer);
     probe_used_.erase(peer);
