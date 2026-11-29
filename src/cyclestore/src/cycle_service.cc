@@ -223,9 +223,10 @@ v1::LookupResponse LookupResponseFromFsm(const LookupResult& result,
 v1::CommitResponse CommitResponseFromFsm(const CommitResult& result,
                                           bool has_final_receipt) {
   v1::CommitResponse response;
-  if (result.evidence_fallback_required) {
+  if (result.evidence_fallback_required ||
+      (result.result == FsmResult::kInvalidEvidence && !has_final_receipt)) {
     response.set_transport_error(v1::INVALID_EVIDENCE);
-    response.set_evidence_fallback_required(true);
+    response.set_evidence_fallback_required(result.evidence_fallback_required);
     response.set_shadow_only(true);
     response.set_no_replication(false);
     return response;  // Never manufacture a receipt shadowing a durable FINAL.

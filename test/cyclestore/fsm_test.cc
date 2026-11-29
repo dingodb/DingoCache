@@ -318,8 +318,8 @@ void TestMalformedFullReplayCannotReplaceFinalReceipt() {
   wrong_root.pages.front().page_hash = Label("wrong-root");
   PathEvidenceRecord non_contiguous = path;
   non_contiguous.pages.back().depth = 7;
-  for (const PathEvidenceRecord* malformed :
-       {static_cast<const PathEvidenceRecord*>(nullptr), &wrong_root, &non_contiguous}) {
+  const PathEvidenceRecord* malformed_inputs[] = {nullptr, &wrong_root, &non_contiguous};
+  for (const PathEvidenceRecord* malformed : malformed_inputs) {
     const PathEvidenceRecord empty;
     const PathEvidenceRecord& input = malformed == nullptr ? empty : *malformed;
     const auto conflict = fixture.Commit(lookup.token, input, 0, 700000);
