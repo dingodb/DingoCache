@@ -48,6 +48,14 @@
 #include "cache/lse_format.h"
 #include "common/status.h"
 
+#ifdef DFKV_WITH_RDMA
+#include "client/key_map.h"
+#include "cache/kv_node_server.h"
+#include "cache/rdma_server.h"
+#include "transport/rdma_protocol.h"
+#include "transport/rdma_transport.h"
+#endif
+
 namespace dfkv {
 
 // Test-only barriers.  Neither one records a clean shutdown: the process is
@@ -1980,6 +1988,345 @@ TEST(LseM3Recovery, CleanReopenAndSigkillAfterExplicitSync) {
     if (::testing::Test::HasFatalFailure()) return;
   }
   ASSERT_TRUE(reporter.good()) << reporter.path();
+}
+
+// ---- opt-in native RDMA full-payload and clean-reopen evidence ---------------
+//
+// This composes the production RDMA frontend with the same two storage engines
+// used above. Values cross a real verbs connection and are compared byte for
+// byte, not inferred from server hit counters. The test is deliberately not a
+// crash/power-loss or performance test; CleanReopenAndSigkillAfterExplicitSync
+// owns the separate explicit-sync crash boundary.
+#ifdef DFKV_WITH_RDMA
+class M3RdmaEnv {
+ public:
+  M3RdmaEnv(const char* name, const char* value) : name_(name) {
+    if (const char* old = std::getenv(name)) {
+      had_old_ = true;
+      old_ = old;
+    }
+    if (value) ::setenv(name, value, 1);
+    else ::unsetenv(name);
+  }
+  ~M3RdmaEnv() {
+    if (had_old_) ::setenv(name_.c_str(), old_.c_str(), 1);
+    else ::unsetenv(name_.c_str());
+  }
+
+ private:
+  std::string name_;
+  std::string old_;
+  bool had_old_ = false;
+};
+
+long M3RdmaCounter(const std::string& text, const std::string& name) {
+  long result = -1;
+  size_t begin = 0;
+  while (begin < text.size()) {
+    size_t end = text.find('\n', begin);
+    if (end == std::string::npos) end = text.size();
+    if (text.compare(begin, name.size(), name) == 0 &&
+        begin + name.size() < end &&
+        (text[begin + name.size()] == ' ' ||
+         text[begin + name.size()] == '{')) {
+      const size_t space = text.rfind(' ', end);
+      if (space != std::string::npos && space >= begin + name.size()) {
+        result = std::strtol(text.c_str() + space + 1, nullptr, 10);
+      }
+    }
+    begin = end + 1;
+  }
+  return result;
+}
+
+std::string M3RdmaFnv1a64(const std::string& value) {
+  uint64_t hash = 14695981039346656037ull;
+  for (const unsigned char byte : value) {
+    hash ^= byte;
+    hash *= 1099511628211ull;
+  }
+  std::ostringstream out;
+  out << std::hex << std::setfill('0') << std::setw(16) << hash;
+  return out.str();
+}
+
+std::string M3RdmaValue(size_t bytes, uint8_t seed) {
+  std::string value(bytes, '\0');
+  for (size_t i = 0; i < value.size(); ++i) {
+    value[i] = static_cast<char>((i * 131 + (i >> 7) * 17 + seed) & 0xff);
+  }
+  return value;
+}
+
+struct M3RdmaNode {
+  fs::path dir;
+  std::unique_ptr<dfkv::KvNodeServer> srv;
+  std::unique_ptr<dfkv::RdmaServer> rsrv;
+  std::string addr;
+
+  bool Open(std::string* error) {
+    srv = std::make_unique<dfkv::KvNodeServer>(dir.string(), kStandardCapacity);
+    const Status node_status = srv->Start(0);
+    if (node_status != Status::kOk) {
+      *error = "KvNodeServer::Start status=" + std::to_string(static_cast<int>(node_status));
+      return false;
+    }
+    rsrv = std::make_unique<dfkv::RdmaServer>(
+        [this](uint8_t op, const BlockKey& key, uint64_t off, uint64_t len,
+               const char* payload, uint64_t payload_len, std::string* out,
+               size_t* value_len) {
+          return srv->ProcessRequestForKey(op, key, off, len, payload,
+                                           payload_len, out, value_len);
+        },
+        4ull << 20);
+    rsrv->set_range_handler(
+        [this](const BlockKey& key, uint64_t off, uint64_t len, char* io,
+               size_t cap, const char** out, size_t* out_len,
+               size_t* value_len) {
+          return srv->RangeDirectForKey(key, off, len, io, cap, out, out_len,
+                                        value_len);
+        });
+    rsrv->set_cache_direct_handler(
+        [this](const BlockKey& key, char* data, size_t len, size_t cap,
+               std::chrono::steady_clock::time_point arrival) {
+          return srv->CacheDirectForKey(key, data, len, cap, arrival);
+        });
+    rsrv->set_lookup_handler(
+        [this](const BlockKey& key) { return srv->LookupForGet(key); });
+    const Status rdma_status = rsrv->Start(0);
+    if (rdma_status != Status::kOk) {
+      *error = "RdmaServer::Start status=" + std::to_string(static_cast<int>(rdma_status));
+      return false;
+    }
+    addr = "127.0.0.1:" + std::to_string(rsrv->port());
+    return true;
+  }
+
+  bool CloseClean() {
+    if (rsrv) {
+      rsrv->Stop();
+      rsrv.reset();
+    }
+    if (!srv) return true;
+    srv->CancelParkedPuts();
+    const bool clean = srv->Shutdown();
+    srv.reset();
+    return clean;
+  }
+
+  ~M3RdmaNode() {
+    if (rsrv) rsrv->Stop();
+    if (srv) srv->Stop();
+  }
+};
+
+bool M3RdmaWaitReleased(dfkv::RdmaServer* server) {
+  for (int i = 0; i < 1000 && server->ActiveConns() != 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const std::string metrics = server->MetricsText();
+  return server->ActiveConns() == 0 &&
+         M3RdmaCounter(metrics, "dfkv_rdma_recv_segment_used_bytes") == 0 &&
+         M3RdmaCounter(metrics, "dfkv_rdma_pull_connections") == 0 &&
+         M3RdmaCounter(metrics, "dfkv_rdma_leaseput_active") == 0 &&
+         M3RdmaCounter(metrics, "dfkv_rdma_dynamic_get_active") == 0 &&
+         M3RdmaCounter(metrics, "dfkv_rdma_dynamic_get_mr_active") == 0;
+}
+#endif  // DFKV_WITH_RDMA
+
+TEST(LseM3RdmaIntegrity, FullPayloadCleanReopenAndLeaseRelease) {
+#ifdef DFKV_WITH_RDMA
+  const char* const root_text = std::getenv("DFKV_LSE_M3_RDMA_ROOT");
+  const char* const device = std::getenv("DFKV_LSE_M3_RDMA_DEV");
+  if (root_text == nullptr || *root_text == '\0' || device == nullptr ||
+      *device == '\0') {
+    GTEST_SKIP() << "set DFKV_LSE_M3_RDMA_ROOT to a fresh NVMe directory and "
+                    "DFKV_LSE_M3_RDMA_DEV to one active RDMA device";
+  }
+  RootEvidence root_evidence;
+  std::string root_error;
+  if (!PrepareFreshNvmeRoot(fs::path(root_text), &root_evidence, &root_error)) {
+    PreflightFailure(root_error, &root_evidence);
+    return;
+  }
+  const fs::path root = root_evidence.normalized_root;
+  const fs::path probe = root / "rdma_direct_io.probe";
+  std::string probe_error;
+  if (!ProbeDirectIo(probe, &probe_error)) {
+    PreflightFailure("RDMA integrity O_DIRECT probe failed: " + probe_error,
+                     &root_evidence);
+    return;
+  }
+  JsonlReporter reporter(root / "lse_m3_rdma_integrity.jsonl");
+  std::ostringstream configuration;
+  configuration << std::boolalpha
+                << "{\"record\":\"rdma_integrity_configuration\""
+                << ",\"schema_version\":1,\"root\":"
+                << JsonString(root.string()) << ",\"requested_device\":"
+                << JsonString(device) << ",\"backing_device\":\""
+                << root_evidence.device_major << ':' << root_evidence.device_minor
+                << "\",\"backing_all_leaves_nvme\":"
+                << root_evidence.all_leaves_nvme
+                << ",\"direct_io_probe_ok\":true"
+                << ",\"capacity_bytes_per_engine\":" << kStandardCapacity
+                << ",\"value_bytes\":[4096,65537,"
+                << (2ull << 20) + 17 << ',' << kValueBytes << ']'
+                << ",\"transport_max_msg_bytes\":" << (4ull << 20)
+                << ",\"ram_tier\":false,\"slab_write\":\"direct\""
+                << ",\"server_uring\":false,\"clean_reopen\":true,\"explicit_sync_crash_tested\":false"
+                << ",\"power_cycle_tested\":false,\"cold_cache_proof\":false"
+                << ",\"cross_host_tested\":false,\"two_port_tested\":false}";
+  ASSERT_TRUE(RecoveryEmit(&reporter, configuration.str()));
+
+  M3RdmaEnv selected_device("DFKV_RDMA_DEV", device);
+  M3RdmaEnv ram("DFKV_RAM_TIER", "0");
+  M3RdmaEnv slab_write("DFKV_SLAB_WRITE", "direct");
+  M3RdmaEnv uring("DFKV_SERVER_URING", "0");
+  M3RdmaEnv inline_put("DFKV_RDMA_INLINE_PUT_MAX_BYTES", "1048576");
+  M3RdmaEnv depth("DFKV_RDMA_DEPTH", "4");
+  M3RdmaEnv receive_segment("DFKV_RDMA_RECV_SEGMENT_SIZE", "33554432");
+  M3RdmaEnv idle("DFKV_RDMA_IDLE_MS", "100");
+  M3RdmaEnv chunk_idle("DFKV_RDMA_RECV_CHUNK_IDLE_MS", "0");
+  const std::vector<size_t> sizes{4096, 65537, (2ull << 20) + 17, kValueBytes};
+  for (const EngineKind kind : {EngineKind::kSlab, EngineKind::kLog}) {
+    SCOPED_TRACE(EngineName(kind));
+    M3RdmaEnv engine("DFKV_STORE_ENGINE", EngineName(kind));
+    const fs::path engine_dir = root / EngineName(kind);
+    std::vector<std::string> expected;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+      expected.push_back(M3RdmaValue(sizes[i], 0x31 + 29 * i));
+    }
+    for (int phase = 0; phase < 2; ++phase) {
+      M3RdmaNode node;
+      node.dir = engine_dir;
+      std::string open_error;
+      ASSERT_TRUE(node.Open(&open_error)) << open_error;
+      ASSERT_EQ(node.srv->engine_name(), EngineName(kind));
+      if (kind == EngineKind::kSlab) {
+        ASSERT_EQ(node.srv->write_mode(), "direct");
+      }
+      ASSERT_EQ(node.rsrv->DeviceNames(), std::vector<std::string>{device});
+      if (phase == 1) ASSERT_EQ(node.srv->Count(), expected.size());
+      long client_pull_reads = 0;
+      long client_put_writes = 0;
+      {
+        dfkv::RdmaTransport transport(4ull << 20);
+        for (size_t i = 0; i < expected.size(); ++i) {
+          const BlockKey key = dfkv::ToBlockKey(
+              "m3/rdma", "object-" + std::to_string(i));
+          if (phase == 0) {
+            ASSERT_EQ(transport.Cache(node.addr, key, expected[i].data(),
+                                      expected[i].size()),
+                      Status::kOk);
+            ASSERT_EQ(node.srv->Count(), i + 1) << key.Filename();
+          }
+          std::string output;
+          uint64_t value_len = 0;
+          ASSERT_EQ(transport.Range(node.addr, key, 0, expected[i].size(),
+                                    &output, &value_len),
+                    Status::kOk);
+          ASSERT_EQ(value_len, expected[i].size());
+          ASSERT_EQ(output, expected[i]);
+          std::ostringstream record;
+          record << "{\"record\":\"rdma_payload\",\"schema_version\":1"
+                 << ",\"engine\":" << JsonString(EngineName(kind))
+                 << ",\"phase\":" << JsonString(phase == 0 ? "initial" : "reopen")
+                 << ",\"object\":" << i << ",\"bytes\":" << expected[i].size()
+                 << ",\"key_filename\":" << JsonString(key.Filename())
+                 << ",\"value_len\":" << value_len << ",\"put_rdma_write\":"
+                 << (phase == 0) << ",\"expected_fnv1a64\":"
+                 << JsonString(M3RdmaFnv1a64(expected[i]))
+                 << ",\"read_fnv1a64\":" << JsonString(M3RdmaFnv1a64(output))
+                 << ",\"full_payload_equal\":true,\"result\":\"PASS\"}";
+          ASSERT_TRUE(RecoveryEmit(&reporter, record.str()));
+        }
+        const BlockKey missing = dfkv::ToBlockKey("m3/rdma", "known-missing");
+        std::string missing_output = "stale";
+        uint64_t missing_len = 99;
+        ASSERT_EQ(transport.Range(node.addr, missing, 0, 4096, &missing_output,
+                                  &missing_len),
+                  Status::kNotFound);
+        ASSERT_TRUE(missing_output.empty());
+        ASSERT_EQ(missing_len, 0u);
+        const std::string client_metrics = transport.MetricsText();
+        ASSERT_EQ(M3RdmaCounter(client_metrics,
+                                "dfkv_rdma_client_transient_user_mr_active"),
+                  0);
+        ASSERT_GE(M3RdmaCounter(client_metrics,
+                                "dfkv_rdma_client_pull_reads_total"),
+                  static_cast<long>(expected.size()));
+        ASSERT_GE(M3RdmaCounter(client_metrics,
+                                "dfkv_rdma_client_completion_timeouts_total"),
+                  0);
+        ASSERT_EQ(M3RdmaCounter(client_metrics,
+                                "dfkv_rdma_client_completion_timeouts_total"),
+                  0);
+        client_pull_reads = M3RdmaCounter(
+            client_metrics, "dfkv_rdma_client_pull_reads_total");
+        client_put_writes = M3RdmaCounter(
+            client_metrics, "dfkv_rdma_client_v2_put_writes_total");
+      }
+      ASSERT_TRUE(M3RdmaWaitReleased(node.rsrv.get()))
+          << node.rsrv->MetricsText();
+      const std::string server_metrics = node.rsrv->MetricsText();
+      const std::string node_metrics = node.srv->MetricsText();
+      long integrity_errors = 0;
+      if (kind == EngineKind::kSlab) {
+        for (const char* metric : {"dfkv_slab_payload_crc_failures_total",
+                                   "dfkv_slab_metadata_io_errors_total",
+                                   "dfkv_slab_dio_read_fallback_total",
+                                   "dfkv_slab_dio_write_fallback_total"}) {
+          const long value = M3RdmaCounter(node_metrics, metric);
+          ASSERT_EQ(value, 0) << metric;
+          integrity_errors += value;
+        }
+      } else {
+        for (const char* metric : {"dfkv_lse_read_crc_failures_total",
+                                   "dfkv_lse_journal_integrity_resets_total",
+                                   "dfkv_lse_recovery_records_rejected"}) {
+          const long value = M3RdmaCounter(node_metrics, metric);
+          ASSERT_EQ(value, 0) << metric;
+          integrity_errors += value;
+        }
+      }
+      ASSERT_GE(node.rsrv->Completions(), expected.size());
+      ASSERT_EQ(M3RdmaCounter(server_metrics, "dfkv_rdma_leaseput_active"), 0);
+      ASSERT_EQ(M3RdmaCounter(server_metrics, "dfkv_rdma_dynamic_get_active"), 0);
+      ASSERT_EQ(M3RdmaCounter(server_metrics,
+                              "dfkv_rdma_dynamic_get_mr_active"),
+                0);
+      std::ostringstream lifecycle;
+      lifecycle << "{\"record\":\"rdma_lifecycle\",\"schema_version\":1"
+                << ",\"engine\":" << JsonString(EngineName(kind))
+                << ",\"phase\":" << JsonString(phase == 0 ? "initial" : "reopen")
+                << ",\"active_conns\":0,\"recv_segment_used_bytes\":0"
+                << ",\"pull_connections\":0,\"leaseput_active\":0"
+                << ",\"dynamic_get_active\":0,\"dynamic_get_mr_active\":0"
+                << ",\"client_transient_user_mr_active\":0"
+                << ",\"known_missing_is_not_found\":true"
+                << ",\"server_devices\":[" << JsonString(device) << ']'
+                << ",\"disk_objects\":" << node.srv->Count()
+                << ",\"client_pull_reads_total\":" << client_pull_reads
+                << ",\"client_v2_put_writes_total\":" << client_put_writes
+                << ",\"server_v2_put_writes_total\":" << node.rsrv->V2PutWrites()
+                << ",\"payload_or_metadata_error_count\":" << integrity_errors
+                << ",\"completions\":" << node.rsrv->Completions()
+                << ",\"result\":\"PASS\"}";
+      ASSERT_TRUE(RecoveryEmit(&reporter, lifecycle.str()));
+      ASSERT_TRUE(node.CloseClean());
+      std::ostringstream close_record;
+      close_record << "{\"record\":\"rdma_clean_close\",\"schema_version\":1"
+                   << ",\"engine\":" << JsonString(EngineName(kind))
+                   << ",\"phase\":"
+                   << JsonString(phase == 0 ? "before_reopen" : "final")
+                   << ",\"clean\":true,\"result\":\"PASS\"}";
+      ASSERT_TRUE(RecoveryEmit(&reporter, close_record.str()));
+    }
+  }
+  ASSERT_TRUE(reporter.good()) << reporter.path();
+#else
+  GTEST_SKIP() << "built without DFKV_WITH_RDMA";
+#endif
 }
 
 // ---- opt-in sustained-I/O and Zipf eviction evidence --------------------------

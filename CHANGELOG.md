@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Client, replay tooling: add an offline comparator for finite, independently
+  validated replay captures. Exact per-file SHA-256 identities and source/
+  generation/sequence event IDs remain visible; comparison excludes capture IDs
+  and measured timestamps but retains ordered operations, generations and item
+  outcomes. Empty, malformed, mixed/duplicate-source and unknown-inventory
+  inputs return no equality verdict. Tracing remains optional and disabled by
+  default, and the comparison does not establish lineage, eviction, ownership,
+  live warm behavior or a production hit rate.
+
 - Server, RDMA: add the explicit `DFKV_RDMA_RAIL_SUSPECT_PEERS` threshold
   (default 0 = off) over the existing per-rail, 30-second distinct-retry-peer
   window (RDS-28). On an actual RETRY_EXC/RNR_RETRY_EXC CQ transition at an
