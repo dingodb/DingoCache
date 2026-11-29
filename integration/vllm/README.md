@@ -191,6 +191,12 @@ not replace either term. Production prefill notification requires the companion
 `cyclestore/s4-vllm-hook` patch against the explicitly selected vLLM baseline;
 unpatched upstream vLLM does not already provide this event.
 
+The current client always sends complete `PathEvidence` for server validation;
+it does not claim `EvidenceCapability` reuse, invented digest-cache verification,
+or capability-client support. Full-evidence remains its required fallback path.
+`LookupTokenPayload.requestedTtl` must match the requested enum before lookup
+projection is accepted; unknown/clock/leader failures stay transport-unknown.
+
 Each RPC currently invokes the same S3 C++ protobuf-JSON CLI in a fresh process;
 no Python brpc binding is claimed. This favors wire fidelity over scheduler
 startup latency; resident-client optimization and a performance/latency gate

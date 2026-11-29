@@ -31,6 +31,7 @@ SHADOW_USAGE_PARAM = "dfkv_cyclestore_shadow"
 POSITIVE_OUTCOMES = frozenset({
     "ROOT_CYCLE_CREATED", "PATH_COVERAGE_CREATED", "RENEWED",
 })
+UNKNOWN_OUTCOMES = frozenset({"RESULT_UNSPECIFIED", "OK", "UNAVAILABLE", "CLOCK_UNAVAILABLE"})
 def _b64(value: bytes) -> str:
     return base64.b64encode(value).decode("ascii")
 
@@ -293,7 +294,9 @@ def _authoritative_receipt(response: Mapping[str, Any]) -> Mapping[str, Any] | N
     if response.get("transportError") not in (None, "", "RESULT_UNSPECIFIED"):
         return None
     receipt = response.get("receipt")
-    if not isinstance(receipt, dict) or not isinstance(receipt.get("outcome"), str):
+    if (not isinstance(receipt, dict) or
+            receipt.get("outcome") in UNKNOWN_OUTCOMES or
+            not isinstance(receipt.get("outcome"), str)):
         return None
     return receipt
 
@@ -736,6 +739,7 @@ class CycleShadowCoordinator:
         issued = _integer((payload or {}).get("issuedAtMs"))
         authoritative = _integer(response.get("authoritativeNowMs"))
         if (not isinstance(token, dict) or not isinstance(payload, dict) or
+                payload.get("requestedTtl") != op.operation["lookup_request"]["requestedTtl"] or
                 issued is None or authoritative != issued):
             self._publish_locked(op, "degraded", "invalid_lookup_snapshot")
             self._reclaim_quiescent_locked()
@@ -854,6 +858,7 @@ class CycleShadowCoordinator:
                 "family_incarnation": _integer(payload.get("familyIncarnation")),
                 "data_epoch": _integer(payload.get("dataEpoch")),
                 "intent": payload.get("intent"),
+                "requested_ttl": payload.get("requestedTtl"),
                 "alive_depth": alive_depth,
                 "prefill_not_after_ms": _integer(payload.get("prefillNotAfterMs")),
                 "commit_not_after_ms": _integer(payload.get("commitNotAfterMs")),
@@ -880,6 +885,7 @@ class CycleShadowCoordinator:
                 "receipt_digest": receipt.get("receiptDigest"),
             } if op.commit_response is not None else None),
             "shadow_only": True,
+            "evidence_mode": "full_evidence",
             "no_replication": (op.commit_response if op.commit_response is not None
                                else op.lookup_response or {}).get("noReplication"),
         }

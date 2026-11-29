@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 REPO = Path(__file__).resolve().parents[3]
@@ -80,6 +81,11 @@ def main():
                 (operation["scope_id"], operation["cache_domain_id"],
                  operation["family_root_hash"], operation["operation_id"])]
             assert op.token is not None and op.payload is not None
+            assert op.payload["requestedTtl"] == "TTL_5M"
+            # The service may issue a capability reference even on full-evidence
+            # Lookup. This client never sends it back to bypass PathEvidence.
+            assert "evidenceCapability" not in operation["lookup_request"]
+            assert (op.lookup_response or {}).get("evidenceFallbackRequired") is False
             assert (op.lookup_response or {}).get("noReplication") is False
             coordinator.mark_evidence_ready(
                 attempt, "worker:0", operation["complete_pages"],
@@ -117,6 +123,30 @@ def main():
         assert renew["commit_projection"]["new_node_count"] == 0
         assert renew["commit_projection"]["billing_eligible_for_new_cycle"] is False
 
+        # Illegal prefill creates a persistent negative FINAL. Correcting the
+        # prefill timestamp is a different Commit input and cannot overwrite it.
+        bad_operation = build_operation(
+            request("s4-bad-prefill-attempt", "s4-bad-prefill"),
+            token_len=128, alignment_tokens=64, layout=LAYOUT)
+        bad_lookup = client.call("lookup", bad_operation["lookup_request"])
+        bad_commit_request = {
+            "token": copy.deepcopy(bad_lookup["token"]),
+            "path": bad_operation["lookup_request"]["path"],
+            "prefillCompletedAtMs": "2000000",
+        }
+        bad_prefill = client.call("commit", bad_commit_request)
+        assert bad_prefill["receipt"]["outcome"] == "INVALID_EVIDENCE"
+        assert bad_prefill["receipt"]["logicalCommitApplied"] is False
+        corrected = client.call("commit", {
+            "token": copy.deepcopy(bad_lookup["token"]),
+            "path": bad_operation["lookup_request"]["path"],
+            "prefillCompletedAtMs": "1001000",
+        })
+        assert corrected["receipt"]["outcome"] == "OPERATION_ID_CONFLICT"
+        bad_replay = client.call("commit", bad_commit_request)
+        assert bad_replay["receipt"] == bad_prefill["receipt"]
+        assert bad_replay["receiptReplayed"] is True
+
         # A wrong, but canonically valid, PathEvidence for the finalized
         # operation is rejected and cannot poison the original receipt.
         wrong_operation = build_operation(
@@ -144,6 +174,37 @@ def main():
         assert expiry["commit_projection"]["new_node_count"] == 0
         assert expiry["shadow_usage"]["cache_write_tokens"] == 0
 
+        unknown_operation = build_operation(
+            request("s4-unknown-attempt", "s4-unknown"),
+            token_len=128, alignment_tokens=64, layout=LAYOUT)
+        unknown_lookup = client.call("lookup", unknown_operation["lookup_request"])
+        unknown_commit_request = {
+            "token": copy.deepcopy(unknown_lookup["token"]),
+            "path": unknown_operation["lookup_request"]["path"],
+            "prefillCompletedAtMs": "1400000",
+        }
+        cluster.set_clocks(1_300_000)
+        unknown = client.call("commit", unknown_commit_request)
+        assert unknown["transportError"] == "UNAVAILABLE"
+        assert "receipt" not in unknown
+        cluster.set_clocks(1_400_000)
+        resolved = client.call("commit", unknown_commit_request)
+        assert resolved["receipt"]["logicalCommitApplied"] is True
+        assert integer(resolved["receipt"]["rootGeneration"]) == 2
+
+        # Reusing a page hash below a different parent must fail closed rather
+        # than borrowing the old tip's Alive lease or silently merging a DAG.
+        lineage_req = request("s4-lineage-attempt", "s4-lineage")
+        lineage_req.block_hashes = [b"root-hash", b"intermediate-page-hash",
+                                    b"child-page-hash"]
+        lineage_req.num_prompt_tokens = lineage_req.num_tokens = 192
+        lineage_operation = build_operation(
+            lineage_req, token_len=192, alignment_tokens=64, layout=LAYOUT)
+        lineage_lookup = client.call("lookup", lineage_operation["lookup_request"])
+        assert lineage_lookup["result"] == "EVIDENCE_CONFLICT"
+        assert "token" not in lineage_lookup and "payload" not in lineage_lookup
+        lineage_commit = None
+
         gc = cluster.admin(leader, "gc", now_ms=2_500_000, drop_fence=True)
         assert gc["ok"], gc
         cluster.set_clocks(2_500_000)
@@ -159,12 +220,27 @@ def main():
         })
         assert stale["receipt"]["outcome"] == "STALE_LOOKUP_TOKEN"
         assert stale["receipt"]["logicalCommitApplied"] is False
+        stale_relookup = client.call("lookup", cold_op["lookup_request"])
+        assert stale_relookup["result"] != "OK"
+        assert "token" not in stale_relookup
+        assert "payload" not in stale_relookup
 
         evidence = {
-            "binary": binary, "leader": leader,
+            "binary": binary,
+            "controller_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
+            "source_head": subprocess.check_output(
+                ["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True).strip(),
+            "leader": leader,
             "cold": cold, "renew": renew, "expiry": expiry,
             "wrong_path": wrong, "original_after_wrong": original,
+            "bad_prefill": bad_prefill, "corrected_prefill": corrected,
+            "bad_prefill_replay": bad_replay,
+            "clock_unknown": unknown, "clock_resolved": resolved,
+            "lineage_lookup": lineage_lookup, "lineage_commit": lineage_commit,
             "incarnation_lookup": incarnation, "stale_token": stale,
+            "stale_relookup": stale_relookup,
+            "capability_client_adapted": False,
+            "full_evidence_service_validated": True,
             "adapter_request_files": sorted(
                 str(path) for path in settings.request_dir.glob("*.json")),
             "controller_commands": str(root / "commands.jsonl"),
@@ -176,9 +252,12 @@ def main():
             json.dumps(evidence, sort_keys=True, indent=2) + "\n")
         print("PASS case=adapter_real_cold_renew_expiry generations=1,1,2 new_nodes=2,0,0")
         print("PASS case=adapter_read_barrier_and_operation_id_conflict token_equal=True original_replayed=True")
-        print("PASS case=adapter_real_incarnation_stale_token family_incarnation=2 outcome=STALE_LOOKUP_TOKEN")
-        print("PASS case=adapter_real_brpc_receipts no_replication=False adapter_mock_rpc=False")
-        print("SUMMARY PASS=4 SKIP=0 FAIL=0 TOTAL=4")
+        print("PASS case=adapter_real_invalid_prefill_final correction=OPERATION_ID_CONFLICT replayed=True")
+        print("PASS case=adapter_real_clock_unknown transport=UNAVAILABLE receipt=False resolved=True")
+        print("PASS case=adapter_real_parent_path_lineage outcome=EVIDENCE_CONFLICT borrowed_alive=False")
+        print("PASS case=adapter_real_incarnation_stale_token family_incarnation=2 outcome=STALE_LOOKUP_TOKEN receipt_only_lookup=False")
+        print("PASS case=adapter_real_brpc_receipts no_replication=False adapter_mock_rpc=False full_evidence=True capability_client=False")
+        print("SUMMARY PASS=7 SKIP=0 FAIL=0 TOTAL=7")
         return 0
     finally:
         if coordinator is not None:

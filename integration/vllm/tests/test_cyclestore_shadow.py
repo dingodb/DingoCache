@@ -66,7 +66,8 @@ class FakeCycleClient:
                             "readRootExpireAtMs": "300000",
                             "readRootLockedTtl": "TTL_5M",
                             "familyIncarnation": "1", "dataEpoch": "1",
-                            "intent": self.intent, "aliveDepth": self.alive_depth},
+                            "intent": self.intent, "aliveDepth": self.alive_depth,
+                            "requestedTtl": request["requestedTtl"]},
                 "authoritativeNowMs": str(self.issued_at),
                 "shadowOnly": True, "noReplication": self.no_replication,
                 "transportError": self.transport_error,
@@ -617,3 +618,52 @@ def test_contradictory_lookup_transport_and_token_is_unknown():
         assert envelope["cycle_state"] == "unknown"
         assert envelope["lookup_projection"] is None
         assert client.commit_calls == []
+
+
+def test_pr1_requested_ttl_is_validated_and_projected_not_defaulted():
+    with _coordinator() as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(
+            request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["lookup_projection"]["requested_ttl"] == "TTL_5M"
+        assert envelope["lookup_projection"]["requested_ttl"] != "TTL_UNSPECIFIED"
+        assert envelope["evidence_mode"] == "full_evidence"
+
+
+def test_pr1_requested_ttl_mismatch_cannot_be_reissued_as_valid_token():
+    client = FakeCycleClient()
+
+    def wrong_ttl(operation, request):
+        response = FakeCycleClient.call(client, operation, request)
+        if operation == "lookup":
+            response["payload"]["requestedTtl"] = "TTL_UNSPECIFIED"
+        return response
+
+    client.call = wrong_ttl
+    with _coordinator(client) as (coordinator, _):
+        request, _operation = _admit(coordinator)
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["reason"] == "invalid_lookup_snapshot"
+        assert envelope["cycle_state"] == "unknown"
+        assert envelope["lookup_projection"] is None
+
+
+def test_clock_outcome_inside_receipt_is_unknown_not_definite_expired():
+    client = FakeCycleClient()
+    with _coordinator(client) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        client.commit_outcome = "CLOCK_UNAVAILABLE"
+        client.receipt_logical = False
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(
+            request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["result"] == "degraded"
+        assert envelope["reason"] != "EXPIRED"
+        assert envelope["cycle_state"] == "unknown"
+        assert envelope["commit_projection"]["logical_commit_applied"] is False
+        assert envelope["commit_projection"]["envelope_valid"] is False
