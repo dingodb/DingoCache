@@ -1,0 +1,18 @@
+{
+  "schema": "cyclestore-capability-helper-closure-v1",
+  "origin": {
+    "worktree": "cyclestore-s4",
+    "source_head": "2e07182444f6bea6c0463380aff0e49e713335bf",
+    "base_path": "src/cyclestore/test"
+  },
+  "runtime_verified_files": {
+    "raft_integration_test.py": "853270ed516236661ad9b0db5db4f69ec74fa71d6a02995f332ecbb9d2ed8856",
+    "raft_business_integration_test.py": "8a2514586b79768f9f54b7c4243767a222aba6f7a178d74b2760fbb295837d67",
+    "raft_business_perf_test.py": "abd15a4f5a6b851c9ef13f4dfca7162a4feb891b3e8da881388c34a9e0d5555c"
+  },
+  "compiled_helper_origins": {
+    "persistent_cycle_client.cc": "a0c5a66e16863bc9757f4d0b74ccc26e0b6bcd1a2a8736bb60574ed1925aca65",
+    "store_perf_audit_main.cc": "08bae74f86231a2d2a1c21680f76261f3f562a20550edc83d4b909b2f22dbf75"
+  },
+  "notes": "The three Python helpers are byte-identical and runtime hash checked. C++ helpers retain their origin hashes; capability fallback and audit counters are local reviewed changes."
+}

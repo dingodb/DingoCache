@@ -157,6 +157,85 @@ LMCache connector access logs, so one setting covers every integration. Format:
 | `share_across_dp_sizes` | `false` | Leave the data-parallel size out of the object identity, so deployments of different DP sizes share objects (every DP replica writes the same bytes). Changes every key: objects stored so far are not found once after turning it on. |
 | `lookup_rpc_port` | (ipc auto) | port for the rank-0 scheduler-side prefix-lookup RPC; set only if the default IPC socket name collides. |
 
+### CycleStore shadow (default off)
+
+`cyclestore_shadow` is a separate, observation-only namespace. Missing config or
+`{"mode":"off"}` constructs no CycleStore client, starts no executor, emits no
+RPC, and leaves RETAIN usage and physical LOAD/SAVE behavior unchanged. Shadow
+mode requires explicit transport, audit and complete-layout configuration:
+
+```json
+"cyclestore_shadow": {
+  "mode": "shadow",
+  "controller_binary": "/path/to/dfkv_cycle_controller",
+  "address": "127.0.0.1:60200",
+  "request_dir": "/path/to/audit/requests",
+  "queue_capacity": 256,
+  "rpc_timeout_ms": 15000,
+  "required_contributors": ["worker:0"],
+  "layout": {"layout_digest": "<64-hex-stable-engine-layout-digest>"}
+}
+```
+
+Requests must independently carry `kv_transfer_params.dfkv_cyclestore` with
+`schema_version=1`, stable `operation_id`, authenticated `scope_id`,
+`cache_domain_id`, and `requested_ttl`. `request_id` remains only `attempt_id`;
+there is no silent request-id fallback. The adapter forms versioned
+operation/receipt envelopes beside `dfkv_cache_usage`; it never puts logical
+C'/W'/U' into RETAIN accounting, customer billing, or physical RETAIN fields.
+
+Admission runs on every eligible reuse level, including all-local hits with no
+LOAD. A commit needs **both** finalized prefill execution and every configured
+full-rank/PP/KDA evidence contributor. `request_finished` and SAVE completion do
+not replace either term. Production prefill notification requires the companion
+`cyclestore/s4-vllm-hook` patch against the explicitly selected vLLM baseline;
+unpatched upstream vLLM does not already provide this event.
+
+MultiConnector forwards the finalized prefill event to every child **only where
+that optional companion hook actually exists**, including non-preferred dfkv
+children whose physical hit requires no LOAD or SAVE. Upstream MultiConnector
+versions without `on_prefill_executed` are an explicitly **unsupported**
+environment: the optional `DfkvMultiConnector` wrapper propagates the actual
+outer parent's hook capability to its real inner `DfkvStoreConnector` (which
+keeps its own name), then admission fixes `unsupported_prefill_hook` after
+physical lookup, never a prefill fallback/new operation/Commit. Choosing plain
+MultiConnector without such parent-boundary compatibility does not make it
+supported. Direct connector behavior and unrelated
+RETAIN traffic are unchanged. Tests that
+exercise a positive Multi fan-out must use the real companion or an equivalently
+reviewed test-only forwarder; injected support does not imply upstream support.
+`physical.write_tokens` and `committed_complete_pages` come from terminal
+physical completion evidence, never `candidate_pages * page_size`; a full
+physical hit with zero SAVE writes zero tokens. Logical cached must not exceed
+physical cached, and positive FINAL receipts require logicalCommitApplied plus
+an allowlisted outcome, aligned path identity, digest, apply and accepted data.
+
+Finished journals bind scope/domain/root, the complete lookup request digest,
+canonical/full-page evidence digests, original prefill and immutable publication.
+A reused attempt id with another operation is rejected before any new RPC. Commit
+transport loss replays exactly the original token/path/prefill for at most three
+attempts; pending retry evidence can be recovered by a fresh coordinator, while
+close never reopens it. Response audit-write errors are separate degradation
+markers and cannot erase a received response. A monotonic worker enforces the
+publication deadline without another admission poll. PD consumers emit only a
+reference with `publication_emitted=false`; this does not claim producer envelope
+transport or Msh streaming support.
+
+The current client always sends complete `PathEvidence` for server validation;
+it does not claim `EvidenceCapability` reuse, invented digest-cache verification,
+or capability-client support. Full-evidence remains its required fallback path.
+`LookupTokenPayload.requestedTtl` must match the requested enum before lookup
+projection is accepted; unknown/clock/leader failures stay transport-unknown.
+
+Each RPC currently invokes the same S3 C++ protobuf-JSON CLI in a fresh process;
+no Python brpc binding is claimed. This favors wire fidelity over scheduler
+startup latency; resident-client optimization and a performance/latency gate
+were **not** implemented or measured. Lookup/transport failure degrades shadow
+state to unknown without changing physical behavior. Late receipts are reconcile
+records only and never rewrite the first publication. Chat streaming's existing
+final usage chunk has no `kv_transfer_params`; this adapter does **not** claim
+Msh headers or the Chat-streaming Router/Nexus path is connected.
+
 Transfer threads are shut down through vLLM's connector `shutdown()` lifecycle
 hook. Shutdown stops admission, cancels queued transfers with the same visible
 save/load outcomes described above, waits for active native operations, joins
