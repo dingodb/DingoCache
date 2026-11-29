@@ -34,7 +34,7 @@ class BusinessCluster(Cluster):
     def __init__(self, binary, scenario, snapshot_evidence_binary=None):
         super().__init__(binary, scenario)
         self.snapshot_evidence_binary = (
-            snapshot_evidence_binary or self.binary.with_name("raft_snapshot_evidence"))
+            snapshot_evidence_binary or Path(self.binary).with_name("raft_snapshot_evidence"))
 
     def start(self, index):
         data = self.root / f"replica-{index}"
