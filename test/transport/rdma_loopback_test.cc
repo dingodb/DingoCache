@@ -14510,7 +14510,8 @@ void ExerciseActualFusedClient(bool use_uring) {
   ASSERT_EQ(RdmaTransportTestPeer::DropAllPooled(&rt), 1u);
   EXPECT_TRUE(RdmaTransportTestPeer::HasCapabilities(&rt, node.addr));
   pull(first_key, first, Status::kOk);
-  // A fresh QP has no previous grant to fuse yet.
+  // A fresh QP has no previous grant to fuse. Its successful cold DPR2 grant
+  // is neither an FPR3 kReady response nor an FPR3 kStatusOnly response.
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_connections_total"),
             connections_before_cached + 1);
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 1);
@@ -14518,18 +14519,44 @@ void ExerciseActualFusedClient(bool use_uring) {
             prepares_before_cached);
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_ready_responses_total"),
             ready_before_cached);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_status_responses_total"),
+            statuses_before_cached);
   pull(second_key, second, Status::kOk);
+  // This is the first cached QP's sole new FPR3 kReady response: its accepted
+  // release echoes previous_slot+previous_generation and its DPR2 payload has
+  // a distinct nonzero slot_generation. The former pending grant is replaced
+  // exactly once, not additionally counted because it remains shared/pending.
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_prepare_requests_total"),
             prepares_before_cached + 1);
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_ready_responses_total"),
             ready_before_cached + 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_status_responses_total"),
+            statuses_before_cached);
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 1);
   EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_v2_probe_attempts_total"),
             probes_before_cached);
   ASSERT_EQ(RdmaTransportTestPeer::DropAllPooled(&rt), 1u);
   EXPECT_TRUE(RdmaTransportTestPeer::HasCapabilities(&rt, node.addr));
   pull(first_key, first, Status::kOk);
+  // The second capability-cached QP also starts with an independent cold DPR2
+  // response, so neither FPR3 counter changes and exactly one grant is held.
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_prepare_requests_total"),
+            prepares_before_cached + 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_ready_responses_total"),
+            ready_before_cached + 1);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_status_responses_total"),
+            statuses_before_cached);
+  EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 1);
+  const long binds_second_cached_cold =
+      MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total");
   pull(missing_key, second, Status::kNotFound);
+  // This QP's second response must instead be status-only, not another new
+  // READY. DecodeFusedPullPrepareResponse distinguishes the actual 50-byte
+  // FPR3 kStatusOnly frame (accepted previous release, echoed previous slot
+  // and generation, prepare_status=kNotFound) from the 98-byte kReady frame
+  // carrying a distinct nonzero ready.slot_generation. The miss supplies no
+  // grant or DPR2 body: READY stays +1, STATUS increases exactly once, the
+  // previous grant is retired and pending becomes zero without a new bind.
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_connections_total"),
             connections_before_cached + 2);
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_prepare_requests_total"),
@@ -14539,6 +14566,8 @@ void ExerciseActualFusedClient(bool use_uring) {
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_status_responses_total"),
             statuses_before_cached + 1);
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 0);
+  EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_binds_total"),
+            binds_second_cached_cold);
   EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_v2_probe_attempts_total"),
             probes_before_cached);
   EXPECT_EQ(MwCounter(*node.rsrv, "dfkv_rdma_server_mw_fallback_grants_total"),
