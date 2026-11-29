@@ -2865,8 +2865,8 @@ struct PinnedPullPeer {
     last_exchange_stage = 0;
     const uint64_t ordinal = exchange_ordinal++;
     const unsigned op = static_cast<unsigned char>(ep.sbuf(0)[1]);
-    const bool trace_exchange =
-        fused && std::getenv("DFKV_TRN14_QP_DIAG") != nullptr;
+    const bool trace_exchange = fused && ep.depth() > 1 &&
+        std::getenv("DFKV_TRN14_QP_DIAG") != nullptr;
     last_response_slot = trace_exchange ? 1 : 0;
     const bool recv_posted = ep.PostRecv(last_response_slot);
     if (trace_exchange)
