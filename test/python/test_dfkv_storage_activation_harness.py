@@ -21,6 +21,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 
 
 MODULE_PATH = (Path(__file__).resolve().parents[1] / "e2e" /
@@ -413,6 +414,83 @@ class TraceAndVerdictTest(unittest.TestCase):
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+
+
+class OwnedArgvCaptureTest(unittest.TestCase):
+    def setUp(self):
+        self.argv = [sys.executable, "-c", "pass"]
+        self.raw_argv = b"\0".join(part.encode() for part in self.argv) + b"\0"
+        self.identity = HARNESS.ProcIdentity(4242, 1, 4242, 12345, "S")
+
+    def start(self, root, reads, *, returncode=None, allow_early_exit=False,
+              ticks=(0.0, 0.0, 1.0, 2.0)):
+        self.popen = mock.Mock(pid=self.identity.pid)
+        self.popen.poll.return_value = returncode
+        self.popen.wait.return_value = returncode
+        with mock.patch.object(HARNESS.subprocess, "Popen", return_value=self.popen), \
+                mock.patch.object(HARNESS.ProcIdentity, "read",
+                                  return_value=self.identity), \
+                mock.patch.object(HARNESS.Path, "read_bytes",
+                                  side_effect=reads) as self.read_bytes, \
+                mock.patch.object(HARNESS.time, "monotonic",
+                                  side_effect=ticks), \
+                mock.patch.object(HARNESS.time, "sleep") as self.sleep:
+            return HARNESS.OwnedProcess.start(
+                "capture-child", self.argv, cwd=root, env={}, allow_early_exit=allow_early_exit,
+                log_path=root / "capture-child.log")
+
+    def test_empty_initial_cmdline_retries_until_argv_is_published(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            child = self.start(Path(temporary), [b"", self.raw_argv])
+        self.assertEqual(child.actual_argv, self.argv)
+        self.assertEqual(self.read_bytes.call_count, 2)
+        self.sleep.assert_called_once_with(0.001)
+
+    def test_unpublished_cmdline_has_bounded_timeout_and_process_details(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(HARNESS.AcceptanceFailure) as caught:
+                self.start(Path(temporary), [b"", b""], ticks=(0.0, 0.0, 1.0))
+        message = str(caught.exception)
+        self.assertIn("within 1.0s", message)
+        self.assertIn("pid=4242", message)
+        self.assertIn("raw=b''", message)
+        self.assertIn("exitcode=None", message)
+        self.assertEqual(self.read_bytes.call_count, 2)
+        self.sleep.assert_called_once_with(0.001)
+
+    def test_natural_exit_without_argv_is_rejected_by_default(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(HARNESS.AcceptanceFailure) as caught:
+                self.start(Path(temporary), [b""], returncode=7)
+        self.assertIn("exited before argv could be captured", str(caught.exception))
+        self.assertIn("pid=4242", str(caught.exception))
+        self.assertIn("exitcode=7", str(caught.exception))
+        self.popen.wait.assert_called_once_with()
+        self.sleep.assert_not_called()
+
+    def test_natural_exit_without_argv_is_explicit_when_allowed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            child = self.start(Path(temporary), [b""], returncode=7, allow_early_exit=True)
+        self.assertIsNone(child.actual_argv)
+        self.popen.wait.assert_called_once_with()
+        self.sleep.assert_not_called()
+
+    def test_published_but_different_argv_is_still_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(HARNESS.AcceptanceFailure, "actual argv mismatch"):
+                self.start(Path(temporary), [b"/usr/bin/python3\0-c\0wrong\0"])
+        self.assertEqual(self.read_bytes.call_count, 1)
+        self.sleep.assert_not_called()
+
+    def test_missing_cmdline_while_alive_is_an_error_not_expected_argv(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(HARNESS.AcceptanceFailure) as caught:
+                self.start(Path(temporary), [FileNotFoundError("cmdline vanished")])
+        self.assertIn("argv read failed", str(caught.exception))
+        self.assertIn("pid=4242", str(caught.exception))
+        self.assertIn("exitcode=None", str(caught.exception))
+        self.popen.wait.assert_not_called()
+        self.sleep.assert_not_called()
 
 
 class OwnedPythonLifetimeTest(unittest.TestCase):
