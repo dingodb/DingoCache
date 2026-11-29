@@ -376,7 +376,9 @@ inline size_t EncodeFusedPullPrepareResponse(
     if (release != static_cast<uint8_t>(FusedPullReleaseResult::kAccepted) ||
         status != static_cast<uint8_t>(Status::kOk) ||
         ready.slot_index != value.previous_slot ||
-        ready.slot_generation == 0 || ready.address == 0 || ready.rkey == 0 ||
+        ready.slot_generation == 0 ||
+        ready.slot_generation == value.previous_generation ||
+        ready.address == 0 || ready.rkey == 0 ||
         ready.data_len > ready.value_len ||
         ready.data_len > std::numeric_limits<uint64_t>::max() - ready.address ||
         value.value_len != ready.value_len)
@@ -462,6 +464,7 @@ inline bool DecodeFusedPullPrepareResponse(
         !DecodeDynamicPullReady(body + kFusedPullPrepareBodyBytes,
                                 &parsed.ready) ||
         parsed.ready.slot_index != expected.slot_index ||
+        parsed.ready.slot_generation == expected.release_generation ||
         parsed.ready.value_len != outer_value_len)
       return false;
   }
