@@ -34,6 +34,12 @@ class CycleRaftFsm final : public braft::StateMachine {
   std::string DebugForTest(const FamilyKey& family,
                            const std::string& operation_id) const;
   std::int64_t SnapshotLoadsForTest() const;
+#ifndef DFKV_CYCLESTORE_STORE_FAULT_API
+#define DFKV_CYCLESTORE_STORE_FAULT_API 0
+#endif
+#if DFKV_CYCLESTORE_STORE_FAULT_API
+  void InjectFailureForTest(StoreFault fault);
+#endif
 
   void on_apply(braft::Iterator& iter) override;
   void on_snapshot_save(braft::SnapshotWriter* writer,
@@ -41,11 +47,15 @@ class CycleRaftFsm final : public braft::StateMachine {
   int on_snapshot_load(braft::SnapshotReader* reader) override;
   void on_leader_start(std::int64_t term) override;
   void on_leader_stop(const butil::Status& status) override;
+  void on_start_following(const braft::LeaderChangeContext& ctx) override;
+  void on_configuration_committed(const braft::Configuration& conf,
+                                  std::int64_t index) override;
   void on_error(const braft::Error& error) override;
   void on_shutdown() override;
 
  private:
   StoreStatus OpenCore(const std::string& db_path, bool initialize_new);
+  StoreStatus PersistCommandBoundary(std::uint64_t index, std::uint64_t term);
 
   FsmConfig config_;
   std::string db_path_;
@@ -55,6 +65,8 @@ class CycleRaftFsm final : public braft::StateMachine {
   std::int64_t snapshot_saves_ = 0;
   std::int64_t snapshot_loads_ = 0;
   std::int64_t last_snapshot_index_ = 0;
+  std::uint64_t outer_applied_index_ = 0;
+  std::uint64_t outer_applied_term_ = 0;
 };
 
 struct CycleRaftServerOptions {
