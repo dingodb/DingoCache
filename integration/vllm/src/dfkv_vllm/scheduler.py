@@ -36,6 +36,12 @@ from .transfer_protocol import failed_requests_from_output
 from .worker import (
     LookupKeyClient,
 )
+from .cyclestore_shadow import (
+    CycleShadowCoordinator,
+    CycleShadowSettings,
+    SHADOW_REFERENCE_PARAM,
+    SHADOW_USAGE_PARAM,
+)
 
 logger = init_logger(__name__)
 
@@ -112,6 +118,13 @@ class DfkvStoreScheduler:
         )
         self.client = LookupKeyClient(vllm_config)
         self._closed = False
+        shadow_settings = CycleShadowSettings.from_extra_config(extra_config)
+        self.cyclestore_shadow = None
+        if shadow_settings is not None:
+            self.cyclestore_shadow = CycleShadowCoordinator(
+                shadow_settings,
+                extra_config["cyclestore_shadow"]["layout"],
+            )
 
         # Align with the engine's own scheduler_block_size and hash_block_size.
         self._block_size, self._hash_block_size = resolve_kv_cache_block_sizes(
@@ -148,6 +161,24 @@ class DfkvStoreScheduler:
         # req_id -> (requested_ttl_s, applied_ttl_s, cached_tokens) for TTL
         # requests; the applied TTL comes back from the worker's lookup.
         self._retention: dict[str, tuple[int, int, int]] = {}
+
+    def _cycle_admission(
+        self, request: Request, token_len: int, alignment_tokens: int
+    ) -> bool:
+        shadow = getattr(self, "cyclestore_shadow", None)
+        if shadow is None:
+            return True
+        try:
+            operation = shadow.build_operation(
+                request, token_len, alignment_tokens)
+            return shadow.begin_or_replay(request.request_id, operation)
+        except Exception as error:
+            logger.warning(
+                "CycleStore shadow admission degraded req=%s error=%s",
+                request.request_id, error,
+            )
+            shadow.degrade_attempt(request.request_id, "invalid_engine_evidence")
+            return True  # Physical RETAIN/LOAD admission is unchanged.
 
     def get_num_new_matched_tokens(
         self,
@@ -194,6 +225,10 @@ class DfkvStoreScheduler:
                     requested_ttl, 0, num_computed_tokens)
             return 0, False
 
+        # Launch logical admission before physical lookup.  In particular this
+        # remains live when local L1/L2 covers the whole candidate and no LOAD
+        # spec will ever be created.  Polls replay one operation/token only.
+        cycle_ready = self._cycle_admission(request, token_len, align)
         _lk0 = time.perf_counter()
         lookup = self.client.lookup(
             request.request_id,
@@ -203,6 +238,8 @@ class DfkvStoreScheduler:
             retain_ttl_s=requested_ttl,
         )
         if lookup is None:
+            return None, False
+        if not cycle_ready and not self._cycle_admission(request, token_len, align):
             return None, False
         num_external_hit_tokens, applied_ttl = lookup
         if requested_ttl:
@@ -788,6 +825,44 @@ class DfkvStoreScheduler:
         self._finished_partial_tail_metas[request.request_id] = req_meta
         return True
 
+    def on_prefill_executed(self, request: Request, prefill_stats: Any) -> None:
+        """Receive the companion core hook after PrefillStats.finalize().
+
+        request_finished is intentionally not a substitute: it is end of the
+        whole decode lifecycle.  Evidence readiness is a separate AND term.
+        """
+        shadow = getattr(self, "cyclestore_shadow", None)
+        if shadow is None or self.kv_role == "kv_consumer":
+            return
+        try:
+            shadow.on_prefill_executed(request.request_id, prefill_stats)
+        except Exception as error:
+            logger.warning(
+                "CycleStore shadow prefill degraded req=%s error=%s",
+                request.request_id, error,
+            )
+            shadow.degrade_attempt(request.request_id, "invalid_prefill_evidence")
+
+    def mark_cyclestore_evidence_ready(
+        self, request_id: str, contributor: str, complete_pages: int,
+        physical_evidence_digest: bytes, put_completed_tokens: int | None = None,
+        committed_complete_pages: int | None = None, put_failed_tokens: int = 0,
+    ) -> None:
+        """Aggregate full-rank/PP/KDA evidence without using SAVE as Commit."""
+        shadow = getattr(self, "cyclestore_shadow", None)
+        if shadow is None or self.kv_role == "kv_consumer":
+            return
+        try:
+            shadow.mark_evidence_ready(
+                request_id, contributor, complete_pages, physical_evidence_digest,
+                put_completed_tokens, committed_complete_pages, put_failed_tokens)
+        except Exception as error:
+            logger.warning(
+                "CycleStore shadow evidence degraded req=%s error=%s",
+                request_id, error,
+            )
+            shadow.degrade_attempt(request_id, "invalid_engine_evidence")
+
     def request_finished(
         self,
         request: Request,
@@ -799,6 +874,17 @@ class DfkvStoreScheduler:
         self._failed_load_req_ids.discard(request.request_id)
         self.load_specs.pop(request.request_id, None)
         usage = self._retention_usage(request)
+        shadow = getattr(self, "cyclestore_shadow", None)
+        if shadow is not None:
+            if usage is None:
+                usage = {}
+            # Parallel namespace: legacy RETAIN keys/values are untouched.
+            if self.kv_role == "kv_consumer":
+                usage[SHADOW_REFERENCE_PARAM] = shadow.consumer_reference(
+                    request.request_id)
+            else:
+                usage[SHADOW_USAGE_PARAM] = shadow.request_finished(
+                    request.request_id)
         if self.kv_role == "kv_consumer":
             return False, usage
         tracker = self._request_trackers.get(request.request_id)
@@ -847,6 +933,9 @@ class DfkvStoreScheduler:
             return
         self._closed = True
         self.client.close()
+        shadow = getattr(self, "cyclestore_shadow", None)
+        if shadow is not None:
+            shadow.close()
 
     def reset_store(self) -> bool:
         """Request a global store reset via worker rank 0.
