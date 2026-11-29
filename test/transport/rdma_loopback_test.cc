@@ -14428,7 +14428,6 @@ void ExerciseFusedMemoryWindow(bool use_uring, bool refuse_current,
   const std::string first = PatternValue(100003, 207);
   const std::string second = PatternValue(120007, 231);
   ASSERT_TRUE(KvNodeServerTestPeer::Promote(*node.srv, first_key, first));
-  ASSERT_TRUE(KvNodeServerTestPeer::Promote(*node.srv, second_key, second));
   {
     PreparedRead preflight;
     const bool present = node.srv->RamPinnedHitForKey(
@@ -14443,6 +14442,11 @@ void ExerciseFusedMemoryWindow(bool use_uring, bool refuse_current,
               << " indexed=" << indexed << " stored_len=" << stored_len
               << " dirty=" << dirty
               << " used_bytes=" << node.srv->ram_tier()->UsedBytes()
+              << " ram_puts=" << node.srv->ram_tier()->Puts()
+              << " promoted=" << node.srv->ram_tier()->Promoted()
+              << " promote_declined=" << node.srv->ram_tier()->PromoteDeclined()
+              << " evicted_unread=" << node.srv->ram_tier()->EvictedUnread()
+              << " second_contains=" << node.srv->ram_tier()->Contains(second_key)
               << " payload=" << preflight.payload_len()
               << " pin_bytes=" << preflight.pin_bytes()
               << " address=" << reinterpret_cast<uintptr_t>(preflight.data())
@@ -14461,6 +14465,16 @@ void ExerciseFusedMemoryWindow(bool use_uring, bool refuse_current,
   ASSERT_TRUE(PrepareWindowed(node, peer, first_key, 0, first.size(), &old));
   ASSERT_TRUE(peer.Read(old, &out));
   EXPECT_EQ(out, first);
+  // The old grant, not PutDurable alone, is the handoff that protects the
+  // previous value while a competing key is admitted. The native one-shard
+  // fixture deliberately makes that distinction observable before fusion.
+  ASSERT_TRUE(KvNodeServerTestPeer::Promote(*node.srv, second_key, second));
+  std::cout << "TRN14_MW_PROTECTED_SECOND_PROMOTION uring=" << use_uring
+            << " first_contains=" << node.srv->ram_tier()->Contains(first_key)
+            << " second_contains=" << node.srv->ram_tier()->Contains(second_key)
+            << " used_bytes=" << node.srv->ram_tier()->UsedBytes()
+            << " evicted_unread=" << node.srv->ram_tier()->EvictedUnread()
+            << '\n';
   ASSERT_TRUE(peer.Release(first_key, old));
   rdma::DynamicPullReady warm_second;
   ASSERT_TRUE(PrepareWindowed(node, peer, second_key, 0, second.size(),
