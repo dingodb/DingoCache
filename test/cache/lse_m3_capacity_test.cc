@@ -2463,6 +2463,17 @@ QualityCallMetrics QualityMetricsOf(std::vector<QualityCallInterval>* calls) {
   return out;
 }
 
+bool QualityIntervalsUsable(const std::vector<QualityCallInterval>& calls,
+                            const QualityCallMetrics& metrics) {
+  if (calls.empty() || metrics.api_union_ns == 0 ||
+      metrics.latency.calls != calls.size() || metrics.api_union_ns > metrics.api_span_ns)
+    return false;
+  for (const auto& call : calls) {
+    if (call.end_ns <= call.begin_ns) return false;
+  }
+  return true;
+}
+
 QualityLatency QualityLatencyForStatus(
     const std::vector<QualityCallInterval>& calls, Status wanted) {
   std::vector<uint64_t> durations;
@@ -2791,6 +2802,7 @@ QualityStore OpenQualityStore(EngineKind kind, const fs::path& dir) {
 }
 
 struct QualityFinalStats {
+  bool stats_available = false;
   uint64_t evictions = 0;
   uint64_t used_bytes = 0;
   uint64_t slab_dio_write_fallbacks = 0;
@@ -2805,6 +2817,7 @@ struct QualityFinalStats {
 QualityFinalStats QualityStatsOf(EngineKind kind, const QualityStore& opened) {
   QualityFinalStats stats;
   if (opened.store == nullptr) return stats;
+  stats.stats_available = true;
   stats.evictions = opened.store->Evictions();
   stats.used_bytes = opened.store->UsedBytes();
   if (kind == EngineKind::kSlab) {
@@ -2823,13 +2836,24 @@ QualityFinalStats QualityStatsOf(EngineKind kind, const QualityStore& opened) {
 }
 
 void QualityFinalStatsJson(std::ostringstream* out, const QualityFinalStats& stats) {
+  if (!stats.stats_available) {
+    *out << ",\"evictions\":null,\"used_bytes\":null"
+         << ",\"slab_dio_write_fallbacks\":null"
+         << ",\"slab_dio_read_fallbacks\":null"
+         << ",\"slab_payload_crc_failures\":null"
+         << ",\"slab_metadata_io_errors\":null"
+         << ",\"log_read_crc_failures\":null"
+         << ",\"stats_availability\":\"UNKNOWN_STORE_OR_STATS_UNAVAILABLE\"";
+    return;
+  }
   *out << ",\"evictions\":" << stats.evictions
        << ",\"used_bytes\":" << stats.used_bytes
        << ",\"slab_dio_write_fallbacks\":" << stats.slab_dio_write_fallbacks
        << ",\"slab_dio_read_fallbacks\":" << stats.slab_dio_read_fallbacks
        << ",\"slab_payload_crc_failures\":" << stats.slab_payload_crc_failures
        << ",\"slab_metadata_io_errors\":" << stats.slab_metadata_io_errors
-       << ",\"log_read_crc_failures\":" << stats.log_read_crc_failures;
+       << ",\"log_read_crc_failures\":" << stats.log_read_crc_failures
+       << ",\"stats_availability\":\"MEASURED\"";
 }
 
 // Relocation write amplification is deliberately per raw run: the denominator
@@ -2843,6 +2867,14 @@ void QualityRelocationJson(std::ostringstream* out, EngineKind kind,
          << ",\"admitted_payload_bytes\":null"
          << ",\"relocated_bytes_per_admitted_payload_byte\":null"
          << ",\"relocation_ratio_status\":\"UNKNOWN_NOT_LOG_ENGINE\"";
+    return;
+  }
+  if (!stats.stats_available) {
+    *out << ",\"log_records_relocated\":null,\"log_relocated_bytes\":null"
+         << ",\"admitted_payload_bytes\":null"
+         << ",\"relocated_bytes_per_admitted_payload_byte\":null"
+         << ",\"relocation_ratio_status\":"
+            "\"UNKNOWN_STORE_OR_STATS_UNAVAILABLE\"";
     return;
   }
   const uint64_t admitted_payload_bytes = admitted_values * kValueBytes;
@@ -2865,7 +2897,7 @@ void QualityRelocationJson(std::ostringstream* out, EngineKind kind,
 }
 
 bool QualityFinalStatsClean(EngineKind kind, const QualityFinalStats& stats) {
-  return stats.slab_dio_write_fallbacks == 0 && stats.slab_dio_read_fallbacks == 0 &&
+  return stats.stats_available && stats.slab_dio_write_fallbacks == 0 && stats.slab_dio_read_fallbacks == 0 &&
          stats.slab_payload_crc_failures == 0 && stats.slab_metadata_io_errors == 0 &&
          (kind == EngineKind::kSlab || stats.log_read_crc_failures == 0);
 }
@@ -2959,8 +2991,8 @@ QualityIoResult RunQualityIo(EngineKind kind, uint32_t pair, uint32_t order,
       QualityViolation(&result, "actual/timed PUT calls differ from planned calls");
     if (interval->puts.UnexpectedForChurn() != 0)
       QualityViolation(&result, "PUT returned a non-Ok/non-CacheFull status");
-    if (interval->metrics.api_union_ns == 0)
-      QualityViolation(&result, "no real CacheDirect measurement interval");
+    if (!QualityIntervalsUsable(interval->calls, interval->metrics))
+      QualityViolation(&result, "no valid nonzero CacheDirect measurement interval");
   }
   if (steady.puts.ok == 0)
     QualityViolation(&result, "steady interval admitted no successful values");
@@ -2977,7 +3009,7 @@ QualityIoResult RunQualityIo(EngineKind kind, uint32_t pair, uint32_t order,
       readback.out_length_mismatch != 0 || readback.value_length_mismatch != 0 ||
       readback.payload_mismatch != 0 || readback.metrics.latency.calls != readback.distinct ||
       readback.verified_payload_bytes != readback.distinct * kValueBytes ||
-      readback.metrics.api_union_ns == 0) {
+      !QualityIntervalsUsable(readback.calls, readback.metrics)) {
     QualityViolation(&result, "not every distinct resident value was fully verified");
   }
   const QualityFinalStats stats = QualityStatsOf(kind, opened);
@@ -3237,6 +3269,39 @@ QualityZipfPhase RunQualityZipfPhase(StoreEngine* store, const QualityTrace& tra
   return out;
 }
 
+void QualityZipfThroughputJson(std::ostringstream* out, const std::string& prefix,
+                               const QualityZipfPhase& phase) {
+  const bool get_usable = QualityIntervalsUsable(phase.read_calls, phase.read_metrics);
+  *out << ',' << JsonString(prefix + "_get_api_union_seconds") << ':';
+  if (get_usable) {
+    *out << QualitySeconds(phase.read_metrics.api_union_ns)
+         << ',' << JsonString(prefix + "_get_verified_hit_payload_mib_per_second")
+         << ':' << QualityMiBPerSecond(phase.verified_hit_bytes,
+                                       phase.read_metrics.api_union_ns)
+         << ',' << JsonString(prefix + "_get_throughput_status")
+         << ":\"MEASURED\"";
+  } else {
+    *out << "null," << JsonString(prefix + "_get_verified_hit_payload_mib_per_second")
+         << ":null," << JsonString(prefix + "_get_throughput_status")
+         << ":\"UNKNOWN_EMPTY_OR_INVALID_INTERVAL\"";
+  }
+  const bool admission_usable =
+      QualityIntervalsUsable(phase.admission_calls, phase.admission_metrics);
+  *out << ',' << JsonString(prefix + "_admission_api_union_seconds") << ':';
+  if (admission_usable) {
+    *out << QualitySeconds(phase.admission_metrics.api_union_ns)
+         << ',' << JsonString(prefix + "_admission_successful_payload_mib_per_second")
+         << ':' << QualityMiBPerSecond(phase.admissions.ok * kValueBytes,
+                                       phase.admission_metrics.api_union_ns)
+         << ',' << JsonString(prefix + "_admission_throughput_status")
+         << ":\"MEASURED\"";
+  } else {
+    *out << "null," << JsonString(prefix + "_admission_successful_payload_mib_per_second")
+         << ":null," << JsonString(prefix + "_admission_throughput_status")
+         << ":\"UNKNOWN_EMPTY_OR_INVALID_INTERVAL\"";
+  }
+}
+
 void QualityZipfPhaseJson(std::ostringstream* out, const std::string& prefix,
                           const QualityZipfPhase& phase) {
   *out << ',' << JsonString(prefix + "_requests") << ':' << phase.requests
@@ -3259,17 +3324,8 @@ void QualityZipfPhaseJson(std::ostringstream* out, const std::string& prefix,
        << phase.payload_mismatch
        << ',' << JsonString(prefix + "_verified_hit_bytes") << ':'
        << phase.verified_hit_bytes
-       << ',' << JsonString(prefix + "_wall_seconds") << ':' << phase.wall_seconds
-       << ',' << JsonString(prefix + "_get_api_union_seconds") << ':'
-       << QualitySeconds(phase.read_metrics.api_union_ns)
-       << ',' << JsonString(prefix + "_get_verified_hit_payload_mib_per_second")
-       << ':' << QualityMiBPerSecond(phase.verified_hit_bytes,
-                                     phase.read_metrics.api_union_ns)
-       << ',' << JsonString(prefix + "_admission_api_union_seconds") << ':'
-       << QualitySeconds(phase.admission_metrics.api_union_ns)
-       << ',' << JsonString(prefix + "_admission_successful_payload_mib_per_second")
-       << ':' << QualityMiBPerSecond(phase.admissions.ok * kValueBytes,
-                                     phase.admission_metrics.api_union_ns);
+       << ',' << JsonString(prefix + "_wall_seconds") << ':' << phase.wall_seconds;
+  QualityZipfThroughputJson(out, prefix, phase);
   QualityPutJson(out, prefix + "_admission_put", phase.admissions);
   QualityLatencyJson(out, prefix + "_hit_range_direct_latency", phase.hit_latency);
   QualityLatencyJson(out, prefix + "_miss_range_direct_latency", phase.miss_latency);
@@ -3288,6 +3344,8 @@ struct QualityZipfResult {
   std::vector<std::string> violations;
   uint64_t evictions = 0;
   double hit_fraction = 0;
+  bool get_mib_s_available = false;
+  bool admission_mib_s_available = false;
   double get_mib_s = 0;
   double admission_mib_s = 0;
   double hit_p50_ns = 0;
@@ -3343,6 +3401,8 @@ QualityZipfResult RunQualityZipf(EngineKind kind, uint32_t pair, uint32_t order,
         phase->verified_hit_bytes != phase->hits * kValueBytes ||
         phase->hit_latency.calls != phase->hits ||
         phase->miss_latency.calls != phase->misses ||
+        !QualityIntervalsUsable(phase->read_calls, phase->read_metrics) ||
+        !QualityIntervalsUsable(phase->admission_calls, phase->admission_metrics) ||
         phase->admission_latency.calls != phase->admissions.ok ||
         phase->admissions.UnexpectedForChurn() != 0) {
       result.violations.push_back("Zipf request, payload, latency, or status invariant failed");
@@ -3359,11 +3419,19 @@ QualityZipfResult RunQualityZipf(EngineKind kind, uint32_t pair, uint32_t order,
   result.hit_fraction =
       measured.requests == 0 ? 0.0
                             : static_cast<double>(measured.hits) / measured.requests;
-  result.get_mib_s = QualityMiBPerSecond(measured.verified_hit_bytes,
-                                         measured.read_metrics.api_union_ns);
-  result.admission_mib_s =
-      QualityMiBPerSecond(measured.admissions.ok * kValueBytes,
-                          measured.admission_metrics.api_union_ns);
+  result.get_mib_s_available =
+      QualityIntervalsUsable(measured.read_calls, measured.read_metrics);
+  result.admission_mib_s_available =
+      QualityIntervalsUsable(measured.admission_calls, measured.admission_metrics);
+  if (result.get_mib_s_available) {
+    result.get_mib_s = QualityMiBPerSecond(measured.verified_hit_bytes,
+                                           measured.read_metrics.api_union_ns);
+  }
+  if (result.admission_mib_s_available) {
+    result.admission_mib_s =
+        QualityMiBPerSecond(measured.admissions.ok * kValueBytes,
+                            measured.admission_metrics.api_union_ns);
+  }
   result.hit_p50_ns = measured.hit_latency.p50_ns;
   result.hit_p99_ns = measured.hit_latency.p99_ns;
   result.miss_p50_ns = measured.miss_latency.p50_ns;
@@ -3448,7 +3516,8 @@ QualityPerformanceComparison CompareQualityPairs(
   bool present[kStandardRepetitions] = {};
   bool complete = comparison.values.size() == kStandardRepetitions;
   for (const auto& value : comparison.values) {
-    if (value.pair >= kStandardRepetitions || present[value.pair]) {
+    if (value.pair >= kStandardRepetitions || present[value.pair] ||
+        !std::isfinite(value.slab) || !std::isfinite(value.log)) {
       complete = false;
     } else {
       present[value.pair] = true;
@@ -3481,6 +3550,19 @@ QualityPerformanceVerdict CombineQualityPerformance(
                   : QualityPerformanceVerdict::kInconclusive;
 }
 
+bool QualityAcceptancePasses(bool all_valid, bool reporter_good,
+                             QualityPerformanceVerdict verdict) {
+  return all_valid && reporter_good && verdict == QualityPerformanceVerdict::kPass;
+}
+
+void QualityFiniteNumberJson(std::ostringstream* out, double value) {
+  if (std::isfinite(value)) {
+    *out << value;
+  } else {
+    *out << "null";
+  }
+}
+
 void QualityComparisonJson(std::ostringstream* out, const std::string& name,
                            const QualityPerformanceComparison& comparison,
                            const char* direction) {
@@ -3491,8 +3573,11 @@ void QualityComparisonJson(std::ostringstream* out, const std::string& name,
   for (size_t i = 0; i < comparison.values.size(); ++i) {
     if (i != 0) *out << ',';
     const auto& value = comparison.values[i];
-    *out << "{\"pair\":" << value.pair << ",\"slab\":" << value.slab
-         << ",\"log\":" << value.log << '}';
+    *out << "{\"pair\":" << value.pair << ",\"slab\":";
+    QualityFiniteNumberJson(out, value.slab);
+    *out << ",\"log\":";
+    QualityFiniteNumberJson(out, value.log);
+    *out << '}';
   }
   *out << "]}";
 }
@@ -3521,6 +3606,74 @@ TEST(LseM3Quality, PreregisteredVerdictNegativeControls) {
   EXPECT_EQ(CombineQualityPerformance({CompareQualityPairs(all_pass, true),
                                        CompareQualityPairs(mixed, true)}),
             QualityPerformanceVerdict::kInconclusive);
+  EXPECT_TRUE(QualityAcceptancePasses(true, true, QualityPerformanceVerdict::kPass));
+  EXPECT_FALSE(QualityAcceptancePasses(true, true, QualityPerformanceVerdict::kFail));
+  EXPECT_FALSE(QualityAcceptancePasses(true, true,
+                                       QualityPerformanceVerdict::kInconclusive));
+  EXPECT_FALSE(QualityAcceptancePasses(false, true, QualityPerformanceVerdict::kPass));
+  EXPECT_FALSE(QualityAcceptancePasses(true, false, QualityPerformanceVerdict::kPass));
+
+  QualityCallMetrics empty_timing;
+  const std::vector<QualityCallInterval> no_calls;
+  EXPECT_FALSE(QualityIntervalsUsable(no_calls, empty_timing));
+  std::vector<QualityCallInterval> zero_calls{{10, 10, 0}};
+  QualityCallMetrics zero_timing = QualityMetricsOf(&zero_calls);
+  EXPECT_EQ(zero_timing.api_union_ns, 0u);
+  EXPECT_FALSE(QualityIntervalsUsable(zero_calls, zero_timing));
+  std::vector<QualityCallInterval> mixed_zero_calls{{10, 10, 0}, {10, 20, 0}};
+  QualityCallMetrics mixed_zero_timing = QualityMetricsOf(&mixed_zero_calls);
+  EXPECT_EQ(mixed_zero_timing.api_union_ns, 10u);
+  EXPECT_FALSE(QualityIntervalsUsable(mixed_zero_calls, mixed_zero_timing));
+  std::vector<QualityCallInterval> reversed_calls{{20, 10, 0}};
+  const QualityCallMetrics reversed_timing = QualityMetricsOf(&reversed_calls);
+  EXPECT_FALSE(QualityIntervalsUsable(reversed_calls, reversed_timing));
+  QualityZipfPhase zero_phase;
+  zero_phase.read_calls = zero_calls;
+  zero_phase.read_metrics = zero_timing;
+  std::ostringstream zero_phase_json;
+  zero_phase_json << '{';
+  QualityZipfThroughputJson(&zero_phase_json, "measured", zero_phase);
+  zero_phase_json << '}';
+  EXPECT_NE(zero_phase_json.str().find("measured_get_api_union_seconds\":null"),
+            std::string::npos);
+  EXPECT_NE(zero_phase_json.str().find(
+                "measured_admission_successful_payload_mib_per_second\":null"),
+            std::string::npos);
+
+  QualityFinalStats unavailable;
+  std::ostringstream missing_stats;
+  missing_stats << '{';
+  QualityFinalStatsJson(&missing_stats, unavailable);
+  QualityRelocationJson(&missing_stats, EngineKind::kLog, unavailable, 0);
+  missing_stats << '}';
+  EXPECT_NE(missing_stats.str().find("\"log_relocated_bytes\":null"),
+            std::string::npos);
+  EXPECT_NE(missing_stats.str().find("UNKNOWN_STORE_OR_STATS_UNAVAILABLE"),
+            std::string::npos);
+  EXPECT_EQ(missing_stats.str().find("\"log_relocated_bytes\":0"), std::string::npos);
+  EXPECT_FALSE(QualityFinalStatsClean(EngineKind::kLog, unavailable));
+  QualityFinalStats true_zero;
+  true_zero.stats_available = true;
+  std::ostringstream zero_relocation;
+  zero_relocation << '{';
+  QualityRelocationJson(&zero_relocation, EngineKind::kLog, true_zero, 2);
+  zero_relocation << '}';
+  EXPECT_NE(zero_relocation.str().find("\"log_relocated_bytes\":0"),
+            std::string::npos);
+  EXPECT_NE(zero_relocation.str().find(
+                "\"relocated_bytes_per_admitted_payload_byte\":0"),
+            std::string::npos);
+  EXPECT_TRUE(QualityFinalStatsClean(EngineKind::kLog, true_zero));
+
+  auto nonfinite = all_pass;
+  nonfinite[0].log = std::numeric_limits<double>::quiet_NaN();
+  const auto nonfinite_comparison = CompareQualityPairs(nonfinite, true);
+  EXPECT_EQ(nonfinite_comparison.verdict, QualityPerformanceVerdict::kInconclusive);
+  std::ostringstream nonfinite_json;
+  QualityComparisonJson(&nonfinite_json, "control", nonfinite_comparison,
+                        "higher_is_better");
+  EXPECT_EQ(nonfinite_json.str().find("nan"), std::string::npos);
+  EXPECT_NE(nonfinite_json.str().find("\"log\":null"), std::string::npos);
 }
 
 TEST(LseM3Quality, SteadyIoAndZipfEviction) {
@@ -3739,8 +3892,16 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
     for (const auto& slab : zipf_results) {
       if (slab.kind != EngineKind::kSlab || !slab.valid) continue;
       for (const auto& log : zipf_results) {
-        if (log.kind == EngineKind::kLog && log.valid && log.pair == slab.pair)
-          values.push_back({slab.pair, slab.*member, log.*member});
+        if (log.kind == EngineKind::kLog && log.valid && log.pair == slab.pair) {
+          bool rate_available = true;
+          if (member == &QualityZipfResult::get_mib_s)
+            rate_available = slab.get_mib_s_available && log.get_mib_s_available;
+          if (member == &QualityZipfResult::admission_mib_s)
+            rate_available = slab.admission_mib_s_available &&
+                             log.admission_mib_s_available;
+          if (rate_available)
+            values.push_back({slab.pair, slab.*member, log.*member});
+        }
       }
     }
     return values;
@@ -3783,8 +3944,11 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
             << ",\"performance_verdict_tolerance\":0"
             << ",\"validity\":" << JsonString(all_valid ? "PASS" : "FAIL") << '}';
   reporter.Emit(aggregate.str());
-  if (!all_valid || !reporter.good()) {
-    ADD_FAILURE() << "LSE M3 I/O evidence validity failed; see " << reporter.path();
+  if (!QualityAcceptancePasses(all_valid, reporter.good(), performance_verdict)) {
+    ADD_FAILURE() << "LSE M3 I/O acceptance did not pass: validity="
+                  << (all_valid ? "PASS" : "FAIL") << ", performance_verdict="
+                  << QualityPerformanceVerdictName(performance_verdict)
+                  << "; see " << reporter.path();
   }
 }
 
@@ -3821,7 +3985,8 @@ bool NearCapacitySnapshotValid(const NearCapacitySnapshot& snapshot) {
          read.value_length_mismatch == 0 && read.payload_mismatch == 0 &&
          read.metrics.latency.calls == read.distinct &&
          read.verified_payload_bytes == read.distinct * kValueBytes &&
-         read.metrics.api_union_ns > 0 && read.resident_ids.size() == read.distinct;
+         QualityIntervalsUsable(read.calls, read.metrics) &&
+         read.resident_ids.size() == read.distinct;
 }
 
 uint64_t NearCapacityCommonIds(const std::vector<uint64_t>& left,
