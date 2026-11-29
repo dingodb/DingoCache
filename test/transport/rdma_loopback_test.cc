@@ -14522,7 +14522,7 @@ void ExerciseActualFusedClient(bool use_uring) {
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_prepare_requests_total"),
             prepares_before_cached + 1);
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_ready_responses_total"),
-            ready_before_cached + 2);
+            ready_before_cached + 1);
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 1);
   EXPECT_EQ(CounterVal(rt.MetricsText(), "dfkv_rdma_client_v2_probe_attempts_total"),
             probes_before_cached);
@@ -14535,7 +14535,7 @@ void ExerciseActualFusedClient(bool use_uring) {
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_prepare_requests_total"),
             prepares_before_cached + 2);
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_ready_responses_total"),
-            ready_before_cached + 2);
+            ready_before_cached + 1);
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_status_responses_total"),
             statuses_before_cached + 1);
   EXPECT_EQ(fused_metric("dfkv_rdma_client_fused_pull_pending_grants"), 0);

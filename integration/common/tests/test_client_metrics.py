@@ -68,6 +68,23 @@ class NativeFamiliesAreMirrored(unittest.TestCase):
 
 
 class ClientMetricsTest(unittest.TestCase):
+    def test_fused_lifecycle_families_are_mirrored_with_native_kinds(self):
+        expected = {
+            "dfkv_rdma_client_fused_prepare_requests_total": "counter",
+            "dfkv_rdma_client_fused_pull_connections_total": "counter",
+            "dfkv_rdma_client_fused_ready_responses_total": "counter",
+            "dfkv_rdma_client_fused_status_responses_total": "counter",
+            "dfkv_rdma_client_fused_release_rejections_total": "counter",
+            "dfkv_rdma_client_fused_pull_pending_grants": "gauge",
+        }
+        for name, kind in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(CLIENT_METRIC_SPECS[name].kind, kind)
+                self.assertEqual(CLIENT_METRIC_SPECS[name].labels, ())
+                samples = parse_snapshot(name + " 1\n")
+                self.assertEqual([(sample.name, sample.labels, sample.value)
+                                  for sample in samples], [(name, (), 1.0)])
+
     def test_parser_preserves_bounded_labels_and_values(self):
         text = (
             '# TYPE dfkv_client_op_requests_total counter\n'
