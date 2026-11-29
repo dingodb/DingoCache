@@ -883,8 +883,17 @@ TEST_F(DiskGroupTest, ExplicitSlabRejectsMixedSlabAndLseWithoutMutation) {
 
   {
     DiskCacheGroup mixed({{dir.string()}, kCapacity, "slab"});
-    EXPECT_FALSE(mixed.Healthy())
+    ASSERT_FALSE(mixed.Healthy())
         << "explicit slab accepted a directory also owned by LSE";
+    const std::string startup_error = mixed.StartupError();
+    EXPECT_NE(startup_error.find("DFKV_STORE_ENGINE=slab cannot open "),
+              std::string::npos)
+        << startup_error;
+    EXPECT_NE(startup_error.find(" holds slab and log data ("),
+              std::string::npos)
+        << startup_error;
+    EXPECT_EQ(startup_error.find(" at engine open"), std::string::npos)
+        << startup_error;
   }
   EXPECT_EQ(RootByteSnapshot(dir), before)
       << "the mixed-ownership refusal changed slab or LSE root metadata";
