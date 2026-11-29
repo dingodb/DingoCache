@@ -2863,8 +2863,14 @@ struct PinnedPullPeer {
     bool sent = false, received = false;
     while (!sent || !received) {
       ibv_wc wc{};
-      if (ep.WaitComp(&wc, 1, 10000) != 1 || wc.status != IBV_WC_SUCCESS)
+      const int wait_result = ep.WaitComp(&wc, 1, 10000);
+      last_prepare_wait_result = wait_result;
+      if (wait_result != 1 || wc.status != IBV_WC_SUCCESS) {
+        last_prepare_wc_status = wc.status;
+        last_prepare_wc_opcode = wc.opcode;
+        last_prepare_wc_vendor_error = wc.vendor_err;
         return false;
+      }
       if (wc.opcode == IBV_WC_RECV) {
         if (wc.byte_len < kRespPrefix ||
             !DecodeRespVersion(ep.rbuf(0), kNativeProtoRdmaV2, status, bytes) ||
@@ -2894,6 +2900,10 @@ struct PinnedPullPeer {
   bool last_prepare_exchanged = false;
   Status last_prepare_status = Status::kIOError;
   uint64_t last_prepare_body_bytes = 0;
+  int last_prepare_wait_result = -1000;
+  int last_prepare_wc_status = -1;
+  int last_prepare_wc_opcode = -1;
+  uint32_t last_prepare_wc_vendor_error = 0;
   bool PrepareFused(const BlockKey& key, size_t offset, size_t length,
                     const rdma::DynamicPullReady& previous,
                     rdma::FusedPullPrepareResponse* response) {
@@ -14259,6 +14269,10 @@ bool PrepareWindowed(RdmaNode& node, PinnedPullPeer& peer, const BlockKey& key,
               << " exchanged=" << peer.last_prepare_exchanged
               << " status=" << static_cast<int>(peer.last_prepare_status)
               << " body_bytes=" << peer.last_prepare_body_bytes
+              << " wait_result=" << peer.last_prepare_wait_result
+              << " wc_status=" << peer.last_prepare_wc_status
+              << " wc_opcode=" << peer.last_prepare_wc_opcode
+              << " vendor_error=" << peer.last_prepare_wc_vendor_error
               << " range_calls=" << node.RangeDirectCalls(key)
               << " uring_reads=" << node.rsrv->UringReads()
               << " uring_replies=" << node.rsrv->UringRepliesPosted()
