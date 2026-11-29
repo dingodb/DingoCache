@@ -14331,6 +14331,12 @@ struct HeldInvalidateCqe {
     std::lock_guard<std::mutex> lock(mu);
     int output = 0;
     for (int i = 0; i < *count; ++i) {
+      if (batch[i].status != IBV_WC_SUCCESS) {
+        std::cout << "TRN14_SERVER_WC status=" << batch[i].status
+                  << " opcode=" << batch[i].opcode
+                  << " wr_id=" << batch[i].wr_id
+                  << " vendor_error=" << batch[i].vendor_err << '\n';
+      }
       if (batch[i].status == IBV_WC_SUCCESS &&
           batch[i].opcode == IBV_WC_LOCAL_INV) {
         ++observed;
