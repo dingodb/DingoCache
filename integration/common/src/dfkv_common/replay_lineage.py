@@ -137,8 +137,10 @@ def _prepare(request_id, item, path, key_namespace):
     child = block_key_filename(key_namespace, object_key)
 
     if source_kind in _PLACEMENT_SOURCES:
-        return _record(request_id, path + ".source_kind", child=child,
-                       reason="placement_only"), None
+        result = _record(request_id, path + ".source_kind", child=child,
+                         reason="placement_only")
+        return result, (
+            source_kind, object_key, child_hash, item.get("parent_block_hash"))
     if "parent_block_hash" not in item:
         return _record(request_id, path + ".parent_block_hash", child=child,
                        reason="missing_parent_metadata"), None
@@ -226,11 +228,13 @@ def project_replay_lineage(requests, history_inventory, *, key_namespace):
               and result["parent_native_key"] not in known):
             result.update(result="not_established", relation=None,
                           reason="parent_not_in_history")
+    if history_error is not None and not records:
+        records.append(_record(None, history_error[1], reason=history_error[0]))
     records.sort(key=lambda item: (
         item["request_id"] or "", item["child_native_key"] or "", item["path"]))
     return {
         "schema_version": SCHEMA_VERSION,
-        "manifest_state": ("established" if all(
+        "manifest_state": ("established" if history_error is None and all(
             item["result"] == "established" for item in records)
             else "not_established"),
         "records": records,

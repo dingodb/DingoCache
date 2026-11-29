@@ -168,6 +168,18 @@ class ReplayLineageTest(unittest.TestCase):
         self.assertEqual(edge["source_paths"], [
             "requests[0].objects[1]", "requests[0].objects[3]"])
 
+    def test_identical_same_request_placement_also_deduplicates(self):
+        child = _digest("placement-child")
+        manifest = _project([_request("request", [
+            _object(child, None, source="offloaded"),
+            _object(child, None, source="offloaded"),
+        ])], [])
+        self.assertEqual(manifest["manifest_state"], "not_established")
+        result = _only(manifest)
+        self.assertEqual(result["reason"], "placement_only")
+        self.assertEqual(result["source_paths"], [
+            "requests[0].objects[0]", "requests[0].objects[1]"])
+
     def test_conflicting_duplicate_never_becomes_an_edge(self):
         root, other, child = map(_digest, ("root", "other", "child"))
         manifest = _project([_request("request", [
@@ -232,13 +244,16 @@ class ReplayLineageTest(unittest.TestCase):
     def test_offloaded_anchor_and_unknown_none_cannot_fabricate_parentage(self):
         root, child = _digest("root"), _digest("child")
         for source in ("offloaded", "placement", "route_anchor"):
-            with self.subTest(source=source):
-                item = _object(child, root, source=source)
-                item["route_anchor_native_key"] = _native(root)
-                result = _only(_project([_request("r", [item])], _history(_native(root))))
-                self.assertEqual(result["reason"], "placement_only")
-                self.assertIsNone(result["parent_native_key"])
-                self.assertIsNone(result["relation"])
+            for parent in (root, None):
+                with self.subTest(source=source,
+                                  parent="none" if parent is None else "declared"):
+                    item = _object(child, parent, source=source)
+                    item["route_anchor_native_key"] = _native(root)
+                    result = _only(_project(
+                        [_request("r", [item])], _history(_native(root))))
+                    self.assertEqual(result["reason"], "placement_only")
+                    self.assertIsNone(result["parent_native_key"])
+                    self.assertIsNone(result["relation"])
         unknown = _only(_project([
             _request("r", [_object(child, None, source="history_unknown")])
         ], []))
@@ -259,6 +274,28 @@ class ReplayLineageTest(unittest.TestCase):
             self.assertEqual(result["reason"], "history_inventory_incomplete")
             self.assertEqual(result["path"], "history_inventory[1]")
             self.assertIsNone(result["relation"])
+
+    def test_unknown_inventory_fails_closed_with_zero_object_records(self):
+        history = [{"state": "unknown", "native_key": None}]
+        for label, requests in (("no_requests", []),
+                                ("empty_request", [_request("empty", [])])):
+            with self.subTest(request_shape=label):
+                manifest = _project(requests, history)
+                self.assertEqual(manifest["manifest_state"], "not_established")
+                result = _only(manifest)
+                self.assertEqual(result["reason"], "history_inventory_incomplete")
+                self.assertEqual(result["path"], "history_inventory[0]")
+
+    def test_malformed_inventory_fails_closed_with_zero_object_records(self):
+        history = [{"state": "known", "native_key": "A" * 48}]
+        for label, requests in (("no_requests", []),
+                                ("empty_request", [_request("empty", [])])):
+            with self.subTest(request_shape=label):
+                manifest = _project(requests, history)
+                self.assertEqual(manifest["manifest_state"], "not_established")
+                result = _only(manifest)
+                self.assertEqual(result["reason"], "invalid_history_inventory")
+                self.assertEqual(result["path"], "history_inventory[0].native_key")
 
     def test_invalid_inventory_never_becomes_empty_known_history(self):
         root, child = _digest("root"), _digest("child")
