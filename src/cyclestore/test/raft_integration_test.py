@@ -2,7 +2,6 @@
 """Real three-process S3 scaffold integration harness; no mocks or fault shims."""
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -58,16 +57,6 @@ class Cluster:
         self.processes = [None, None, None]
         self.start_counts = [0, 0, 0]
         self.command_log = self.root / "commands.jsonl"
-        source_root = Path(__file__).resolve().parents[3]
-        source_head = subprocess.check_output(
-            ["git", "-C", str(source_root), "rev-parse", "HEAD"], text=True).strip()
-        digest = hashlib.sha256()
-        with open(self.binary, "rb") as controller:
-            for chunk in iter(lambda: controller.read(1024 * 1024), b""):
-                digest.update(chunk)
-        self.observe("evidence_identity", source_head=source_head,
-                     controller_binary_sha256=digest.hexdigest(), evidence_root=self.root,
-                     configuration="three_process_three_replica_loopback_election_500ms")
         self.observe("cluster_start", ports=self.ports, conf=self.conf)
 
     def observe(self, event, **values):

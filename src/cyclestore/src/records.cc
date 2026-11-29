@@ -419,6 +419,10 @@ Bytes EncodeExpiryIndexKey(const ExpiryIndexKey& key) {
   Writer w; w.U8('X'); w.I64(key.gc_at_ms); w.U8(static_cast<std::uint8_t>(key.type));
   WriteFamily(&w, key.family); w.LP(key.object_key); w.Id(key.incarnation); return w.Finish();
 }
+Bytes EncodeEvidenceCapabilityKey(const EvidenceCapabilityKey& key) {
+  Writer w; w.U8('V'); WriteFamily(&w, key.family);
+  w.DigestValue(key.canonical_path_digest); return w.Finish();
+}
 
 bool DecodeCheckpointKey(const Bytes& encoded, std::uint64_t* snapshot_index, std::string* error) {
   if (!HasPrefix(encoded, 'C') || encoded.size() != 9) return Fail(error, "invalid checkpoint key");
@@ -467,6 +471,15 @@ bool DecodeExpiryIndexKey(const Bytes& encoded, ExpiryIndexKey* key, std::string
       !ReadFamily(&r, &key->family) || !r.LP(&key->object_key) || !r.Id(&key->incarnation) || !r.End())
     return Fail(error, "malformed expiry key");
   key->type = static_cast<ExpiryType>(type);
+  return true;
+}
+bool DecodeEvidenceCapabilityKey(const Bytes& encoded, EvidenceCapabilityKey* key,
+                                 std::string* error) {
+  if (!HasPrefix(encoded, 'V')) return Fail(error, "invalid capability key prefix");
+  Reader r(encoded); std::uint8_t prefix = 0;
+  if (!r.U8(&prefix) || !ReadFamily(&r, &key->family) ||
+      !r.DigestValue(&key->canonical_path_digest) || !r.End())
+    return Fail(error, "malformed evidence capability key");
   return true;
 }
 
@@ -578,7 +591,7 @@ Bytes EncodeOperationRecord(const OperationRecord& r) {
   w.DigestValue(r.lookup_input_digest); w.DigestValue(r.commit_input_digest);
   w.Bool(r.has_final_receipt); if (r.has_final_receipt) WriteReceipt(&w, r.final_receipt);
   w.I64(r.receipt_final_state_at_ms); w.I64(r.receipt_gc_at_ms); w.U64(r.token_apply_index);
-  w.Bool(r.token_expired); return w.Finish();
+  w.Bool(r.token_expired); w.Bool(r.commit_input_semantic_v2); return w.Finish();
 }
 bool DecodeOperationRecord(const Bytes& encoded, OperationRecord* out, std::string* error) {
   Reader r(encoded); if (!BeginValue(&r, error)) return false; std::uint8_t state = 0;
@@ -587,6 +600,7 @@ bool DecodeOperationRecord(const Bytes& encoded, OperationRecord* out, std::stri
       !r.LP(&out->token_auth) || !r.U32(&out->auth_key_id) || !r.DigestValue(&out->lookup_input_digest) ||
       !r.DigestValue(&out->commit_input_digest) || !r.Bool(&out->has_final_receipt))
     return Fail(error, "malformed operation record");
+  out->commit_input_semantic_v2 = false;
   out->state = static_cast<OperationState>(state);
   if (out->has_final_receipt && !ReadReceipt(&r, &out->final_receipt))
     return Fail(error, "malformed final receipt");
@@ -597,6 +611,8 @@ bool DecodeOperationRecord(const Bytes& encoded, OperationRecord* out, std::stri
     return Fail(error, "final operation missing receipt");
   if (out->state == OperationState::kTokenIssued && out->has_final_receipt)
     return Fail(error, "token operation has premature receipt");
+  if (!r.End() && !r.Bool(&out->commit_input_semantic_v2))
+    return Fail(error, "malformed operation input version");
   return EndValue(r, error);
 }
 
@@ -609,6 +625,32 @@ bool DecodeExpiryIndex(const Bytes& encoded, ExpiryIndex* out, std::string* erro
   if (!r.U64(&out->generation) || !r.U64(&out->data_epoch) ||
       !r.I64(&out->expected_gc_at_ms) || !r.U64(&out->object_apply_index))
     return Fail(error, "malformed expiry index");
+  return EndValue(r, error);
+}
+
+Bytes EncodeEvidenceCapability(const EvidenceCapabilityRecord& c) {
+  Writer w; w.U32(kRecordSchemaVersion); w.U32(c.schema_version);
+  WriteFamily(&w, c.family); w.U64(c.data_epoch); w.U64(c.family_incarnation);
+  w.U64(c.root_generation); w.Ttl(c.root_locked_ttl); WriteNodeRef(&w, c.expected_tip);
+  w.DigestValue(c.canonical_path_digest); w.DigestValue(c.complete_page_evidence_digest);
+  w.U64(c.validated_apply_index); w.U32(c.page_count); return w.Finish();
+}
+bool DecodeEvidenceCapability(const Bytes& encoded, EvidenceCapabilityRecord* out,
+                              std::string* error) {
+  Reader r(encoded); if (!BeginValue(&r, error)) return false;
+  if (!r.U32(&out->schema_version) || out->schema_version != 1 ||
+      !ReadFamily(&r, &out->family) || !r.U64(&out->data_epoch) ||
+      !r.U64(&out->family_incarnation) || !r.U64(&out->root_generation) ||
+      !r.Ttl(&out->root_locked_ttl)) return Fail(error, "malformed evidence capability");
+  out->expected_tip = NodeRefRecord{};
+  if (!r.Id(&out->expected_tip.node_id) || !r.Id(&out->expected_tip.node_incarnation) ||
+      !r.LP(&out->expected_tip.page_hash) || !r.U32(&out->expected_tip.depth) ||
+      !r.DigestValue(&out->canonical_path_digest) ||
+      !r.DigestValue(&out->complete_page_evidence_digest) ||
+      !r.U64(&out->validated_apply_index) || !r.U32(&out->page_count) ||
+      out->validated_apply_index == 0 || out->page_count == 0 ||
+      out->expected_tip.depth + 1 != out->page_count)
+    return Fail(error, "malformed evidence capability payload");
   return EndValue(r, error);
 }
 
@@ -644,6 +686,23 @@ std::optional<Digest> ComputeCommitInputDigest(const Bytes& canonical_lookup_tok
   Writer w; w.LP(canonical_lookup_token_payload); w.LP(canonical_path);
   w.LP(complete_evidence); w.U64(prefill_completed_at_ms);
   return DomainDigest("cyclestore.commit_input.v1", w.Finish());
+}
+std::optional<Digest> ComputeLookupInputDigest(
+    const FamilyKey& family, const std::string& operation_id,
+    const Digest& canonical_path_digest, const Digest& complete_page_evidence_digest,
+    TtlClass requested_ttl) {
+  Writer w; WriteFamily(&w, family); w.LP(operation_id);
+  w.DigestValue(canonical_path_digest); w.DigestValue(complete_page_evidence_digest);
+  w.Ttl(requested_ttl);
+  return DomainDigest("cyclestore.lookup_input.v2", w.Finish());
+}
+std::optional<Digest> ComputeCommitInputDigest(
+    const Bytes& canonical_lookup_token_payload, const Digest& canonical_path_digest,
+    const Digest& complete_page_evidence_digest, std::uint64_t prefill_completed_at_ms) {
+  Writer w; w.LP(canonical_lookup_token_payload);
+  w.DigestValue(canonical_path_digest); w.DigestValue(complete_page_evidence_digest);
+  w.U64(prefill_completed_at_ms);
+  return DomainDigest("cyclestore.commit_input.v2", w.Finish());
 }
 
 std::optional<Id128> DeriveNodeId(const FamilyKey& family, const BirthIdentity& birth,
