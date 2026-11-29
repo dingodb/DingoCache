@@ -228,7 +228,8 @@ class RdmaServerTestPeer {
                                            uint64_t bytes) {
     return server->MwReserveQuarantine(rail, bytes);
   }
-  static uint64_t MwReservedBytes(const RdmaServer& server) {
+  static uint64_t MwReservedBytes(RdmaServer& server) {
+    std::lock_guard<std::mutex> lock(server.mw_quarantine_mu_);
     return server.mw_reserved_bytes_;
   }
   static uint64_t MwRegisteredArenaBytes(const RdmaServer& server) {
