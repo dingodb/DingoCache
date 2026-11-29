@@ -67,7 +67,9 @@ class Projection:
         self.tokens = {}
         self.known = {ROOT}
         self.serials = {ROOT: 0}
+        self.node_ids = {ROOT: 0}
         self.next_node_id = 1
+        self.operation_leases = {}
         self.event_seq = 0
         self.projection_seq = 0
         self.comparisons = 0
@@ -152,6 +154,9 @@ class Projection:
                 "accepted_at_ms": accepted_at_ms,
             }
         )
+        had_receipt = token.operation_id in self.store.receipts
+        lease_ids_before = set(self.store.leases)
+        nodes_before = dict(self.store.nodes)
         decision = self.store.commit(
             token,
             seconds(prefill_completed_at_ms),
@@ -159,27 +164,45 @@ class Projection:
             path,
         )
         self.events[-1]["result"] = asdict(decision)
+        self.events[-1]["receipt_replay"] = had_receipt
+        new_lease_ids = set(self.store.leases) - lease_ids_before
         if decision.logical_commit_applied:
-            new_paths = sorted(set(self.store.nodes) - self.known, key=lambda p: (len(p), p))
-            for new_path in new_paths:
-                parent = new_path[:-1]
-                self.serial(new_path)
-                node = self.store.nodes[new_path]
-                self.last_incarnations[new_path] = node.incarnation
-                node_id = self.next_node_id
-                self.next_node_id += 1
-                self.emit(
-                    f"L {self.projection_seq + 1} {self.serial(new_path)} "
-                    f"{self.serial(parent)} {node.incarnation}",
-                    (self.serial(new_path), node.incarnation, node_id),
+            if had_receipt:
+                # A successful frozen receipt is authoritative: no new lease,
+                # graph mutation, deadline extension, or accidental latest-tip M.
+                assert not new_lease_ids
+                assert self.store.nodes == nodes_before
+                assert token.operation_id in self.operation_leases
+                self.events[-1]["projection"] = "original_receipt_no_side_effect"
+            else:
+                assert len(new_lease_ids) == 1
+                new_paths = sorted(
+                    set(self.store.nodes) - self.known, key=lambda p: (len(p), p)
                 )
-                self.known.add(new_path)
-            lease = self.store.leases[max(self.store.leases)]
-            self.emit(
-                f"M {self.projection_seq + 1} {self.serial(lease.tip)} "
-                f"{milliseconds(lease.expire_at)} {lease.root_generation} {lease.lease_id}",
-                (self.serial(lease.tip), 1),
-            )
+                for new_path in new_paths:
+                    parent = new_path[:-1]
+                    self.serial(new_path)
+                    node = self.store.nodes[new_path]
+                    self.last_incarnations[new_path] = node.incarnation
+                    node_id = self.next_node_id
+                    self.next_node_id += 1
+                    self.emit(
+                        f"L {self.projection_seq + 1} {self.serial(new_path)} "
+                        f"{self.serial(parent)} {node.incarnation}",
+                        (self.serial(new_path), node.incarnation, node_id),
+                    )
+                    self.known.add(new_path)
+                    self.node_ids[new_path] = node_id
+                lease_id = next(iter(new_lease_ids))
+                self.operation_leases[token.operation_id] = lease_id
+                lease = self.store.leases[lease_id]
+                self.emit(
+                    f"M {self.projection_seq + 1} {self.serial(lease.tip)} "
+                    f"{milliseconds(lease.expire_at)} {lease.root_generation} {lease.lease_id}",
+                    (self.serial(lease.tip), 1),
+                )
+        else:
+            assert not new_lease_ids
         if compare:
             self.compare_path(path, max(accepted_at_ms, prefill_completed_at_ms))
         return decision
@@ -194,18 +217,31 @@ class Projection:
                 "drop_fence": drop_fence,
             }
         )
-        before = set(self.store.nodes)
+        before_nodes = dict(self.store.nodes)
         result = self.store.collect(seconds(now_ms), drop_fence=drop_fence)
         self.events[-1]["result"] = result
-        removed = sorted(before - set(self.store.nodes), key=lambda p: (-len(p), p))
+        removed = sorted(
+            set(before_nodes) - set(self.store.nodes), key=lambda p: (-len(p), p)
+        )
         for path in removed:
-            # The pre-collect incarnation is recoverable from the trace's Link.
             incarnation = self.last_incarnations[path]
             self.emit(
                 f"R {self.projection_seq + 1} {self.serial(path)} {incarnation}",
                 (self.serial(path), 1),
             )
             self.known.remove(path)
+            del self.node_ids[path]
+        if result == "fence_dropped":
+            assert self.known == {ROOT}
+            old_root_incarnation = before_nodes[ROOT].incarnation
+            new_root_incarnation = self.store.nodes[ROOT].incarnation
+            assert new_root_incarnation != old_root_incarnation
+            self.emit(
+                f"F {self.projection_seq + 1} {old_root_incarnation} "
+                f"{new_root_incarnation}",
+                (1, new_root_incarnation),
+            )
+            self.last_incarnations[ROOT] = new_root_incarnation
         self.full_check(now_ms)
         return result
 
@@ -289,6 +325,23 @@ class Projection:
 
     def full_check(self, now_ms: int) -> None:
         for path in sorted(self.known):
+            node = self.store.nodes[path]
+            parent_id = self.node_ids[path[:-1]] if path != ROOT else 2**32 - 1
+            child_count = sum(
+                candidate.parent == path for candidate in self.store.nodes.values()
+            )
+            serial = self.serial(path)
+            self.emit(
+                f"I {self.projection_seq + 1} {serial}",
+                (
+                    serial,
+                    node.incarnation,
+                    parent_id,
+                    len(path) - 1,
+                    child_count,
+                ),
+            )
+            self.comparisons += 4
             self.compare_path(path, now_ms)
         self.emit(f"C {self.projection_seq + 1} {now_ms}", (1, len(self.known)))
 
@@ -374,7 +427,42 @@ def deterministic_cases() -> list[tuple[str, int, object]]:
         p.commit("next", milliseconds(300))
         p.full_check(milliseconds(300))
 
+    def receipt_replay(p: Projection) -> None:
+        p.lookup("a-original", A, 0)
+        p.commit("a-original", 0)
+        p.lookup("b-latest", B, milliseconds(10))
+        p.commit("b-latest", milliseconds(10))
+        leases_before = dict(p.store.leases)
+        root_expire_before = p.store.root_expire_at()
+        command_count_before = len(p.commands)
+        replayed = p.commit("a-original", milliseconds(11))
+        assert replayed.outcome == "root_cycle_created"
+        assert replayed.logical_commit_applied
+        assert replayed.accepted_at == 0
+        assert p.store.leases == leases_before
+        assert p.store.root_expire_at() == root_expire_before
+        assert p.store.cover_expire_at(ROOT) == 310
+        assert p.store.cover_expire_at(A) == 300
+        assert p.store.cover_expire_at(B) == 310
+        new_commands = p.commands[command_count_before:]
+        assert new_commands
+        assert all(not command.startswith(("L ", "M ")) for command in new_commands)
+        p.full_check(milliseconds(11))
+
+    def fence_drop(p: Projection) -> None:
+        p.lookup("old-root-operation", A, 0)
+        p.commit("old-root-operation", 0)
+        old_root_incarnation = p.store.nodes[ROOT].incarnation
+        assert p.collect(milliseconds(1000), drop_fence=True) == "fence_dropped"
+        assert p.store.nodes[ROOT].incarnation != old_root_incarnation
+        assert p.commit("old-root-operation", milliseconds(1001)).outcome == "stale_lookup_token"
+        p.lookup("new-root-operation", A, milliseconds(1002))
+        assert p.commit("new-root-operation", milliseconds(1002)).outcome == "root_cycle_created"
+        p.full_check(milliseconds(1002))
+
     return [
+        ("receipt-replay-zero-side-effect", 109, receipt_replay),
+        ("fence-drop-new-root-incarnation", 110, fence_drop),
         ("sidebranch-shallow-renewal", 101, sidebranch),
         ("late-renew-generation-and-old-mark", 102, late_and_generation),
         ("non-creation-preorder", 103, non_creation_preorder),
