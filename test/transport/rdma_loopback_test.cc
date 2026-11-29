@@ -84,6 +84,22 @@ class KvNodeServerTestPeer {
     return server.get_lat_.Count();
   }
 };
+class RamTierTestPeer {
+ public:
+  // Contains() is false as soon as removal is requested, while the physical
+  // allocation remains pinned until the last RDMA PreparedRead commits.
+  static bool HasPhysicalEntry(RamTier& tier, const BlockKey& key) {
+    auto& shard = tier.ShardFor(key);
+    std::lock_guard<std::mutex> lock(shard.mu);
+    return shard.index.find(key) != shard.index.end();
+  }
+  static uint32_t SendPins(RamTier& tier, const BlockKey& key) {
+    auto& shard = tier.ShardFor(key);
+    std::lock_guard<std::mutex> lock(shard.mu);
+    const auto it = shard.index.find(key);
+    return it == shard.index.end() ? 0 : it->second.send_pins;
+  }
+};
 class RdmaServerTestPeer {
  public:
   using DiscoverFn = std::function<rdma::RdmaDiscoveryResult(
@@ -13819,9 +13835,16 @@ TEST(RdmaServerMw, AGrantIsReadThroughAWindowAndWaitsOutTheQuarantine) {
   ScopedEnv mw("DFKV_RDMA_SERVER_MW", "1");
   SmallRamTier ram_env;
   MwEvents events;
+  Gate release_gate;
+  std::atomic<const void*> release_at{nullptr};
   BeforeStart seam([&](RdmaServer& server) {
     RdmaServerTestPeer::SetMwEvents(
-        server, [&](const char* name, const void* at) { events.Note(name, at); });
+        server, [&](const char* name, const void* event_at) {
+          events.Note(name, event_at);
+          if (event_at == release_at.load(std::memory_order_acquire) &&
+              std::strcmp(name, "released") == 0)
+            release_gate.Pass();
+        });
   });
   RdmaNode node("mw-arena");
   if (MwMode(*node.rsrv) != 1) GTEST_SKIP() << kNoWindows;
@@ -13843,13 +13866,25 @@ TEST(RdmaServerMw, AGrantIsReadThroughAWindowAndWaitsOutTheQuarantine) {
   const void* at = reinterpret_cast<const void*>(ready.address);
   EXPECT_TRUE(events.For(at).empty());
 
+  // Never leave the release callback blocked if an assertion below fails.
+  struct ReleaseOnExit {
+    ~ReleaseOnExit() { gate.Release(); }
+    Gate& gate;
+  } release_on_exit{release_gate};
   ASSERT_TRUE(ram.Remove(key));
+  release_at.store(at, std::memory_order_release);
   ASSERT_TRUE(peer.Release(key, ready));
   ASSERT_TRUE(events.WaitFor(at, "quarantined", 2000));
-  // Released only after the quarantine: the slot is still pinned.
-  if (events.For(at).size() == 2)
-    EXPECT_FALSE(KvNodeServerTestPeer::Promote(*node.srv, replacement, other));
-  ASSERT_TRUE(events.WaitFor(at, "released", 2000));
+  // The released hook precedes PreparedRead::Commit. Hold it there so this
+  // probe cannot race the actual send-pin release after a quarantine expires.
+  ASSERT_TRUE(release_gate.AwaitEntry());
+  ASSERT_EQ(RamTierTestPeer::SendPins(ram, key), 1u);
+  EXPECT_FALSE(KvNodeServerTestPeer::Promote(*node.srv, replacement, other));
+  release_gate.Release();
+  // Event emission alone is release-started, not release-completed. Commit
+  // drops this removed key's physical entry after releasing its final pin.
+  ASSERT_TRUE(WaitFor(
+      [&] { return !RamTierTestPeer::HasPhysicalEntry(ram, key); }, 2000));
   const auto life = events.For(at);
   ASSERT_EQ(life.size(), 3u);
   EXPECT_EQ(life[0].name, "invalidated");
