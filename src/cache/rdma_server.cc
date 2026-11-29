@@ -3557,8 +3557,8 @@ void RdmaServer::Serve(
         break;
       }
       if (g == 0) {
-        if (posted_sends != 0 || revoking_slots != 0 || grant_wait ||
-            disk_wait)
+        if (posted_sends != 0 || revoking_slots != 0 ||
+            reorder_cq_for_test_ || grant_wait || disk_wait)
           continue;
         idle_reclaims_.fetch_add(1, std::memory_order_relaxed);
         exit_reason = "idle_reclaim";
