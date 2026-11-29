@@ -94,14 +94,11 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
         (tip.depth != 0 || tip.page_hash == token.family.family_root_hash) &&
         capability.canonical_path_digest == token.canonical_path_digest &&
         capability.complete_page_evidence_digest == token.complete_page_evidence_digest;
-    const auto replay_digest = matches_token ? ComputeCommitInputDigest(
-        command.canonical_lookup_token, capability.canonical_path_digest,
-        capability.complete_page_evidence_digest, command.prefill_completed_at_ms) : std::nullopt;
-    // A persisted semantic-v2 FINAL binds the complete operation identity.
-    // Its exact retry does not need the capability to describe today's root;
-    // current applicability is checked below for every new or mismatched input.
-    if (replay_digest &&
-        *replay_digest == existing_operation->second.record.commit_input_digest) {
+    // A retained capability with the exact token/path identity proves the
+    // transport form. The FINAL comparison below decides replay versus a real
+    // prefill conflict; mutable latest coverage must not turn that conflict
+    // into a fallback or a replacement receipt.
+    if (matches_token) {
       path_digest = capability.canonical_path_digest;
       evidence_digest = capability.complete_page_evidence_digest;
       evidence_reused = true;
