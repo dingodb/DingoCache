@@ -1829,8 +1829,17 @@ int RcEndpoint::WaitComp(ibv_wc* out, int max, int timeout_ms, int also_fd) {
       }
       return ObserveCompletions(out, -1);
     }
-    if (pr == 0)
+    if (pr == 0) {
+      if (std::getenv("DFKV_TRN14_QP_DIAG") != nullptr) {
+        DFKV_LOG_WARN("TRN14_PROVIDER_POLL qp=" + std::to_string(local_.qpn) +
+                      " poll_return=" + std::to_string(pr) + " wait_ms=" +
+                      std::to_string(wait_ms) + " chan_revents=" +
+                      std::to_string(pfds[0].revents) + " wake_revents=" +
+                      std::to_string(pfds[1].revents) + " disk_revents=" +
+                      std::to_string(pfds[2].revents));
+      }
       return ObserveCompletions(out, ibv_poll_cq(cq_, max, out));
+    }
     if (pfds[1].revents & POLLIN) return -1;  // expected shutdown wake
     if (pfds[0].revents & POLLIN) {
       ibv_cq* ev_cq = nullptr;

@@ -2835,8 +2835,9 @@ struct PinnedPullPeer {
     legacy_token = 0;
     bool ok = net::WriteAll(fd, frame, sizeof(frame)) &&
         net::WriteAll(fd, mine, sizeof(mine)) &&
-        net::ReadAll(fd, remote, sizeof(remote)) &&
-        ep.Connect(rdma::ParseQpInfo(remote)) &&
+        net::ReadAll(fd, remote, sizeof(remote));
+    if (ok) peer_qpn = rdma::ParseQpInfo(remote).qpn;
+    ok = ok && ep.Connect(rdma::ParseQpInfo(remote)) &&
         net::ReadAll(fd, ready, readiness_bytes);
     if (ok) {
       if (want_fused) {
@@ -2857,14 +2858,28 @@ struct PinnedPullPeer {
   }
   bool fused = false;
   uint64_t legacy_token = 0;
+  uint32_t peer_qpn = 0;
+  uint64_t exchange_ordinal = 0;
   rdma::RecvSegmentInfo resident;  // this connection's slots, as granted
   bool Exchange(size_t request_bytes, Status* status, uint64_t* bytes) {
     last_exchange_stage = 0;
-    if (!ep.PostRecv(0)) {
+    const uint64_t ordinal = exchange_ordinal++;
+    const unsigned op = static_cast<unsigned char>(ep.sbuf(0)[1]);
+    const bool recv_posted = ep.PostRecv(1);
+    std::cout << "TRN14_CLIENT_POST ordinal=" << ordinal << " op=" << op
+              << " local_qp=" << ep.Local().qpn << " peer_qp=" << peer_qpn
+              << " recv_slot=1 send_slot=0 recv_posted=" << recv_posted
+              << '\n';
+    if (!recv_posted) {
       last_exchange_stage = 1;
       return false;
     }
-    if (!ep.PostSend(0, request_bytes)) {
+    const bool send_posted = ep.PostSend(0, request_bytes);
+    std::cout << "TRN14_CLIENT_POST ordinal=" << ordinal << " op=" << op
+              << " local_qp=" << ep.Local().qpn << " peer_qp=" << peer_qpn
+              << " send_posted=" << send_posted
+              << " request_bytes=" << request_bytes << '\n';
+    if (!send_posted) {
       last_exchange_stage = 2;
       return false;
     }
@@ -2873,6 +2888,14 @@ struct PinnedPullPeer {
       ibv_wc wc{};
       const int wait_result = ep.WaitComp(&wc, 1, 10000);
       last_prepare_wait_result = wait_result;
+      std::cout << "TRN14_CLIENT_WC ordinal=" << ordinal << " op=" << op
+                << " local_qp=" << ep.Local().qpn << " peer_qp=" << peer_qpn
+                << " wait_result=" << wait_result << " wr_id=" << wc.wr_id
+                << " qp_num=" << wc.qp_num << " status=" << wc.status
+                << " vendor_error=" << wc.vendor_err
+                << " byte_len=" << wc.byte_len
+                << " opcode_raw_provider=" << wc.opcode
+                << " sent=" << sent << " received=" << received << '\n';
       if (wait_result != 1 || wc.status != IBV_WC_SUCCESS) {
         last_prepare_wc_status = wc.status;
         last_prepare_wc_opcode = wc.opcode;
@@ -2882,7 +2905,7 @@ struct PinnedPullPeer {
       }
       if (wc.opcode == IBV_WC_RECV) {
         if (wc.byte_len < kRespPrefix ||
-            !DecodeRespVersion(ep.rbuf(0), kNativeProtoRdmaV2, status, bytes) ||
+            !DecodeRespVersion(ep.rbuf(1), kNativeProtoRdmaV2, status, bytes) ||
             wc.byte_len != kRespPrefix + *bytes) {
           last_exchange_stage = 4;
           return false;
@@ -2909,7 +2932,7 @@ struct PinnedPullPeer {
     if (last_prepare_exchanged && status == Status::kOk &&
         bytes == rdma::kDynamicPullReadyBytes) {
       last_prepare_decoded = rdma::DecodeDynamicPullReady(
-          ep.rbuf(0) + kRespPrefix, ready);
+          ep.rbuf(1) + kRespPrefix, ready);
     }
     return last_prepare_decoded;
   }
@@ -2937,7 +2960,7 @@ struct PinnedPullPeer {
       return false;
     last_fused_response_bytes = kRespPrefix + bytes;
     return rdma::DecodeFusedPullPrepareResponse(
-        ep.rbuf(0), last_fused_response_bytes, control, response);
+        ep.rbuf(1), last_fused_response_bytes, control, response);
   }
   size_t last_fused_response_bytes = 0;
   bool Read(const rdma::DynamicPullReady& ready, std::string* out) {
@@ -14358,12 +14381,12 @@ struct HeldInvalidateCqe {
     std::lock_guard<std::mutex> lock(mu);
     int output = 0;
     for (int i = 0; i < *count; ++i) {
-      if (batch[i].status != IBV_WC_SUCCESS) {
-        std::cout << "TRN14_SERVER_WC status=" << batch[i].status
-                  << " opcode=" << batch[i].opcode
-                  << " wr_id=" << batch[i].wr_id
-                  << " vendor_error=" << batch[i].vendor_err << '\n';
-      }
+      std::cout << "TRN14_SERVER_WC status=" << batch[i].status
+                << " opcode_raw_provider=" << batch[i].opcode
+                << " wr_id=" << batch[i].wr_id
+                << " qp_num=" << batch[i].qp_num
+                << " byte_len=" << batch[i].byte_len
+                << " vendor_error=" << batch[i].vendor_err << '\n';
       if (batch[i].status == IBV_WC_SUCCESS &&
           batch[i].opcode == IBV_WC_LOCAL_INV) {
         ++observed;
@@ -14436,6 +14459,7 @@ void ExerciseFusedMemoryWindow(bool use_uring, bool refuse_current,
   ScopedEnv quarantine_max_ms("DFKV_RDMA_SERVER_MW_QUARANTINE_MAX_MS", "1000");
   ScopedEnv uring("DFKV_SERVER_URING", use_uring ? "1" : "0");
   ScopedEnv depth("DFKV_RDMA_DEPTH", "2");
+  ScopedEnv qp_diag("DFKV_TRN14_QP_DIAG", "1");
   SmallRamTier ram_env;
   HeldInvalidateCqe invalidate;
   MwEvents events;
