@@ -889,14 +889,14 @@ void TestCapabilityHotReuseReplayAndRecovery() {
       (fixture.temp.path / "capability-checkpoint").string(), &checkpoint)));
   REQUIRE(StoreOk(Store::VerifyCheckpoint(
       (fixture.temp.path / "capability-checkpoint").string(), checkpoint)));
-  const auto refreshed_full = fixture.Lookup("cap-hot-later-full", path, 1500);
+  const auto refreshed_full = fixture.Lookup("cap-hot-later-full", path, 3000);
   REQUIRE(refreshed_full.result == FsmResult::kOk);
   const auto replay_after_refresh = fixture.CommitCapability(
-      hot.token, capability, 1000, 2000);
+      hot.token, capability, 1000, 3000);
   CHECK(replay_after_refresh.receipt_replayed);
   CHECK(replay_after_refresh.receipt.receipt_digest == renewed.receipt.receipt_digest);
   const auto changed_replay = fixture.CommitCapability(
-      hot.token, *renewed.evidence_capability, 1001, 2001);
+      hot.token, *renewed.evidence_capability, 1001, 3001);
   CHECK(changed_replay.result == FsmResult::kOperationIdConflict);
   CHECK(fixture.machine->ValidateInvariantsForTest());
 }
