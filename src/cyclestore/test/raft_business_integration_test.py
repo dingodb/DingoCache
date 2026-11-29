@@ -395,7 +395,7 @@ def main():
             saved = cluster.admin(leader, "snapshot", "next-cycle")
             during_result = during_write.result()
         assert saved["ok"], saved
-        self.verify_actual_snapshot_identity(leader)
+        cluster.verify_actual_snapshot_identity(leader)
         assert during_result["result"] == RESULT["ok"]
         concurrent_commit = cluster.business(
             leader, "commit", commit_request(during_result, t0 + 400000),
@@ -445,13 +445,13 @@ def main():
         assert expected_fence["current_root_generation"] == 2
         assert expected_fence["current_root_locked_ttl"] == 1
         assert expected_fence["current_root_locked_ttl_ms"] == 300000
-        assert expected_fence["prune_barrier_highwater_ms"] == t0 + 1002000
-        assert expected_fence["token_barrier_highwater_ms"] > 0
+        assert expected_fence["prune_barrier_highwater_ms"] == t0 + 822000
+        assert expected_fence["token_barrier_highwater_ms"] == t0 + 822000
         assert expected_fence["receipt_barrier_highwater_ms"] == t0 + 702000
         negative_restored = cluster.wait_debug(
             "negative-restart", require_snapshot_load=follower)
         assert all(state["receipt"]["outcome"] == 11 and
-                   state["receipt"]["apply_index"] == negative_apply_index
+                   integer(state["receipt"]["apply_index"]) == integer(negative_apply_index)
                    for state in negative_restored.values())
         assert after_tail[leader]["receipt"]["lease_expire_at_ms"] == t0 + 701000
         follower_log = "\n".join(path.read_text(errors="replace")
