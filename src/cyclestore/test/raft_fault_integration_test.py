@@ -11,6 +11,7 @@ import time
 import traceback
 
 from raft_business_integration_test import BusinessCluster, RESULT, b64
+from raft_integration_test import integer
 
 
 def main():
@@ -100,7 +101,7 @@ def main():
         recover(victim)
         after_write = lookup_ok(leader, "next-after-write-failure")
         write_receipt = lookup_commit(leader, "next-after-write-failure", after_write, now)
-        assert write_receipt["receipt"]["applyIndex"] > 0
+        assert integer(write_receipt["receipt"]["applyIndex"]) > 0
         write_digest = check("next-after-write-failure")
         assert failing_lookup["result"] == RESULT["ok"]
         victim_state = cluster.debug(victim, "write-failure")
