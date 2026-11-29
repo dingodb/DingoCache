@@ -12,6 +12,9 @@ worker that event shape excludes off-grid tail objects.  Placement-only and
 unsupported source records never turn null, a route anchor, or a digest into a
 root or parent.  Identical object declarations deduplicate only within one
 request; equal native keys in different requests remain separate records.
+Each nonempty request ID must be unique within one finite input: the supported
+shape has no fragment/invocation discriminator, so repeated IDs are rejected
+instead of being implicitly concatenated into fragments or a chain.
 """
 from __future__ import annotations
 
@@ -181,6 +184,18 @@ def project_replay_lineage(requests, history_inventory, *, key_namespace):
                 "manifest_state": "not_established",
                 "records": [_record(None, "requests", reason="invalid_requests")]}
 
+    request_id_paths = {}
+    for request_index, request in enumerate(requests):
+        if isinstance(request, dict):
+            request_id = request.get("request_id")
+            if isinstance(request_id, str) and request_id:
+                request_id_paths.setdefault(request_id, []).append(
+                    f"requests[{request_index}]")
+    duplicate_request_ids = {
+        request_id: paths for request_id, paths in request_id_paths.items()
+        if len(paths) > 1
+    }
+    emitted_duplicates = set()
     grouped = {}
     ungrouped = []
     for request_index, request in enumerate(requests):
@@ -192,6 +207,16 @@ def project_replay_lineage(requests, history_inventory, *, key_namespace):
         if not isinstance(request_id, str) or not request_id:
             ungrouped.append(_record(None, request_path + ".request_id",
                                      reason="invalid_request_id"))
+            continue
+        duplicate_paths = duplicate_request_ids.get(request_id)
+        if duplicate_paths is not None:
+            if request_id not in emitted_duplicates:
+                result = _record(request_id, duplicate_paths[0] + ".request_id",
+                                 reason="duplicate_request_id")
+                result["source_paths"] = [
+                    path + ".request_id" for path in duplicate_paths]
+                ungrouped.append(result)
+                emitted_duplicates.add(request_id)
             continue
         objects = request.get("objects")
         if not isinstance(objects, (list, tuple)):

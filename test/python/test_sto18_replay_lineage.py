@@ -155,6 +155,32 @@ class ReplayLineageTest(unittest.TestCase):
             self.assertEqual(edge["parent_native_key"], _native(shared))
         self.assertNotIn("chain_id", json.dumps(manifest))
 
+    def test_repeated_request_id_is_ambiguous_even_for_identical_fragments(self):
+        root, left, right = map(_digest, ("root", "left", "right"))
+        variants = {
+            "identical": [[_object(root)], [_object(root)]],
+            "divergent": [
+                [_object(root), _object(left, root)],
+                [_object(root), _object(right, root)],
+            ],
+        }
+        for label, object_groups in variants.items():
+            with self.subTest(fragment_shape=label):
+                requests = [
+                    _request("reused-id", objects) for objects in object_groups
+                ]
+                manifest = _project(
+                    requests, _history(_native(root), _native(left), _native(right)))
+                self.assertEqual(manifest["manifest_state"], "not_established")
+                result = _only(manifest)
+                self.assertEqual(result["reason"], "duplicate_request_id")
+                self.assertEqual(result["path"], "requests[0].request_id")
+                self.assertEqual(result["source_paths"], [
+                    "requests[0].request_id", "requests[1].request_id"])
+                self.assertIsNone(result["child_native_key"])
+                self.assertIsNone(result["parent_native_key"])
+                self.assertIsNone(result["relation"])
+
     def test_identical_same_request_objects_deduplicate_with_all_source_paths(self):
         root, child = _digest("dedup-root"), _digest("dedup-child")
         manifest = _project([_request("request", [
