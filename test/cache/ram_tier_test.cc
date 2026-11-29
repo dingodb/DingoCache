@@ -2780,7 +2780,11 @@ TEST(RamTierFlushFailure, FailuresAfterRefusalsStillEndInALoss) {
   const std::string value(500, 'f');
   ASSERT_EQ(rt.PutWriteBack(K(1), value.data(), value.size()).status,
             Status::kOk);
-  ASSERT_TRUE(WaitFor([&] { return rt.FlushDropped() == 1u; }));
+  // DirtyObjects() acquire-read pairs with the post-NoteDrop() release
+  // decrement; admission added the only dirty object before this wait.
+  ASSERT_TRUE(WaitFor([&] {
+    return rt.FlushDropped() == 1u && rt.DirtyObjects() == 0;
+  }));
   EXPECT_EQ(sink.calls.load(), 5);
   EXPECT_EQ(rt.FlushNoRoom(), 2u);
   EXPECT_EQ(rt.FlushRetries(), 2u);
