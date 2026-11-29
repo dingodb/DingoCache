@@ -395,7 +395,7 @@ def main():
             saved = cluster.admin(leader, "snapshot", "next-cycle")
             during_result = during_write.result()
         assert saved["ok"], saved
-        self.verify_actual_snapshot_identity(leader)
+        cluster.verify_actual_snapshot_identity(leader)
         assert during_result["result"] == RESULT["ok"]
         concurrent_commit = cluster.business(
             leader, "commit", commit_request(during_result, t0 + 400000),
