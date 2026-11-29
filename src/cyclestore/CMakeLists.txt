@@ -127,6 +127,25 @@ if(DFKV_BUILD_TESTS)
   set_tests_properties(CycleStoreS2.FullDifferential PROPERTIES
     LABELS cyclestore_s2 TIMEOUT 600)
 
+  add_executable(cyclestore_snapshot_binding_test test/raft_snapshot_binding_test.cc)
+  target_link_libraries(cyclestore_snapshot_binding_test PRIVATE dfkv_cyclestore_raft)
+  add_test(NAME CycleStoreS3.SnapshotIdentity
+    COMMAND $<TARGET_FILE:cyclestore_snapshot_binding_test>
+            ${CMAKE_CURRENT_BINARY_DIR}/snapshot-binding-review01)
+  set_tests_properties(CycleStoreS3.SnapshotIdentity PROPERTIES
+    LABELS cyclestore_s3 TIMEOUT 60)
+
+  add_executable(raft_snapshot_evidence test/raft_snapshot_evidence.cc)
+  target_link_libraries(raft_snapshot_evidence PRIVATE dfkv_cyclestore_raft)
+
+  add_test(NAME CycleStoreS3.RealStoreFaults
+    COMMAND ${DFKV_CYCLESTORE_PYTHON3}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/raft_fault_integration_test.py
+            --binary $<TARGET_FILE:dfkv_cycle_controller>
+            --root ${CMAKE_CURRENT_BINARY_DIR}/evidence-store-faults)
+  set_tests_properties(CycleStoreS3.RealStoreFaults PROPERTIES
+    LABELS cyclestore_s3 TIMEOUT 180)
+
   add_test(NAME CycleStoreS3.RealThreeReplica
     COMMAND ${DFKV_CYCLESTORE_PYTHON3}
             ${CMAKE_CURRENT_SOURCE_DIR}/test/raft_integration_test.py
