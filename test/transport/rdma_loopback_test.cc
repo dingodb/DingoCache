@@ -14303,7 +14303,7 @@ constexpr const char* kNoWindows =
 struct SmallRamTier {
   ScopedEnv ram_on{"DFKV_RAM_TIER", "1"};
   ScopedEnv ram_bytes{"DFKV_RAM_TIER_BYTES", "1048576"};
-  ScopedEnv extent{"DFKV_RAM_TIER_EXTENT_BYTES", "524288"};
+  ScopedEnv extent{"DFKV_RAM_TIER_EXTENT_BYTES", "1048576"};
   ScopedEnv reserve{"DFKV_RAM_TIER_LARGE_RESERVE_BYTES", "0"};
   ScopedEnv shards{"DFKV_RAM_TIER_SHARDS", "1"};
   ScopedEnv reclaim{"DFKV_RAM_RECLAIM_MS", "0"};
@@ -14470,6 +14470,7 @@ void ExerciseFusedMemoryWindow(bool use_uring, bool refuse_current,
   ScopedEnv depth("DFKV_RDMA_DEPTH", "2");
   ScopedEnv qp_diag("DFKV_TRN14_QP_DIAG", "1");
   SmallRamTier ram_env;
+  ScopedEnv fused_ram_bytes{"DFKV_RAM_TIER_BYTES", "2097152"};
   HeldInvalidateCqe invalidate;
   MwEvents events;
   auto post_failure_armed = std::make_shared<std::atomic<bool>>(false);
