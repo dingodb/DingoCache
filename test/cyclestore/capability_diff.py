@@ -108,9 +108,17 @@ class Oracle:
         short_hot = self.add_delta_zero_pair("short-semantic", capability=True)
         self.semantic_pairs = [(full_hot, short_hot)]
 
-        self.expect(f"CAP_COMMIT hot known hot 1000 2000", receipt_replayed="true")
+        self.late_final_original_index = short_hot
+        self.late_final_rejected_index = self.expect(
+            "CAP_COMMIT late hot hot 1000 2000", result="invalid_evidence",
+            fallback_required="true", receipt_replayed="false", has_capability="false")
+        self.authentic_hot_replay_index = self.expect(
+            "CAP_COMMIT hot known hot 1000 2000", result="renewed",
+            fallback_required="false", receipt_replayed="true", has_capability="true")
         self.expect("RECOVER", result="recovered", capability_count=1)
-        self.expect(f"CAP_COMMIT hot known hot 1000 2001", receipt_replayed="true")
+        self.repeated_hot_replay_index = self.expect(
+            "CAP_COMMIT hot known hot 1000 2001", result="renewed",
+            fallback_required="false", receipt_replayed="true", has_capability="true")
         self.expect("CAP_STATE", capability_count=1)
 
         for field in ("canonical_path_digest", "complete_page_evidence_digest",
@@ -180,6 +188,33 @@ class Oracle:
                     result="operation_id_conflict", receipt_replayed="false")
         self.expect("CAP_LOOKUP next other 300000 302000 1", result="operation_id_conflict",
                     has_capability="false")
+
+        self.case("same-path-live-cross-operation-origin")
+        self.bootstrap()
+        self.expect(f"LOOKUP victim {ROOT} 300000 1000 1 1 0", result="ok")
+        self.live_victim_issued_index = self.expect(
+            "CAP_ALIAS victim_issued victim", result="capability_aliased",
+            has_capability="true", capability_root_generation=1)
+        self.live_victim_commit_index = self.expect(
+            f"COMMIT victim {ROOT} 1000 1000", result="renewed",
+            **{"receipt.root_generation": 1, "receipt.accepted_at_ms": 1000})
+        self.expect(f"LOOKUP donor {ROOT} 300000 2000 1 1 0", result="ok")
+        self.live_donor_commit_index = self.expect(
+            f"COMMIT donor {ROOT} 1000 2000", result="renewed",
+            **{"receipt.root_generation": 1, "receipt.accepted_at_ms": 2000})
+        self.expect("CAP_HISTORY victim donor", result="capability_not_in_history")
+        self.expect("CAP_HISTORY donor victim", result="capability_not_in_history")
+        self.live_borrowed_commit_index = self.expect(
+            "CAP_COMMIT borrowed donor victim 1000 3000", result="invalid_evidence",
+            fallback_required="true", receipt_replayed="false", has_capability="false")
+        self.live_authentic_replay_index = self.expect(
+            "CAP_COMMIT authentic victim_issued victim 1000 3001", result="renewed",
+            fallback_required="false", receipt_replayed="true", has_capability="true",
+            **{"receipt.root_generation": 1, "receipt.accepted_at_ms": 1000})
+        self.live_repeated_replay_index = self.expect(
+            "CAP_COMMIT repeated victim_issued victim 1000 3002", result="renewed",
+            fallback_required="false", receipt_replayed="true", has_capability="true",
+            **{"receipt.root_generation": 1, "receipt.accepted_at_ms": 1000})
 
         self.case("same-path-cross-operation-origin-after-recovery")
         self.bootstrap()
@@ -257,6 +292,57 @@ class Oracle:
                     fallback_required="true", receipt_replayed="false")
 
     def compare_semantics(self):
+        late_original = self.replies[self.late_final_original_index]
+        late_rejected = self.replies[self.late_final_rejected_index]
+        hot_replay = self.replies[self.authentic_hot_replay_index]
+        repeated_hot_replay = self.replies[self.repeated_hot_replay_index]
+        hot_operation = next(op for op in late_original["state"]["operations"]
+                             if op["operation_id"] == "hot")
+        self.require(late_original["capability_validated_apply_index"] >
+                     hot_operation["read_apply_index"],
+                     "late_final_capability_exceeds_token_read_watermark",
+                     {"original": late_original, "token": hot_operation})
+        self.require(late_original["state"] == late_rejected["state"] and
+                     late_original["capabilities"] == late_rejected["capabilities"] and
+                     late_rejected["receipt"] != late_original["receipt"],
+                     "late_final_capability_cannot_replay_or_mutate_final",
+                     {"original": late_original, "rejected": late_rejected})
+        for replay in (hot_replay, repeated_hot_replay):
+            self.require(replay["receipt"] == late_original["receipt"] and
+                         replay["capability_validated_apply_index"] ==
+                         hot_operation["read_apply_index"],
+                         "original_lookup_capability_replays_original_receipt_repeatedly",
+                         {"original": late_original, "replay": replay})
+
+        live_victim_commit = self.replies[self.live_victim_commit_index]
+        live_donor_commit = self.replies[self.live_donor_commit_index]
+        live_borrowed = self.replies[self.live_borrowed_commit_index]
+        live_authentic = self.replies[self.live_authentic_replay_index]
+        live_repeated = self.replies[self.live_repeated_replay_index]
+        live_victim_issued = self.replies[self.live_victim_issued_index]
+        self.require((live_donor_commit["capability_validated_apply_index"],
+                      live_donor_commit["capability_root_generation"]) !=
+                     (live_victim_commit["capability_validated_apply_index"],
+                      live_victim_commit["capability_root_generation"]),
+                     "live_same_generation_donor_victim_capabilities_are_distinct",
+                     {"donor": live_donor_commit, "victim": live_victim_commit})
+        victim_before = next(op for op in live_donor_commit["state"]["operations"]
+                             if op["operation_id"] == "victim")
+        victim_after = next(op for op in live_borrowed["state"]["operations"]
+                            if op["operation_id"] == "victim")
+        self.require(live_donor_commit["state"] == live_borrowed["state"] and
+                     live_donor_commit["capabilities"] == live_borrowed["capabilities"] and
+                     victim_before == victim_after and
+                     live_borrowed["receipt"] != live_victim_commit["receipt"],
+                     "live_cross_operation_capability_cannot_replay_or_mutate_final",
+                     {"original": live_victim_commit, "rejected": live_borrowed})
+        for replay in (live_authentic, live_repeated):
+            self.require(replay["receipt"] == live_victim_commit["receipt"] and
+                         replay["capability_validated_apply_index"] ==
+                         live_victim_issued["capability_validated_apply_index"],
+                         "live_original_lookup_capability_replays_original_receipt_repeatedly",
+                         {"original": live_victim_commit, "replay": replay})
+
         donor_commit = self.replies[self.donor_commit_index]
         victim_commit = self.replies[self.victim_commit_index]
         victim_issued = self.replies[self.victim_issued_index]
@@ -363,6 +449,8 @@ class Oracle:
                 "legacy_final_full_fallback_not_operation_conflict",
                 "optional_tail_recovery", "unknown_digest_fallback_without_counterfeit_final",
                 "duplicate_lookup_persisted_capability_origin_cached_and_recovered",
+                "late_final_capability_rejected_beyond_token_read_watermark",
+                "live_same_generation_cross_operation_origin_rejected_without_replacement",
                 "same_path_cross_operation_origin_rejected_after_generation_recovery",
             ],
         }

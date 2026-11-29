@@ -885,9 +885,20 @@ void TestCapabilityHotReuseReplayAndRecovery() {
   const auto duplicate = fixture.LookupCapability("cap-hot", capability, 1001);
   REQUIRE(duplicate.result == FsmResult::kOk);
   CHECK(EncodeLookupToken(duplicate.token) == EncodeLookupToken(hot.token));
+  REQUIRE(renewed.evidence_capability->validated_apply_index > hot.token.read_apply_index);
+  const auto late_replay = fixture.CommitCapability(
+      hot.token, *renewed.evidence_capability, 1000, 2000);
+  CHECK(late_replay.result == FsmResult::kInvalidEvidence);
+  CHECK(late_replay.evidence_fallback_required);
+  CHECK(!late_replay.receipt_replayed);
+  CHECK(!late_replay.evidence_capability.has_value());
+  CHECK(late_replay.receipt.receipt_digest != renewed.receipt.receipt_digest);
   const auto replay = fixture.CommitCapability(hot.token, capability, 1000, 2000);
   CHECK(replay.receipt_replayed);
   CHECK(replay.receipt.receipt_digest == renewed.receipt.receipt_digest);
+  const auto repeated_replay = fixture.CommitCapability(hot.token, capability, 1000, 2001);
+  CHECK(repeated_replay.receipt_replayed);
+  CHECK(repeated_replay.receipt.receipt_digest == renewed.receipt.receipt_digest);
 
   fixture.Restart();
   const auto recovered_replay = fixture.CommitCapability(hot.token, capability, 1000, 2001);
@@ -911,7 +922,7 @@ void TestCapabilityHotReuseReplayAndRecovery() {
   CHECK(replay_after_refresh.receipt_replayed);
   CHECK(replay_after_refresh.receipt.receipt_digest == renewed.receipt.receipt_digest);
   const auto changed_replay = fixture.CommitCapability(
-      hot.token, *renewed.evidence_capability, 1001, 3001);
+      hot.token, capability, 1001, 3001);
   CHECK(changed_replay.result == FsmResult::kOperationIdConflict);
   CHECK(fixture.machine->ValidateInvariantsForTest());
 }
@@ -1049,13 +1060,6 @@ void TestCapabilitySamePathCrossOperationOriginAfterRecovery() {
   const auto bootstrap = fixture.Lookup("cap-origin-bootstrap", path, 0);
   REQUIRE(bootstrap.result == FsmResult::kOk);
   REQUIRE(fixture.Commit(bootstrap.token, path, 0, 0).result == FsmResult::kRootCycleCreated);
-  const auto donor = fixture.Lookup("cap-origin-donor", path, 0);
-  REQUIRE(donor.result == FsmResult::kOk);
-  const auto donor_commit = fixture.Commit(donor.token, path, 0, 0);
-  REQUIRE(donor_commit.result == FsmResult::kRenewed);
-  REQUIRE(donor_commit.evidence_capability.has_value());
-  const auto donor_capability = *donor_commit.evidence_capability;
-
   const auto victim = fixture.Lookup("cap-origin-victim", path, 1000);
   REQUIRE(victim.result == FsmResult::kOk);
   REQUIRE(victim.evidence_capability.has_value());
@@ -1063,6 +1067,15 @@ void TestCapabilitySamePathCrossOperationOriginAfterRecovery() {
   const auto victim_commit = fixture.Commit(victim.token, path, 1000, 1000);
   REQUIRE(victim_commit.result == FsmResult::kRenewed);
   REQUIRE(victim_commit.evidence_capability.has_value());
+
+  // Commit the donor last so its capability is the live persisted value;
+  // there is no replacement or stale-value rejection to mask FINAL origin.
+  const auto donor = fixture.Lookup("cap-origin-donor", path, 2000);
+  REQUIRE(donor.result == FsmResult::kOk);
+  const auto donor_commit = fixture.Commit(donor.token, path, 1000, 2000);
+  REQUIRE(donor_commit.result == FsmResult::kRenewed);
+  REQUIRE(donor_commit.evidence_capability.has_value());
+  const auto donor_capability = *donor_commit.evidence_capability;
 
   const auto projection = fixture.machine->ProjectionForTest(TestFamily());
   const OperationRecord* donor_record = nullptr;
@@ -1092,6 +1105,20 @@ void TestCapabilitySamePathCrossOperationOriginAfterRecovery() {
   REQUIRE(donor_record->issued_capability_encoding != victim_encoding &&
           donor_record->final_capability_encoding != victim_encoding);
 
+  const auto live_borrowed = fixture.CommitCapability(
+      victim.token, donor_capability, 1000, 3000);
+  CHECK(live_borrowed.result == FsmResult::kInvalidEvidence);
+  CHECK(live_borrowed.evidence_fallback_required);
+  CHECK(!live_borrowed.receipt_replayed);
+  CHECK(!live_borrowed.evidence_capability.has_value());
+  CHECK(live_borrowed.receipt.receipt_digest != victim_commit.receipt.receipt_digest);
+  const auto live_authentic = fixture.CommitCapability(
+      victim.token, victim_capability, 1000, 3001);
+  REQUIRE(live_authentic.receipt_replayed);
+  CHECK(live_authentic.receipt.receipt_digest == victim_commit.receipt.receipt_digest);
+  REQUIRE(live_authentic.evidence_capability.has_value());
+  CHECK(SameEvidenceCapability(*live_authentic.evidence_capability, victim_capability));
+
   const auto replacement = fixture.Lookup("cap-origin-replacement", path, 301000);
   REQUIRE(replacement.result == FsmResult::kOk);
   const auto replacement_commit = fixture.Commit(replacement.token, path, 301000, 301000);
@@ -1119,7 +1146,7 @@ void TestCapabilitySamePathCrossOperationOriginAfterRecovery() {
   CHECK(SameEvidenceCapability(*authentic.evidence_capability, victim_capability));
 
   const auto reversed = fixture.CommitCapability(
-      donor.token, victim_capability, 0, 302002);
+      donor.token, victim_capability, 1000, 302002);
   CHECK(reversed.result == FsmResult::kInvalidEvidence);
   CHECK(reversed.evidence_fallback_required);
   CHECK(!reversed.receipt_replayed);

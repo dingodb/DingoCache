@@ -97,6 +97,7 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
       evidence_reused = true;
     }
   }
+  const bool operation_history_validated = evidence_reused;
   auto finish_final_replay = [&](const std::optional<Digest>& candidate) {
     FsmResult replay_result = static_cast<FsmResult>(existing_operation->second.record.final_receipt.outcome);
     CommitReceiptRecord replay_receipt = existing_operation->second.record.final_receipt;
@@ -116,6 +117,16 @@ CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
       replay.result = FsmResult::kInvalidEvidence;
       replay.evidence_fallback_required = true;
       replay.detail = "legacy FINAL replay requires complete page evidence";
+      return replay;
+    }
+    if (command.evidence_capability.has_value() && command.path.pages.empty() &&
+        !operation_history_validated) {
+      // Generic live coverage proves neither this operation's capability
+      // history nor its token read watermark. Never let it authorize replay
+      // of an existing FINAL receipt or echo an unbound capability.
+      replay.result = FsmResult::kInvalidEvidence;
+      replay.evidence_fallback_required = true;
+      replay.detail = "FINAL replay requires operation-bound evidence capability";
       return replay;
     }
     if (!identical_input || replay_result == FsmResult::kEvidenceConflict) {
