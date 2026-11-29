@@ -108,7 +108,7 @@ def path_for(root, family_tag, pages=16000, branch=None, start=0):
 
 def branch_path(main_path, root, family_tag, branch):
     pages = copy.deepcopy(main_path["pages"][:-1])
-    tip = path_for(root, family_tag, pages=1, branch=branch, start=16000 - 1)
+    tip = path_for(root, family_tag, pages=1, branch=branch, start=len(pages))
     pages.extend(tip["pages"])
     return {"pages": pages}
 

@@ -609,3 +609,130 @@ def test_operation_id_conflict_zero_digest_is_definite_negative_final():
         assert envelope["reason"] == "OPERATION_ID_CONFLICT"
         assert envelope["cycle_state"] == "deterministic_negative"
         assert envelope["commit_projection"]["envelope_valid"] is True
+
+
+@pytest.mark.parametrize(
+    ("digest_field", "bad_value"),
+    [
+        ("canonicalPathDigest", None),
+        ("canonicalPathDigest", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        ("completePageEvidenceDigest", None),
+        ("completePageEvidenceDigest", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+    ],
+)
+def test_live_lookup_rejects_absent_or_changed_operation_digests(digest_field, bad_value):
+    client = FakeCycleClient()
+    real_call = client.call
+
+    def contradictory_lookup(operation_name, request):
+        response = real_call(operation_name, request)
+        if operation_name == "lookup":
+            if bad_value is None:
+                response["payload"].pop(digest_field)
+            else:
+                response["payload"][digest_field] = bad_value
+        return response
+
+    client.call = contradictory_lookup
+    with _coordinator(client) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        expected_digest = operation["lookup_request"]["path"][digest_field]
+        assert bad_value != expected_digest
+        op = coordinator._operations[coordinator._attempts[request.request_id]]
+        assert op.token is None and op.payload is None
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["result"] == "degraded"
+        assert envelope["reason"] == "invalid_lookup_snapshot"
+        assert envelope["cycle_state"] == "unknown"
+        assert envelope["lookup_projection"] is None
+        assert client.commit_calls == []
+
+
+def test_full_evidence_fallback_with_original_digests_can_commit():
+    client = FakeCycleClient()
+    real_call = client.call
+    fallback_paths = []
+
+    def full_evidence_fallback(operation_name, request):
+        if operation_name in ("lookup", "commit"):
+            path = request["path"]
+            assert path["pages"]
+            fallback_paths.append(copy.deepcopy(path))
+        response = real_call(operation_name, request)
+        if operation_name == "lookup":
+            assert (response["payload"]["canonicalPathDigest"] ==
+                    request["path"]["canonicalPathDigest"])
+            assert (response["payload"]["completePageEvidenceDigest"] ==
+                    request["path"]["completePageEvidenceDigest"])
+        return response
+
+    client.call = full_evidence_fallback
+    with _coordinator(client) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(
+            request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["result"] == "shadow_success"
+        assert envelope["evidence_mode"] == "full_evidence"
+        assert envelope["lookup_projection"]["canonical_path_digest"] == (
+            operation["lookup_request"]["path"]["canonicalPathDigest"])
+        assert envelope["lookup_projection"]["complete_page_evidence_digest"] == (
+            operation["lookup_request"]["path"]["completePageEvidenceDigest"])
+        assert fallback_paths == [operation["lookup_request"]["path"]] * 2
+
+
+def test_terminal_evidence_fallback_preserves_fault_identity_not_in_flight():
+    client = FakeCycleClient()
+    real_call = client.call
+    commit_requests = []
+
+    def terminal_fallback(operation_name, request):
+        if operation_name == "commit":
+            commit_requests.append(copy.deepcopy(request))
+            return {"transportError": "INVALID_EVIDENCE",
+                    "evidenceFallbackRequired": True,
+                    "shadowOnly": True, "noReplication": False}
+        return real_call(operation_name, request)
+
+    client.call = terminal_fallback
+    with _coordinator(client) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(
+            request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        op = coordinator._operations[coordinator._attempts[request.request_id]]
+        assert op.commit_done is True and op.retry_due_monotonic is None
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["result"] == "degraded"
+        assert envelope["reason"] == "INVALID_EVIDENCE"
+        assert envelope["cycle_state"] == "unknown"
+        assert envelope["commit_projection"]["transport_error"] == "INVALID_EVIDENCE"
+        assert envelope["commit_projection"]["evidence_fallback_required"] is True
+        assert envelope["commit_projection"]["envelope_valid"] is False
+        assert len(commit_requests) == 1
+
+
+def test_exhausted_transport_retry_publishes_terminal_error_not_in_flight():
+    client = FakeCycleClient()
+    client.commit_transport_results = ["UNAVAILABLE"] * 3
+    with _coordinator(client, retry_backoff_ms=1) as (coordinator, _):
+        request, operation = _admit(coordinator)
+        _ready(coordinator, request, operation)
+        coordinator.on_prefill_executed(
+            request.request_id, _stats(), prefill_completed_at_ms=299_500)
+        assert coordinator.wait_for_idle()
+        assert len(client.commit_calls) == 3
+        op = coordinator._operations[coordinator._attempts[request.request_id]]
+        assert op.commit_done is True and op.retry_due_monotonic is None
+        envelope = coordinator.request_finished(request.request_id)
+        assert envelope["result"] == "degraded"
+        assert envelope["reason"] == "UNAVAILABLE"
+        assert envelope["reason"] != "commit_in_flight"
+        assert envelope["cycle_state"] == "unknown"
+        assert envelope["commit_projection"]["transport_error"] == "UNAVAILABLE"
+        assert envelope["commit_projection"]["evidence_fallback_required"] is False
+        assert envelope["commit_projection"]["envelope_valid"] is False
+        assert len(client.commit_calls) == 3

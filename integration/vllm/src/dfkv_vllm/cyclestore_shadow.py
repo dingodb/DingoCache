@@ -995,17 +995,28 @@ class CycleShadowCoordinator:
             else:
                 if op.publication is None:
                     response = op.commit_response or {}
-                    receipt = _allowlisted_final(response, op.operation)[0]
+                    receipt, invalid_reason = _allowlisted_final(response, op.operation)
                     if receipt and receipt.get("outcome") in POSITIVE_OUTCOMES:
                         self._publish_locked(op, "shadow_success", "replicated_receipt")
                     elif response.get("receipt") is not None:
                         reason = (str(receipt.get("outcome")) if receipt is not None
-                                  else "invalid_commit_envelope")
+                                  else invalid_reason)
                         self._publish_locked(op, "degraded", reason)
                     else:
-                        reason = ("commit_in_flight" if op.commit_started else
-                                  "lookup_in_flight" if not op.lookup_done else
-                                  "commit_pending_or_unavailable")
+                        terminal = (op.commit_response is not None and op.commit_done and
+                                    op.retry_due_monotonic is None)
+                        transport_error = response.get("transportError")
+                        if terminal and response.get("evidenceFallbackRequired") is True:
+                            reason = str(transport_error or "evidence_fallback_required")
+                        elif terminal and transport_error not in (
+                                None, "", "RESULT_UNSPECIFIED"):
+                            reason = str(transport_error)
+                        elif terminal:
+                            reason = invalid_reason
+                        else:
+                            reason = ("commit_in_flight" if op.commit_started else
+                                      "lookup_in_flight" if not op.lookup_done else
+                                      "commit_pending_or_unavailable")
                         self._publish_locked(op, "degraded", reason)
                 publication = op.publication
             self._finish_attempt_locked(
@@ -1167,6 +1178,10 @@ class CycleShadowCoordinator:
         authoritative = _integer(response.get("authoritativeNowMs"))
         if (not isinstance(token, dict) or not isinstance(payload, dict) or
                 payload.get("requestedTtl") != op.operation["lookup_request"]["requestedTtl"] or
+                payload.get("canonicalPathDigest") !=
+                op.operation["lookup_request"]["path"]["canonicalPathDigest"] or
+                payload.get("completePageEvidenceDigest") !=
+                op.operation["lookup_request"]["path"]["completePageEvidenceDigest"] or
                 issued is None or authoritative != issued):
             self._publish_locked(op, "degraded", "invalid_lookup_snapshot")
             self._reclaim_quiescent_locked()
@@ -1302,6 +1317,7 @@ class CycleShadowCoordinator:
             "commit_projection": ({
                 "outcome": receipt.get("outcome"),
                 "transport_error": response.get("transportError"),
+                "evidence_fallback_required": bool(response.get("evidenceFallbackRequired")),
                 "accepted_at_ms": accepted,
                 "apply_index": _integer(receipt.get("applyIndex")),
                 "root_generation": _integer(receipt.get("rootGeneration")),
