@@ -66,6 +66,7 @@ struct LookupCommand {
   FamilyKey family;
   std::string operation_id;
   PathEvidenceRecord path;
+  std::optional<EvidenceCapabilityRecord> evidence_capability;
   TtlClass requested_ttl = TtlClass::kUnspecified;
   std::uint64_t apply_index = 0;
   std::uint64_t term = 0;
@@ -82,11 +83,14 @@ struct LookupResult {
   std::string detail;
   bool shadow_only = true;
   bool no_replication = true;
+  std::optional<EvidenceCapabilityRecord> evidence_capability;
+  bool evidence_fallback_required = false;
 };
 
 struct CommitCommand {
   Bytes canonical_lookup_token;
   PathEvidenceRecord path;
+  std::optional<EvidenceCapabilityRecord> evidence_capability;
   std::uint64_t prefill_completed_at_ms = 0;
   std::uint64_t apply_index = 0;
   std::uint64_t term = 0;
@@ -100,6 +104,8 @@ struct CommitResult {
   bool shadow_only = true;
   bool no_replication = true;
   std::string detail;
+  std::optional<EvidenceCapabilityRecord> evidence_capability;
+  bool evidence_fallback_required = false;
 };
 
 struct EpochCommand {
@@ -160,11 +166,11 @@ class CycleStateMachine {
   static StoreStatus Open(std::unique_ptr<Store> store, FsmConfig config,
                           std::unique_ptr<CycleStateMachine>* output);
 
-  LookupResult IssueLookup(const LookupCommand& command);
+  LookupResult IssueLookup(LookupCommand command);
   // Duplicate-only read path. The caller must supply a verified applied read
   // point; no deadlines or records are written and first issuance never uses it.
-  LookupResult ReadLookup(const LookupCommand& command);
-  CommitResult ApplyCommit(const CommitCommand& command);
+  LookupResult ReadLookup(LookupCommand command);
+  CommitResult ApplyCommit(CommitCommand command);
   FsmResult AdvanceDataEpoch(const EpochCommand& command);
   FsmResult Collect(const GcCommand& command);
 
@@ -224,6 +230,15 @@ class CycleStateMachine {
   bool ValidateEvidence(const FamilyKey& family, const PathEvidenceRecord& path,
                         Digest* path_digest, Digest* evidence_digest,
                         LookupResult* failure) const;
+  bool ResolveEvidence(const FamilyKey& family,
+                       const std::optional<EvidenceCapabilityRecord>& capability,
+                       std::int64_t authoritative_now_ms, PathEvidenceRecord* path,
+                       Digest* path_digest, Digest* evidence_digest, bool* reused,
+                       LookupResult* failure);
+  void TrackCapability(const EvidenceCapabilityRecord& capability);
+  void EraseCapabilitiesForTip(const FamilyKey& family, const Id128& tip,
+                               std::vector<RecordMutation>* mutations,
+                               bool update_memory);
   bool NodeMatchesPath(const FamilyState& family, const NodeState& node,
                        const PathEvidenceRecord& path, std::size_t depth) const;
   int32_t AliveDepth(FamilyState* family, const PathEvidenceRecord& path,
@@ -253,6 +268,8 @@ class CycleStateMachine {
   std::string last_error_;
   std::map<std::string, FamilyState> families_;
   std::map<std::string, OperationStateValue> operations_;
+  std::map<Bytes, EvidenceCapabilityRecord> capabilities_;
+  std::map<Bytes, std::set<Bytes>> capability_keys_by_tip_;
 };
 
 const char* FsmResultName(FsmResult result);

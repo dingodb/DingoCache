@@ -71,6 +71,15 @@ add_executable(dfkv_cycle_controller src/controller_main.cc)
 target_compile_options(dfkv_cycle_controller PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(dfkv_cycle_controller PRIVATE dfkv_cyclestore_raft)
 
+# S4 evidence-reuse measurement helpers. These are never registered as CTest
+# workloads: the Python driver owns a bounded three-replica scenario and emits
+# its complete raw distribution instead of a performance-gate verdict.
+add_executable(cyclestore_persistent_client test/persistent_cycle_client.cc)
+target_include_directories(cyclestore_persistent_client PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(cyclestore_persistent_client PRIVATE dfkv_cyclestore_raft)
+add_executable(cyclestore_store_perf_audit test/store_perf_audit_main.cc)
+target_link_libraries(cyclestore_store_perf_audit PRIVATE dfkv_cyclestore_core)
+
 if(DFKV_BUILD_TESTS)
   add_executable(cyclestore_coverage_index_test test/coverage_index_test.cc)
   target_link_libraries(cyclestore_coverage_index_test

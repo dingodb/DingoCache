@@ -37,7 +37,8 @@ std::size_t ColumnFamilyIndex(RecordKind kind) {
     case RecordKind::kNode:
     case RecordKind::kNodeUniqueIndex: return 2;
     case RecordKind::kLease: return 3;
-    case RecordKind::kOperation: return 4;
+    case RecordKind::kOperation:
+    case RecordKind::kEvidenceCapability: return 4;
     case RecordKind::kExpiryIndex: return 5;
   }
   return kColumnFamilyCount;
@@ -109,6 +110,10 @@ bool DecodeRecordKey(RecordKind kind, const Bytes& key, std::string* error) {
       ExpiryIndexKey decoded;
       return DecodeExpiryIndexKey(key, &decoded, error);
     }
+    case RecordKind::kEvidenceCapability: {
+      EvidenceCapabilityKey decoded;
+      return DecodeEvidenceCapabilityKey(key, &decoded, error);
+    }
   }
   *error = "unknown record kind";
   return false;
@@ -124,6 +129,9 @@ bool DecodeRecordValue(RecordKind kind, const Bytes& value, std::string* error) 
     case RecordKind::kLease: { LeaseRecord v; return DecodeLeaseRecord(value, &v, error); }
     case RecordKind::kOperation: { OperationRecord v; return DecodeOperationRecord(value, &v, error); }
     case RecordKind::kExpiryIndex: { ExpiryIndex v; return DecodeExpiryIndex(value, &v, error); }
+    case RecordKind::kEvidenceCapability: {
+      EvidenceCapabilityRecord v; return DecodeEvidenceCapability(value, &v, error);
+    }
   }
   *error = "unknown record kind";
   return false;
@@ -338,8 +346,11 @@ StoreStatus Store::ScanRecords(RecordKind kind, std::vector<StoredRecord>* recor
     const rocksdb::Slice value = iterator->value();
     record.key.assign(key.data(), key.data() + key.size());
     record.value.assign(value.data(), value.data() + value.size());
-    if ((kind == RecordKind::kNode && record.key.front() != 'N') ||
-        (kind == RecordKind::kNodeUniqueIndex && record.key.front() != 'U')) continue;
+    if (record.key.empty() ||
+        (kind == RecordKind::kNode && record.key.front() != 'N') ||
+        (kind == RecordKind::kNodeUniqueIndex && record.key.front() != 'U') ||
+        (kind == RecordKind::kOperation && record.key.front() != 'O') ||
+        (kind == RecordKind::kEvidenceCapability && record.key.front() != 'V')) continue;
     std::string decode_error;
     if (!DecodeRecordKey(kind, record.key, &decode_error) ||
         !DecodeRecordValue(kind, record.value, &decode_error))

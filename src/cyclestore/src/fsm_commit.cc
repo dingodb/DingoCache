@@ -34,7 +34,7 @@ bool AddRetention(std::int64_t time, std::uint64_t retention, std::int64_t* resu
 
 }  // namespace
 
-CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
+CommitResult CycleStateMachine::ApplyCommit(CommitCommand command) {
   CommitResult result;
   if (recovery_required_) {
     result.result = FsmResult::kUnavailable;
@@ -53,12 +53,26 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
     result.receipt.apply_index = command.apply_index;
     return result;
   }
+  Digest path_digest{}, evidence_digest{};
+  bool evidence_reused = false;
+  LookupResult evidence_failure;
+  if (!ResolveEvidence(token.family, command.evidence_capability, command.accepted_at_ms,
+                       &command.path, &path_digest, &evidence_digest, &evidence_reused,
+                       &evidence_failure)) {
+    result.result = FsmResult::kInvalidEvidence;
+    result.detail = evidence_failure.detail;
+    result.evidence_fallback_required = evidence_failure.evidence_fallback_required;
+    result.receipt.outcome = static_cast<std::uint32_t>(result.result);
+    result.receipt.apply_index = command.apply_index;
+    return result;
+  }
   const std::string operation_key = CommitOperationKey(token.family, token.operation_id);
   const auto existing_operation = operations_.find(operation_key);
   FamilyState* family = FindFamily(token.family);
   const std::uint64_t observed_generation = family == nullptr ? 0 : family->fence.current_root_generation;
   const std::optional<Digest> commit_digest = ComputeCommitInputDigest(
-      command.canonical_lookup_token, command.path, command.prefill_completed_at_ms);
+      command.canonical_lookup_token, path_digest, evidence_digest,
+      command.prefill_completed_at_ms);
   if (!commit_digest) {
     result.result = FsmResult::kInvalidEvidence;
     result.detail = "commit input encoding failed";
@@ -68,7 +82,22 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
   if (existing_operation != operations_.end() && existing_operation->second.record.has_final_receipt) {
     FsmResult replay_result = static_cast<FsmResult>(existing_operation->second.record.final_receipt.outcome);
     CommitReceiptRecord replay_receipt = existing_operation->second.record.final_receipt;
-    const bool identical_input = existing_operation->second.record.commit_input_digest == *commit_digest;
+    bool identical_input = existing_operation->second.record.commit_input_digest == *commit_digest;
+    if (!identical_input && !evidence_reused) {
+      const auto legacy = ComputeCommitInputDigest(
+          command.canonical_lookup_token, command.path, command.prefill_completed_at_ms);
+      identical_input = legacy && existing_operation->second.record.commit_input_digest == *legacy;
+    }
+    if (!identical_input && evidence_reused &&
+        !existing_operation->second.record.commit_input_semantic_v2) {
+      // Legacy v1 records commit prefill only inside a hash of the complete
+      // page vector. Without that vector we cannot prove identical replay;
+      // require the caller's full evidence instead of a false terminal conflict.
+      result.result = FsmResult::kInvalidEvidence;
+      result.evidence_fallback_required = true;
+      result.detail = "legacy FINAL replay requires complete page evidence";
+      return result;
+    }
     if (!identical_input || replay_result == FsmResult::kEvidenceConflict) {
       replay_result = FsmResult::kOperationIdConflict;
       replay_receipt = CommitReceiptRecord{};
@@ -93,6 +122,8 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
     result.receipt_replayed = replay_result != FsmResult::kOperationIdConflict;
     if (replay_result == FsmResult::kOperationIdConflict)
       result.detail = "final receipt exists with different full commit input";
+    else if (evidence_reused)
+      result.evidence_capability = command.evidence_capability;
     return result;
   }
   result.receipt.outcome = static_cast<std::uint32_t>(FsmResult::kUnavailable);
@@ -115,8 +146,9 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
     if (existing_operation != operations_.end()) {
       negative_record = existing_operation->second.record;
     } else {
-      const auto lookup_digest = ComputeLookupInputDigest(token.family, token.operation_id,
-                                                           command.path, token.requested_ttl);
+      const auto lookup_digest = ComputeLookupInputDigest(
+          token.family, token.operation_id, path_digest, evidence_digest,
+          token.requested_ttl);
       if (!lookup_digest) {
         result.result = FsmResult::kInvalidEvidence;
         result.receipt.outcome = static_cast<std::uint32_t>(result.result);
@@ -133,6 +165,7 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
     negative_record.state = OperationState::kFinal;
     negative_record.has_final_receipt = true;
     negative_record.commit_input_digest = *commit_digest;
+    negative_record.commit_input_semantic_v2 = true;
     negative_record.final_receipt = result.receipt;
     negative_record.receipt_final_state_at_ms = command.accepted_at_ms;
     std::int64_t receipt_gc = 0;
@@ -220,16 +253,22 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
     negative(FsmResult::kStaleLookupToken);
     return result;
   }
-  const auto key_lookup_input = ComputeLookupInputDigest(token.family, token.operation_id, command.path,
-                                                          existing_operation->second.record.requested_ttl);
-  if (!key_lookup_input || existing_operation->second.record.lookup_input_digest != *key_lookup_input) {
-    negative(FsmResult::kEvidenceConflict);
-    return result;
+  const auto key_lookup_input = ComputeLookupInputDigest(
+      token.family, token.operation_id, path_digest, evidence_digest,
+      existing_operation->second.record.requested_ttl);
+  bool same_lookup_input = key_lookup_input &&
+      existing_operation->second.record.lookup_input_digest == *key_lookup_input;
+  if (!same_lookup_input && !evidence_reused) {
+    const auto legacy = ComputeLookupInputDigest(token.family, token.operation_id, command.path,
+                                                  existing_operation->second.record.requested_ttl);
+    same_lookup_input = legacy && existing_operation->second.record.lookup_input_digest == *legacy;
   }
-  Digest path_digest{}, evidence_digest{};
-  LookupResult invalid;
-  if (!ValidateEvidence(token.family, command.path, &path_digest, &evidence_digest, &invalid)) {
-    negative(FsmResult::kInvalidEvidence);
+  if (!same_lookup_input && evidence_reused &&
+      path_digest == token.canonical_path_digest &&
+      evidence_digest == token.complete_page_evidence_digest)
+    same_lookup_input = true;
+  if (!same_lookup_input) {
+    negative(FsmResult::kEvidenceConflict);
     return result;
   }
   if (path_digest != token.canonical_path_digest || evidence_digest != token.complete_page_evidence_digest) {
@@ -456,6 +495,7 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
   final_operation.state = OperationState::kFinal;
   final_operation.has_final_receipt = true;
   final_operation.commit_input_digest = *commit_digest;
+  final_operation.commit_input_semantic_v2 = true;
   final_operation.final_receipt = receipt;
   final_operation.receipt_final_state_at_ms = command.accepted_at_ms;
   if (!AddRetention(command.accepted_at_ms, config_.retry_window_ms,
@@ -467,6 +507,27 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
   }
   changed_fence.receipt_barrier_highwater_ms = std::max(
       changed_fence.receipt_barrier_highwater_ms, final_operation.receipt_gc_at_ms);
+
+  EvidenceCapabilityRecord committed_capability;
+  committed_capability.family = token.family;
+  committed_capability.data_epoch = changed_fence.data_epoch;
+  committed_capability.family_incarnation = changed_fence.family_incarnation;
+  committed_capability.root_generation = next_generation;
+  committed_capability.root_locked_ttl = locked_ttl;
+  committed_capability.expected_tip.node_id = tip_id;
+  committed_capability.expected_tip.node_incarnation = tip_incarnation;
+  committed_capability.expected_tip.page_hash = command.path.pages.back().page_hash;
+  committed_capability.expected_tip.depth = static_cast<std::uint32_t>(command.path.pages.size() - 1);
+  committed_capability.canonical_path_digest = path_digest;
+  committed_capability.complete_page_evidence_digest = evidence_digest;
+  committed_capability.validated_apply_index = command.apply_index;
+  committed_capability.page_count = static_cast<std::uint32_t>(command.path.pages.size());
+  if (evidence_reused) {
+    // A reused Δ=0 commit did not validate a new client page vector. Preserve
+    // the existing proof so a lostresponse retry with the exact same request
+    // reaches FINAL replay instead of being rejected as an old watermark.
+    committed_capability = *command.evidence_capability;
+  }
 
   JournalEntry entry;
   entry.apply_index = command.apply_index;
@@ -534,6 +595,9 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
   entry.mutations.push_back({RecordKind::kOperation,
                              EncodeOperationRecordKey(OperationRecordKey{token.family, token.operation_id}),
                              false, EncodeOperationRecord(final_operation)});
+  entry.mutations.push_back({RecordKind::kEvidenceCapability,
+      EncodeEvidenceCapabilityKey(EvidenceCapabilityKey{token.family, path_digest}), false,
+      EncodeEvidenceCapability(committed_capability)});
   ExpiryIndexKey expiry_key;
   expiry_key.gc_at_ms = lease.lease_gc_at_ms;
   expiry_key.type = ExpiryType::kLease;
@@ -618,8 +682,10 @@ CommitResult CycleStateMachine::ApplyCommit(const CommitCommand& command) {
   family->leases.emplace(*lease_id, lease);
   family->fence = changed_fence;
   existing_operation->second.record = final_operation;
+  TrackCapability(committed_capability);
   result.result = positive;
   result.receipt = receipt;
+  result.evidence_capability = std::move(committed_capability);
   return result;
 }
 
