@@ -42,11 +42,12 @@ bool ServerDropsOversizeFrame(int port, uint64_t payload_len) {
 }
 
 // One-shot fake server: accepts a single connection, consumes the request
-// prefix (+payload), replies with a response prefix declaring `resp_dlen`
-// body bytes, then closes without sending a body.
+// prefix (+payload) and replies with a response prefix declaring `resp_dlen`
+// body bytes. By default it closes without a body; it can send a small one.
 class FakeDlenServer {
  public:
-  explicit FakeDlenServer(uint64_t resp_dlen) : dlen_(resp_dlen) {
+  explicit FakeDlenServer(uint64_t resp_dlen, bool send_body = false)
+      : dlen_(resp_dlen), send_body_(send_body) {
     lfd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
@@ -70,6 +71,10 @@ class FakeDlenServer {
           char rp[kRespPrefix];
           EncodeResp(rp, Status::kOk, dlen_);
           net::WriteAll(fd, rp, kRespPrefix);
+          if (send_body_) {
+            const std::string body(static_cast<size_t>(dlen_), 'x');
+            net::WriteAll(fd, body.data(), body.size());
+          }
         }
         ::close(fd);
       }
@@ -84,6 +89,7 @@ class FakeDlenServer {
 
  private:
   uint64_t dlen_;
+  bool send_body_;
   int lfd_ = -1, port_ = 0;
   std::thread th_;
 };
@@ -149,6 +155,24 @@ TEST(FrameCaps, ClientRejectsRangeResponseLargerThanAsked) {
   std::string node = "127.0.0.1:" + std::to_string(fake.port());
   std::string out;
   EXPECT_EQ(t.Range(node, BlockKey{1, 0}, 0, 4096, &out), Status::kIOError);
+}
+
+TEST(FrameCaps, ClientRejectsRangeIntoBeyondCallerBufferWithoutWriting) {
+  FakeDlenServer fake(4096 + 1000, /*send_body=*/true);
+  TcpTransport t;
+  std::string node = "127.0.0.1:" + std::to_string(fake.port());
+  const BlockKey key{1, 0};
+  // The backing string includes an out-of-contract tail so a direct write of
+  // the declared 5096-byte body would be observed without causing an overrun.
+  std::string guarded(4096 + 1000, '?');
+  std::vector<uint64_t> value_lens;
+  const auto statuses = t.RangeInto(
+      node, {key}, {RangeDst{guarded.data(), 4096}}, &value_lens);
+  ASSERT_EQ(statuses.size(), 1u);
+  EXPECT_EQ(statuses[0], Status::kIOError);
+  EXPECT_EQ(guarded, std::string(guarded.size(), '?'));
+  ASSERT_EQ(value_lens.size(), 1u);
+  EXPECT_EQ(value_lens[0], 0u);
 }
 
 TEST(FrameCaps, PollerRejectsOversizeMemberList) {
