@@ -445,8 +445,8 @@ def main():
         assert expected_fence["current_root_generation"] == 2
         assert expected_fence["current_root_locked_ttl"] == 1
         assert expected_fence["current_root_locked_ttl_ms"] == 300000
-        assert expected_fence["prune_barrier_highwater_ms"] == t0 + 1002000
-        assert expected_fence["token_barrier_highwater_ms"] > 0
+        assert expected_fence["prune_barrier_highwater_ms"] == t0 + 822000
+        assert expected_fence["token_barrier_highwater_ms"] == t0 + 822000
         assert expected_fence["receipt_barrier_highwater_ms"] == t0 + 702000
         negative_restored = cluster.wait_debug(
             "negative-restart", require_snapshot_load=follower)
