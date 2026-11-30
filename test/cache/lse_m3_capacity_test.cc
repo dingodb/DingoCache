@@ -2928,6 +2928,30 @@ void QualityViolation(QualityIoResult* result, const std::string& reason) {
   result->violations.push_back(reason);
 }
 
+// Counter deltas of the LSE write-path waits over one measured phase, so a
+// latency tail can be attributed to the store's own synchronous steps.
+void QualityLogStatsJson(std::ostringstream* out, const char* name,
+                         const LogStore::Stats& a, const LogStore::Stats& b) {
+  *out << ",\"" << name << "\":{"
+       << "\"segments_sealed\":" << b.segments_sealed - a.segments_sealed
+       << ",\"segments_reclaimed\":" << b.segments_reclaimed - a.segments_reclaimed
+       << ",\"inline_reclaims\":" << b.inline_reclaims - a.inline_reclaims
+       << ",\"inline_reclaim_us\":" << b.inline_reclaim_us - a.inline_reclaim_us
+       << ",\"sealer_queue_waits\":" << b.sealer_queue_waits - a.sealer_queue_waits
+       << ",\"sealer_queue_wait_us\":" << b.sealer_queue_wait_us - a.sealer_queue_wait_us
+       << ",\"cleaner_waits\":" << b.cleaner_waits - a.cleaner_waits
+       << ",\"cleaner_wait_us\":" << b.cleaner_wait_us - a.cleaner_wait_us
+       << ",\"segment_open_waits\":" << b.segment_open_waits - a.segment_open_waits
+       << ",\"segment_open_wait_us\":" << b.segment_open_wait_us - a.segment_open_wait_us
+       << ",\"preopen_waits\":" << b.preopen_waits - a.preopen_waits
+       << ",\"preopen_wait_us\":" << b.preopen_wait_us - a.preopen_wait_us
+       << ",\"preopened_taken\":" << b.preopened_taken - a.preopened_taken
+       << ",\"records_relocated\":" << b.records_relocated - a.records_relocated
+       << ",\"records_evicted\":" << b.records_evicted - a.records_evicted
+       << ",\"journal_compactions\":" << b.journal_compactions - a.journal_compactions
+       << ",\"shadows_end\":" << b.shadows << '}';
+}
+
 QualityIoResult RunQualityIo(EngineKind kind, uint32_t pair, uint32_t order,
                              const fs::path& dir, JsonlReporter* reporter) {
   QualityIoResult result;
@@ -2947,6 +2971,7 @@ QualityIoResult RunQualityIo(EngineKind kind, uint32_t pair, uint32_t order,
   QualityWriteInterval cold, steady;
   uint64_t evictions_before_steady = 0;
   uint64_t steady_evictions = 0;
+  LogStore::Stats log_before_steady, log_after_steady;
   QualityReadback readback;
   double settle_seconds = 0;
   bool slab_settled = true;
@@ -2954,9 +2979,11 @@ QualityIoResult RunQualityIo(EngineKind kind, uint32_t pair, uint32_t order,
     cold = RunQualityWrites(opened.store.get(), first, kQualityObjectsPerCapacity);
     // The measured interval begins only after the separate full-capacity fill.
     evictions_before_steady = opened.store->Evictions();
+    if (opened.log != nullptr) log_before_steady = opened.log->GetStats();
     steady = RunQualityWrites(opened.store.get(), first + kQualityObjectsPerCapacity,
                               2 * kQualityObjectsPerCapacity);
     steady_evictions = opened.store->Evictions() - evictions_before_steady;
+    if (opened.log != nullptr) log_after_steady = opened.log->GetStats();
     const auto settle_start = Clock::now();
     if (kind == EngineKind::kSlab) {
       const auto deadline = settle_start + std::chrono::seconds(30);
@@ -3050,6 +3077,8 @@ QualityIoResult RunQualityIo(EngineKind kind, uint32_t pair, uint32_t order,
       << ",\"close_ok\":" << close_ok;
   QualityWriteJson(&out, "cold_fill", cold);
   QualityWriteJson(&out, "steady", steady);
+  if (kind == EngineKind::kLog)
+    QualityLogStatsJson(&out, "lse_steady_stats", log_before_steady, log_after_steady);
   QualityReadbackJson(&out, readback);
   QualityFinalStatsJson(&out, stats);
   QualityRelocationJson(&out, kind, stats, cold.puts.ok + steady.puts.ok);
@@ -3354,6 +3383,7 @@ struct QualityZipfResult {
   double miss_p99_ns = 0;
   double admission_p50_ns = 0;
   double admission_p99_ns = 0;
+  LogStore::Stats log_before_measured, log_after_measured;
 };
 
 QualityZipfResult RunQualityZipf(EngineKind kind, uint32_t pair, uint32_t order,
@@ -3378,7 +3408,9 @@ QualityZipfResult RunQualityZipf(EngineKind kind, uint32_t pair, uint32_t order,
     // permutation initialization; only the following vector is Zipf measurement.
     // One synchronous worker consumes the exact request vectors supplied here.
     warmup = RunQualityZipfPhase(opened.store.get(), trace, trace.warmup, &epochs);
+    if (opened.log != nullptr) result.log_before_measured = opened.log->GetStats();
     measured = RunQualityZipfPhase(opened.store.get(), trace, trace.measured, &epochs);
+    if (opened.log != nullptr) result.log_after_measured = opened.log->GetStats();
   }
   result.evictions =
       opened.store == nullptr ? 0 : opened.store->Evictions() - evictions_before;
@@ -3457,6 +3489,9 @@ QualityZipfResult RunQualityZipf(EngineKind kind, uint32_t pair, uint32_t order,
       << result.evictions << ",\"close_ok\":" << close_ok;
   QualityZipfPhaseJson(&out, "warmup", warmup);
   QualityZipfPhaseJson(&out, "measured", measured);
+  if (kind == EngineKind::kLog)
+    QualityLogStatsJson(&out, "lse_measured_stats", result.log_before_measured,
+                        result.log_after_measured);
   QualityFinalStatsJson(&out, stats);
   QualityRelocationJson(&out, kind, stats,
                         warmup.admissions.ok + measured.admissions.ok);
