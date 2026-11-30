@@ -946,7 +946,7 @@ tier gains its touch hook, by the RAM tier when it evicts a value it served
 (§9.1).
 
 **Write-amplification budget.** Over a sliding window, relocated bytes may be
-at most `DFKV_LSE_RELOCATE_PCT` (default 25) percent of the bytes clients
+at most `DFKV_LSE_RELOCATE_PCT` (default 10) percent of the bytes clients
 wrote. When the budget is exhausted, referenced but unprotected records are
 evicted instead of relocated until the window recovers.
 

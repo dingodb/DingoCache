@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Server, storage engine: the log engine's relocation budget
+  (`DFKV_LSE_RELOCATE_PCT`, relocated bytes of referenced, unprotected records
+  as a share of client bytes written) defaults to 10 instead of 25. Measured
+  on NVMe against slab over nine paired runs (2.8 MB values, Zipf 0.9), 25
+  raised hit p99 by 9% and admission p99 by 6% through the cleaner's
+  relocation I/O while keeping only 0.2 points more hits; at 10 every
+  throughput and p99 metric is within 2.2% of slab or better, with a hit rate
+  of 76.4% against slab's 69.7%. Records protected by RETAIN are relocated
+  as before. Set `DFKV_LSE_RELOCATE_PCT=25` for the previous behavior.
+
 - Client, replay tooling: add an offline comparator for finite, independently
   validated replay captures. Exact per-file SHA-256 identities and source/
   generation/sequence event IDs remain visible; comparison excludes capture IDs
