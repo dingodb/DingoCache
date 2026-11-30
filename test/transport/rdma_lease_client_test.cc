@@ -434,6 +434,7 @@ TEST_F(RdmaLeaseClient, PostWriteFailureDoesNotReplayScalarOrScatterGather) {
     ExpectStored(key, large);
     EXPECT_EQ(Counter(transport.MetricsText(), "dfkv_rdma_client_conns_opened_total"), 1);
     EXPECT_EQ(Counter(transport.MetricsText(), "dfkv_rdma_client_leaseput_ops_total"), 1);
+    EXPECT_EQ(Counter(transport.MetricsText(), "dfkv_rdma_client_v2_put_writes_total"), 1);
     EXPECT_EQ(Counter(transport.MetricsText(), "dfkv_rdma_client_stale_pool_retries_total"), 0);
     EXPECT_EQ(Counter(transport.MetricsText(),
                       "dfkv_rdma_client_remote_rail_failures_total"), 1);
