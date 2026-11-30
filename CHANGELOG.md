@@ -10,7 +10,9 @@
   relocation I/O while keeping only 0.2 points more hits; at 10 every
   throughput and p99 metric is within 2.2% of slab or better, with a hit rate
   of 76.4% against slab's 69.7%. Records protected by RETAIN are relocated
-  as before. Set `DFKV_LSE_RELOCATE_PCT=25` for the previous behavior.
+  whatever the budget, as before, but their bytes still count toward it, so
+  a RETAIN-heavy store evicts referenced unprotected records sooner. Set
+  `DFKV_LSE_RELOCATE_PCT=25` for the previous behavior.
 
 - Client, replay tooling: add an offline comparator for finite, independently
   validated replay captures. Exact per-file SHA-256 identities and source/
