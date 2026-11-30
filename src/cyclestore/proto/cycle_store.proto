@@ -60,11 +60,28 @@ message PathEvidence {
   NodeRef expected_tip = 4;
 }
 
+// An echoed server-issued reference, never client-side proof. If pages is
+// non-empty it is ignored and the complete evidence path is always validated.
+message EvidenceCapability {
+  uint32 schema_version = 1;
+  FamilyKey family = 2;
+  uint64 data_epoch = 3;
+  uint64 family_incarnation = 4;
+  uint64 root_generation = 5;
+  TtlClass root_locked_ttl = 6;
+  NodeRef expected_tip = 7;
+  bytes canonical_path_digest = 8;
+  bytes complete_page_evidence_digest = 9;
+  uint64 validated_apply_index = 10;
+  uint32 page_count = 11;
+}
+
 message LookupRequest {
   FamilyKey family = 1;
   string operation_id = 2;
   PathEvidence path = 3;
   TtlClass requested_ttl = 4;
+  EvidenceCapability evidence_capability = 5;
 }
 
 message LookupTokenPayload {
@@ -101,12 +118,15 @@ message LookupResponse {
   uint64 authoritative_now_ms = 4;
   bool shadow_only = 5;
   bool no_replication = 6;
+  EvidenceCapability evidence_capability = 7;
+  bool evidence_fallback_required = 8;
 }
 
 message CommitRequest {
   LookupToken token = 1;
   PathEvidence path = 2;
   uint64 prefill_completed_at_ms = 3;
+  EvidenceCapability evidence_capability = 4;
 }
 
 message CommitReceipt {
@@ -131,6 +151,8 @@ message CommitResponse {
   bool receipt_replayed = 3;
   bool shadow_only = 4;
   bool no_replication = 5;
+  EvidenceCapability evidence_capability = 6;
+  bool evidence_fallback_required = 7;
 }
 
 service CycleStore {
