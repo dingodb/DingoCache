@@ -1553,15 +1553,6 @@ uint64_t RdmaTransport::DeadlineIn(int timeout_ms) {
                         : 0;
 }
 
-int RdmaTransport::RemainingMs(const OpState* op, int cap_ms) {
-  if (!op || op->deadline_us == 0) return cap_ms;
-  const uint64_t now = rdma::RailPolicy::NowMicros();
-  const uint64_t left_us = op->deadline_us > now ? op->deadline_us - now : 0;
-  const int left_ms = static_cast<int>(std::min<uint64_t>(
-      (left_us + 999) / 1000, std::numeric_limits<int>::max()));
-  return cap_ms < 0 ? left_ms : std::min(cap_ms, left_ms);
-}
-
 RdmaTransport::ProbeResult RdmaTransport::ProbeV2(
     const std::string& node, bool* leased_put_supported, int connect_ms,
     int io_ms, bool* session_fd_supported, bool* read_depth_supported,
