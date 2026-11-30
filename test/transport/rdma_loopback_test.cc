@@ -12434,9 +12434,11 @@ TEST(RdmaRailAdmission, ARailsLatencyExcludesConnectionSetup) {
         RailCounter(text, "dfkv_rdma_client_rail_latency_ewma_us", dev));
   }
   // A relative bound, so a slow build (sanitizers) slows both alike: with
-  // setup counted the two differed some 70 times.
+  // setup counted the two differed some 70 times. Eight PUTs leave each
+  // rail a handful of samples, and one slow operation under TSan on
+  // Soft-RoCE has measured 20.6 times, so the bound sits between the two.
   const uint64_t low = std::max<uint64_t>(100, std::min(ewma[0], ewma[1]));
-  EXPECT_LT(std::max(ewma[0], ewma[1]), 20 * low)
+  EXPECT_LT(std::max(ewma[0], ewma[1]), 35 * low)
       << ewma[0] << " vs " << ewma[1] << " us";
 }
 
