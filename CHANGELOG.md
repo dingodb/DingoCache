@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.45.0 — 2026-12-01
+
 - Server, storage engine: the log engine's relocation budget
   (`DFKV_LSE_RELOCATE_PCT`, relocated bytes of referenced, unprotected records
   as a share of client bytes written) defaults to 10 instead of 25. Measured
