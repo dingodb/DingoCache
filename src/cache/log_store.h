@@ -87,8 +87,11 @@ class LogStore : public StoreEngine {
     // DFKV_LSE_PIN_WAIT_MS: how long the cleaner waits for a victim's pins.
     uint32_t pin_wait_ms = 5000;
     // DFKV_LSE_RELOCATE_PCT: relocated bytes of referenced, unprotected
-    // records as a share of client bytes written (§7.3).
-    uint32_t relocate_pct = 25;
+    // records as a share of client bytes written (§7.3). 10: on NVMe with
+    // 2.8 MB values under Zipf(0.9), 25 kept 0.2 points more hits but its
+    // relocation I/O raised foreground hit p99 9% and admission p99 6% over
+    // slab; at 10 both stay within 2%. Protected records relocate regardless.
+    uint32_t relocate_pct = 10;
     // The journal is compacted once it holds more than four times its live
     // entries and at least this many bytes (§4.5).
     uint64_t journal_compact_bytes = 64ull << 20;

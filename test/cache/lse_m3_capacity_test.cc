@@ -1462,7 +1462,6 @@ RecoveryOptions MakeRecoveryOptions(EngineKind kind, const fs::path& dir) {
     options.log.direct_writes = true;
     options.log.segment_bytes = kLogSegment;
     options.log.open_segments = 0;
-    options.log.relocate_pct = 25;
     options.log.sync_ms = 1000;
     options.log.cleaner = true;
     options.log.preopen = true;
@@ -2786,7 +2785,7 @@ QualityStore OpenQualityStore(EngineKind kind, const fs::path& dir) {
     options.direct_writes = true;
     options.segment_bytes = kLogSegment;
     options.open_segments = 0;
-    options.relocate_pct = 25;
+    // relocate_pct: the production default, which this test is to judge.
     options.sync_ms = 1000;
     options.cleaner = true;
     options.preopen = true;
