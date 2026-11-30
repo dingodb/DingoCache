@@ -4160,7 +4160,12 @@ void RunNearCapacityRecoveryEngine(EngineKind kind, const fs::path& root,
   ASSERT_TRUE(fs::create_directory(dir, ec) && !ec)
       << "cannot create fresh near-capacity recovery directory " << dir << ": "
       << ec.message();
-  const RecoveryOptions options = MakeRecoveryOptions(kind, dir);
+  RecoveryOptions options = MakeRecoveryOptions(kind, dir);
+  // Near-capacity churn needs slab's ordinary background reclaimer and table
+  // sync (as the quality test keeps them): with the explicit-sync sibling's
+  // reclaim_interval_ms=0 the watermark can never settle below high.
+  options.slab.reclaim_interval_ms = 50;
+  options.slab.table_sync_ms = 100;
   bool ok = false;
   RecoveryOpened initial = OpenRecoveryEngine(options, &ok);
   ASSERT_TRUE(ok) << initial.store->StartupError();
