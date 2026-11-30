@@ -219,7 +219,9 @@ jobs:
           gzip -9 "release/dfkv-${version}-runtime-image.tar"
           ! tar -tzf "release/$pkg.tar.gz" | grep -E '(__pycache__|\.py[co]$)'
           test -f "release/$pkg-debug.tar.gz"
-          tar -tzf "release/$pkg-debug.tar.gz" | grep -qx "$pkg/bin/dfkv_server.debug"
+          # grep reads the whole listing: -q would exit at the match and, under
+          # pipefail, tar's write error on the closed pipe would fail the job.
+          tar -tzf "release/$pkg-debug.tar.gz" | grep -x "$pkg/bin/dfkv_server.debug" >/dev/null
           (cd release && sha256sum *.tar.gz *.whl > SHA256SUMS)
 
       - name: Stage immutable release payload
