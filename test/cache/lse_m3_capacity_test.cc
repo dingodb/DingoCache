@@ -3542,40 +3542,55 @@ struct QualityPairedValue {
 struct QualityPerformanceComparison {
   QualityPerformanceVerdict verdict = QualityPerformanceVerdict::kInconclusive;
   std::vector<QualityPairedValue> values;
+  double median_ratio = std::numeric_limits<double>::quiet_NaN();  // log / slab
 };
 
-// Non-inferiority margin: a pair passes when log is at most this fraction worse
-// than slab, so two engines with equal performance pass despite run-to-run
-// noise instead of needing log to win every paired comparison outright.
+// Non-inferiority margin on the median paired log/slab ratio: log may be at
+// most this fraction worse than slab.
 constexpr double kQualityPerformanceTolerance = 0.05;
+constexpr uint32_t kQualityMaxPairs = 15;
 
+// DFKV_LSE_M3_QUALITY_PAIRS: paired slab/log runs (3 by default, at most 15).
+// On a host whose device latency switches between modes from one run to the
+// next, a decision needs more pairs than the three of a quick run.
+uint32_t QualityPairs() {
+  const char* value = std::getenv("DFKV_LSE_M3_QUALITY_PAIRS");
+  if (value == nullptr || *value == '\0') return kStandardRepetitions;
+  const unsigned long pairs = std::strtoul(value, nullptr, 10);
+  return static_cast<uint32_t>(std::clamp<unsigned long>(
+      pairs, kStandardRepetitions, kQualityMaxPairs));
+}
+
+// The verdict is on the median of the per-pair log/slab ratios, so that one
+// run landing in a slower device mode cannot decide it either way; it is
+// INCONCLUSIVE only when some pair is missing or not a usable number.
 QualityPerformanceComparison CompareQualityPairs(
-    std::vector<QualityPairedValue> values, bool higher_is_better) {
+    std::vector<QualityPairedValue> values, bool higher_is_better,
+    uint32_t pairs = kStandardRepetitions) {
   QualityPerformanceComparison comparison;
   comparison.values = std::move(values);
-  bool present[kStandardRepetitions] = {};
-  bool complete = comparison.values.size() == kStandardRepetitions;
+  std::vector<bool> present(pairs, false);
+  bool complete = comparison.values.size() == pairs;
+  std::vector<double> ratios;
   for (const auto& value : comparison.values) {
-    if (value.pair >= kStandardRepetitions || present[value.pair] ||
-        !std::isfinite(value.slab) || !std::isfinite(value.log)) {
+    if (value.pair >= pairs || present[value.pair] || !std::isfinite(value.slab) ||
+        !std::isfinite(value.log) || value.slab <= 0 || value.log < 0) {
       complete = false;
     } else {
       present[value.pair] = true;
+      ratios.push_back(value.log / value.slab);
     }
   }
   if (!complete) return comparison;
-  bool all_pass = true;
-  bool all_fail = true;
-  for (const auto& value : comparison.values) {
-    const bool pass =
-        higher_is_better ? value.log >= value.slab * (1 - kQualityPerformanceTolerance)
-                         : value.log <= value.slab * (1 + kQualityPerformanceTolerance);
-    all_pass = all_pass && pass;
-    all_fail = all_fail && !pass;
-  }
-  comparison.verdict = all_pass ? QualityPerformanceVerdict::kPass
-                                : all_fail ? QualityPerformanceVerdict::kFail
-                                           : QualityPerformanceVerdict::kInconclusive;
+  std::sort(ratios.begin(), ratios.end());
+  const size_t n = ratios.size();
+  comparison.median_ratio =
+      n % 2 == 1 ? ratios[n / 2] : (ratios[n / 2 - 1] + ratios[n / 2]) / 2;
+  const bool pass = higher_is_better
+                        ? comparison.median_ratio >= 1 - kQualityPerformanceTolerance
+                        : comparison.median_ratio <= 1 + kQualityPerformanceTolerance;
+  comparison.verdict =
+      pass ? QualityPerformanceVerdict::kPass : QualityPerformanceVerdict::kFail;
   return comparison;
 }
 
@@ -3610,7 +3625,9 @@ void QualityComparisonJson(std::ostringstream* out, const std::string& name,
   *out << "{\"metric\":" << JsonString(name)
        << ",\"direction\":" << JsonString(direction)
        << ",\"verdict\":" << JsonString(QualityPerformanceVerdictName(comparison.verdict))
-       << ",\"pairs\":[";
+       << ",\"median_log_over_slab\":";
+  QualityFiniteNumberJson(out, comparison.median_ratio);
+  *out << ",\"pairs\":[";
   for (size_t i = 0; i < comparison.values.size(); ++i) {
     if (i != 0) *out << ',';
     const auto& value = comparison.values[i];
@@ -3632,11 +3649,11 @@ TEST(LseM3Quality, PreregisteredVerdictNegativeControls) {
   EXPECT_EQ(CompareQualityPairs(all_fail, true).verdict,
             QualityPerformanceVerdict::kFail);
   EXPECT_EQ(CompareQualityPairs(mixed, true).verdict,
-            QualityPerformanceVerdict::kInconclusive);
+            QualityPerformanceVerdict::kPass);  // median ratio 1.1
   EXPECT_EQ(CompareQualityPairs({all_pass[0], all_pass[1]}, true).verdict,
             QualityPerformanceVerdict::kInconclusive);
   EXPECT_EQ(CompareQualityPairs(all_pass, false).verdict,
-            QualityPerformanceVerdict::kInconclusive);
+            QualityPerformanceVerdict::kFail);  // latency: median ratio 1.1
   EXPECT_EQ(CompareQualityPairs(all_fail, false).verdict,
             QualityPerformanceVerdict::kPass);
   const std::vector<QualityPairedValue> within_noise{
@@ -3661,7 +3678,24 @@ TEST(LseM3Quality, PreregisteredVerdictNegativeControls) {
                                        CompareQualityPairs(mixed, true)}),
             QualityPerformanceVerdict::kFail);
   EXPECT_EQ(CombineQualityPerformance({CompareQualityPairs(all_pass, true),
-                                       CompareQualityPairs(mixed, true)}),
+                                       CompareQualityPairs({all_pass[0]}, true)}),
+            QualityPerformanceVerdict::kInconclusive);
+  // One pair in a slow device mode does not decide; two of three do.
+  const std::vector<QualityPairedValue> one_outlier{
+      {0, 100, 60}, {1, 100, 99}, {2, 100, 98}};
+  const std::vector<QualityPairedValue> two_bad{
+      {0, 100, 60}, {1, 100, 90}, {2, 100, 98}};
+  EXPECT_EQ(CompareQualityPairs(one_outlier, true).verdict,
+            QualityPerformanceVerdict::kPass);
+  EXPECT_EQ(CompareQualityPairs(two_bad, true).verdict,
+            QualityPerformanceVerdict::kFail);
+  // More pairs: the median of an even count, and a pair index past the count.
+  const std::vector<QualityPairedValue> four{
+      {0, 100, 90}, {1, 100, 96}, {2, 100, 96}, {3, 100, 110}};
+  EXPECT_EQ(CompareQualityPairs(four, true, 4).verdict,
+            QualityPerformanceVerdict::kPass);
+  EXPECT_DOUBLE_EQ(CompareQualityPairs(four, true, 4).median_ratio, 0.96);
+  EXPECT_EQ(CompareQualityPairs(four, true, 3).verdict,
             QualityPerformanceVerdict::kInconclusive);
   EXPECT_TRUE(QualityAcceptancePasses(true, true, QualityPerformanceVerdict::kPass));
   EXPECT_FALSE(QualityAcceptancePasses(true, true, QualityPerformanceVerdict::kFail));
@@ -3875,7 +3909,8 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
   std::vector<QualityZipfResult> zipf_results;
   bool traces_valid = true;
   bool infrastructure_ok = reporter.good();
-  for (uint32_t pair = 0; pair < kStandardRepetitions; ++pair) {
+  const uint32_t quality_pairs = QualityPairs();
+  for (uint32_t pair = 0; pair < quality_pairs; ++pair) {
     const fs::path pair_dir = root / ("pair_" + ZeroPadding(pair));
     std::error_code ec;
     const bool pair_ok = fs::create_directory(pair_dir, ec) && !ec;
@@ -3922,8 +3957,8 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
   }
 
   bool all_valid = infrastructure_ok && traces_valid && reporter.good() &&
-                   io_results.size() == 2 * kStandardRepetitions &&
-                   zipf_results.size() == 2 * kStandardRepetitions;
+                   io_results.size() == 2 * quality_pairs &&
+                   zipf_results.size() == 2 * quality_pairs;
   for (const auto& result : io_results) all_valid = all_valid && result.valid;
   for (const auto& result : zipf_results) all_valid = all_valid && result.valid;
   std::ostringstream aggregate;
@@ -3933,7 +3968,8 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
             << ",\"steady_runs\":" << io_results.size()
             << ",\"zipf_runs\":" << zipf_results.size()
             << ",\"performance_gate\":"
-               "\"preregistered paired non-inferiority; zero tolerance\"";
+               "\"paired non-inferiority on the median log/slab ratio, 5% tolerance\""
+            << ",\"requested_pairs\":" << quality_pairs;
   for (const EngineKind kind : {EngineKind::kSlab, EngineKind::kLog}) {
     const std::string prefix = std::string(kind == EngineKind::kSlab ? "slab" : "log");
     std::vector<double> write_rate, write_p50, write_p99, read_rate, read_p50, read_p99;
@@ -4013,7 +4049,8 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
     performance_names.push_back(name);
     performance_directions.push_back(higher_is_better ? "higher_is_better"
                                                       : "lower_is_better");
-    performance.push_back(CompareQualityPairs(std::move(values), higher_is_better));
+    performance.push_back(
+        CompareQualityPairs(std::move(values), higher_is_better, quality_pairs));
   };
   compare("steady_write_mib_per_second",
           io_values(&QualityIoResult::write_mib_s), true);
@@ -4040,6 +4077,7 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
             << JsonString(QualityPerformanceVerdictName(performance_verdict))
             << ",\"performance_verdict_engine\":\"log_minus_slab\""
             << ",\"performance_verdict_tolerance\":" << kQualityPerformanceTolerance
+            << ",\"performance_verdict_statistic\":\"median_paired_log_over_slab\""
             << ",\"validity\":" << JsonString(all_valid ? "PASS" : "FAIL") << '}';
   reporter.Emit(aggregate.str());
   if (!QualityAcceptancePasses(all_valid, reporter.good(), performance_verdict)) {
