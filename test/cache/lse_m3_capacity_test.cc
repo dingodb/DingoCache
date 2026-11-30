@@ -1036,6 +1036,7 @@ RunRecord RunOne(EngineKind kind, uint32_t pair, uint32_t order,
     options.direct_writes = true;
     options.segment_bytes = kLogSegment;
     options.open_segments = 0;
+    // Pinned: the 2,873,098 B effective-capacity acceptance was measured at 25.
     options.relocate_pct = 25;
     options.sync_ms = 1000;
     options.cleaner = true;
@@ -1462,6 +1463,7 @@ RecoveryOptions MakeRecoveryOptions(EngineKind kind, const fs::path& dir) {
     options.log.direct_writes = true;
     options.log.segment_bytes = kLogSegment;
     options.log.open_segments = 0;
+    options.log.relocate_pct = 25;
     options.log.sync_ms = 1000;
     options.log.cleaner = true;
     options.log.preopen = true;
@@ -2946,6 +2948,8 @@ void QualityLogStatsJson(std::ostringstream* out, const char* name,
        << ",\"preopen_wait_us\":" << b.preopen_wait_us - a.preopen_wait_us
        << ",\"preopened_taken\":" << b.preopened_taken - a.preopened_taken
        << ",\"records_relocated\":" << b.records_relocated - a.records_relocated
+       << ",\"relocated_bytes\":" << b.relocated_bytes - a.relocated_bytes
+       << ",\"budget_exhausted\":" << b.budget_exhausted - a.budget_exhausted
        << ",\"records_evicted\":" << b.records_evicted - a.records_evicted
        << ",\"journal_compactions\":" << b.journal_compactions - a.journal_compactions
        << ",\"shadows_end\":" << b.shadows << '}';
@@ -3552,12 +3556,18 @@ constexpr uint32_t kQualityMaxPairs = 15;
 // DFKV_LSE_M3_QUALITY_PAIRS: paired slab/log runs (3 by default, at most 15).
 // On a host whose device latency switches between modes from one run to the
 // next, a decision needs more pairs than the three of a quick run.
+// 0 = not an integer in [3, 15]. Three pairs are a smoke run; an acceptance
+// verdict on a noisy host wants nine.
 uint32_t QualityPairs() {
   const char* value = std::getenv("DFKV_LSE_M3_QUALITY_PAIRS");
   if (value == nullptr || *value == '\0') return kStandardRepetitions;
-  const unsigned long pairs = std::strtoul(value, nullptr, 10);
-  return static_cast<uint32_t>(std::clamp<unsigned long>(
-      pairs, kStandardRepetitions, kQualityMaxPairs));
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long pairs = std::strtoul(value, &end, 10);
+  if (errno != 0 || end == value || *end != '\0' || value[0] == '-' ||
+      pairs < kStandardRepetitions || pairs > kQualityMaxPairs)
+    return 0;
+  return static_cast<uint32_t>(pairs);
 }
 
 // The verdict is on the median of the per-pair log/slab ratios, so that one
@@ -3580,7 +3590,7 @@ QualityPerformanceComparison CompareQualityPairs(
       ratios.push_back(value.log / value.slab);
     }
   }
-  if (!complete) return comparison;
+  if (!complete || ratios.empty()) return comparison;
   std::sort(ratios.begin(), ratios.end());
   const size_t n = ratios.size();
   comparison.median_ratio =
@@ -3695,6 +3705,16 @@ TEST(LseM3Quality, PreregisteredVerdictNegativeControls) {
             QualityPerformanceVerdict::kPass);
   EXPECT_DOUBLE_EQ(CompareQualityPairs(four, true, 4).median_ratio, 0.96);
   EXPECT_EQ(CompareQualityPairs(four, true, 3).verdict,
+            QualityPerformanceVerdict::kInconclusive);
+  const std::vector<QualityPairedValue> duplicate{
+      {0, 100, 100}, {0, 100, 100}, {2, 100, 100}};
+  EXPECT_EQ(CompareQualityPairs(duplicate, true).verdict,
+            QualityPerformanceVerdict::kInconclusive);
+  const std::vector<QualityPairedValue> zero_slab{
+      {0, 0, 100}, {1, 100, 100}, {2, 100, 100}};
+  EXPECT_EQ(CompareQualityPairs(zero_slab, true).verdict,
+            QualityPerformanceVerdict::kInconclusive);
+  EXPECT_EQ(CompareQualityPairs({}, true, 0).verdict,
             QualityPerformanceVerdict::kInconclusive);
   EXPECT_TRUE(QualityAcceptancePasses(true, true, QualityPerformanceVerdict::kPass));
   EXPECT_FALSE(QualityAcceptancePasses(true, true, QualityPerformanceVerdict::kFail));
@@ -3844,6 +3864,7 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
                 << ",\"slab_granularity_bytes\":" << kSlabGranularity
                 << ",\"slab_warm_restart\":\"ordinary_default_kOff\""
                 << ",\"slab_table_sync_ms\":100,\"slab_reclaim_interval_ms\":50"
+                << ",\"log_relocate_pct\":" << LogStore::Options().relocate_pct
                 << ",\"steady_writers\":" << kWriters
                 << ",\"cold_fill_calls\":" << kQualityObjectsPerCapacity
                 << ",\"steady_calls_per_engine_pair\":"
@@ -3909,6 +3930,8 @@ TEST(LseM3Quality, SteadyIoAndZipfEviction) {
   bool traces_valid = true;
   bool infrastructure_ok = reporter.good();
   const uint32_t quality_pairs = QualityPairs();
+  ASSERT_NE(quality_pairs, 0u)
+      << "DFKV_LSE_M3_QUALITY_PAIRS must be an integer in [3, 15]";
   for (uint32_t pair = 0; pair < quality_pairs; ++pair) {
     const fs::path pair_dir = root / ("pair_" + ZeroPadding(pair));
     std::error_code ec;
@@ -4238,6 +4261,7 @@ void RunNearCapacityRecoveryEngine(EngineKind kind, const fs::path& root,
   // reclaim_interval_ms=0 the watermark can never settle below high.
   options.slab.reclaim_interval_ms = 50;
   options.slab.table_sync_ms = 100;
+  options.log.relocate_pct = LogStore::Options().relocate_pct;  // production
   bool ok = false;
   RecoveryOpened initial = OpenRecoveryEngine(options, &ok);
   ASSERT_TRUE(ok) << initial.store->StartupError();
