@@ -210,7 +210,9 @@ class RdmaLeaseClient : public testing::Test {
                size_t* value_len) {
           return store_->ProcessRequestForKey(op, key, off, len, payload,
                                               payload_len, out, value_len);
-        }, kMaxMsg);
+        }, kMaxMsg,
+        std::getenv("DFKV_TEST_RDMA_DEV")
+            ? std::getenv("DFKV_TEST_RDMA_DEV") : "");
     server_->set_cache_direct_handler(
         [this](const BlockKey& key, char* data, size_t len, size_t capacity,
                std::chrono::steady_clock::time_point batch_arrival) {
@@ -246,7 +248,7 @@ class RdmaLeaseClient : public testing::Test {
     return {key, {{value.data(), half}, {nullptr, 0},
                   {value.data() + half, value.size() - half}}};
   }
-  ScopedEnv device_{"DFKV_RDMA_DEV", nullptr};
+  ScopedEnv device_{"DFKV_RDMA_DEV", std::getenv("DFKV_TEST_RDMA_DEV")};
   ScopedEnv tiers_{"DFKV_RDMA_RAIL_TIERS", nullptr};
   ScopedEnv ram_{"DFKV_RAM_TIER", "0"};
   ScopedEnv local_fault_{"DFKV_RDMA_TEST_COMPLETION_FAULT", nullptr};
@@ -436,6 +438,37 @@ TEST_F(RdmaLeaseClient, PostWriteFailureDoesNotReplayScalarOrScatterGather) {
     EXPECT_EQ(Counter(transport.MetricsText(),
                       "dfkv_rdma_client_remote_rail_failures_total"), 1);
   }
+}
+
+TEST_F(RdmaLeaseClient, PostWriteFailurePreservesFirstScatterGatherResultWithoutReplay) {
+  RdmaTransport transport(kMaxMsg);
+  PeerTopology topology;
+  topology.peer_addr = addr_;
+  topology.peer_id = "post-write-pair-peer";
+  topology.generation = 1;
+  transport.OnPeerTopology(topology);
+  ScopedEnv fault("DFKV_RDMA_TEST_ENDPOINT_COMPLETION_FAULT", "1:1:4");
+
+  const BlockKey first_key{9, 3};
+  const BlockKey second_key{9, 4};
+  const std::string first(kLarge, 'a');
+  const std::string second(kLarge, 'b');
+  const auto results = transport.CacheFromMulti(
+      addr_, {Segments(first_key, first), Segments(second_key, second)});
+
+  ASSERT_EQ(results.size(), 2u);
+  EXPECT_EQ(results[0], Status::kOk);
+  EXPECT_EQ(results[1], Status::kIOError);
+  // Both real PUTs completed before the fault was surfaced. The first result
+  // must survive the second ambiguous response without either being replayed.
+  ExpectStored(first_key, first);
+  ExpectStored(second_key, second);
+  const std::string metrics = transport.MetricsText();
+  EXPECT_EQ(Counter(metrics, "dfkv_rdma_client_conns_opened_total"), 1);
+  EXPECT_EQ(Counter(metrics, "dfkv_rdma_client_leaseput_ops_total"), 2);
+  EXPECT_EQ(Counter(metrics, "dfkv_rdma_client_v2_put_writes_total"), 2);
+  EXPECT_EQ(Counter(metrics, "dfkv_rdma_client_stale_pool_retries_total"), 0);
+  EXPECT_EQ(Counter(metrics, "dfkv_rdma_client_remote_rail_failures_total"), 1);
 }
 
 TEST_F(RdmaLeaseClient, LeasePrepareFailuresKeepRetrySafetyAndAttribution) {
