@@ -308,6 +308,8 @@ StoreStatus CycleStateMachine::Recover() {
   if (!status.ok()) return status;
   families_.clear();
   operations_.clear();
+  capabilities_.clear();
+  capability_keys_by_tip_.clear();
   operation_counts_by_family_.clear();
   gc_cursor_.clear();
   recovery_required_ = false;
@@ -475,6 +477,26 @@ StoreStatus CycleStateMachine::Recover() {
     ++operation_counts_by_family_[FamilyMapKey(key.family)];
   }
   records.clear();
+  status = store_->ScanRecords(RecordKind::kEvidenceCapability, &records);
+  if (!status.ok()) return status;
+  for (const auto& stored : records) {
+    EvidenceCapabilityKey key;
+    EvidenceCapabilityRecord capability;
+    std::string error;
+    if (!DecodeEvidenceCapabilityKey(stored.key, &key, &error) ||
+        !DecodeEvidenceCapability(stored.value, &capability, &error))
+      return StoreStatus{StoreError::kCorruption, error};
+    if (EncodeFamilyKey(key.family) != EncodeFamilyKey(capability.family) ||
+        key.canonical_path_digest != capability.canonical_path_digest)
+      return StoreStatus{StoreError::kCorruption, "capability key and value identities diverge"};
+    // A snapshot/log tail that cannot prove this validation point must not make
+    // the capability usable. It remains harmless durable audit data and every
+    // short request falls back to complete evidence.
+    if (capability.validated_apply_index <= meta_.last_applied_index)
+      TrackCapability(capability);
+  }
+
+  records.clear();
   status = store_->ScanRecords(RecordKind::kExpiryIndex, &records);
   if (!status.ok()) return status;
   expiry_keys_by_family_.clear();
@@ -501,6 +523,12 @@ CycleStateMachine::FamilyState* CycleStateMachine::FindFamily(const FamilyKey& f
 const CycleStateMachine::FamilyState* CycleStateMachine::FindFamily(const FamilyKey& family) const {
   const auto iterator = families_.find(FamilyMapKey(family));
   return iterator == families_.end() ? nullptr : &iterator->second;
+}
+bool CycleStateMachine::HasOperationCapabilityEncoding(
+    const OperationRecord& operation, const Bytes& capability_encoding) {
+  return !capability_encoding.empty() &&
+      (operation.issued_capability_encoding == capability_encoding ||
+       operation.final_capability_encoding == capability_encoding);
 }
 std::map<std::string, CycleStateMachine::FamilyState>::iterator
 CycleStateMachine::RequireFamily(const FamilyKey& family) {
@@ -569,6 +597,124 @@ bool CycleStateMachine::ValidateEvidence(const FamilyKey& family,
   *path_digest = *canonical;
   *evidence_digest = *complete;
   return true;
+}
+
+bool CycleStateMachine::ResolveEvidence(
+    const FamilyKey& family_key,
+    const std::optional<EvidenceCapabilityRecord>& capability,
+    std::int64_t authoritative_now_ms, PathEvidenceRecord* path,
+    Digest* path_digest, Digest* evidence_digest, bool* reused,
+    LookupResult* failure) {
+  *reused = false;
+  // A complete request always takes the legacy validation path, even if a
+  // client also echoes a stale capability. This is the explicit wire fallback.
+  if (!capability.has_value() || !path->pages.empty())
+    return ValidateEvidence(family_key, *path, path_digest, evidence_digest, failure);
+
+  auto fallback = [&](const char* reason) {
+    failure->result = FsmResult::kInvalidEvidence;
+    failure->evidence_fallback_required = true;
+    const std::string prior = std::move(failure->detail);
+    failure->detail = std::string("evidence capability rejected (") + reason + ")" +
+        (prior.empty() ? "" : "; " + prior) + "; retry with complete page evidence";
+    return false;
+  };
+  if (capability->schema_version != 1 ||
+      EncodeFamilyKey(capability->family) != EncodeFamilyKey(family_key))
+    return fallback("schema_or_family");
+  const Bytes capability_key = EncodeEvidenceCapabilityKey(
+      EvidenceCapabilityKey{family_key, capability->canonical_path_digest});
+  const auto known = capabilities_.find(capability_key);
+  if (known == capabilities_.end()) return fallback("missing_persisted_key");
+  if (capability->validated_apply_index == 0 ||
+      capability->validated_apply_index > meta_.last_applied_index)
+    return fallback("unrecovered_validation_point");
+  if (!SameEvidenceCapability(known->second, *capability)) {
+    failure->detail = "capability_value_mismatch request_validated=" +
+        std::to_string(capability->validated_apply_index) +
+        " persisted_validated=" +
+        std::to_string(known->second.validated_apply_index) +
+        " request_tip=" + HexDigest(Sha256(capability->expected_tip.page_hash)) +
+        " request_generation=" + std::to_string(capability->root_generation) +
+        " persisted_generation=" + std::to_string(known->second.root_generation);
+    return fallback("changed_persisted_value");
+  }
+
+  const FamilyState* family = FindFamily(family_key);
+  if (family == nullptr || family->fence.data_epoch != meta_.data_epoch ||
+      family->fence.data_epoch != capability->data_epoch ||
+      family->fence.family_incarnation != capability->family_incarnation ||
+      family->fence.current_root_generation != capability->root_generation ||
+      family->fence.current_root_locked_ttl != capability->root_locked_ttl)
+    return fallback("fence_epoch_generation_or_ttl");
+  const NodeState* tip = FindNode(*family, capability->expected_tip.node_id);
+  if (tip == nullptr || tip->incarnation != capability->expected_tip.node_incarnation ||
+      tip->page_hash != capability->expected_tip.page_hash ||
+      tip->depth != capability->expected_tip.depth ||
+      tip->depth + 1 != capability->page_count ||
+      (capability->expected_tip.page_hash != family_key.family_root_hash &&
+       capability->page_count == 1))
+    return fallback("tip_identity_or_depth");
+  const Cover cover = family->index.PointQuery(tip->online_id);
+  if (!cover.alive(authoritative_now_ms) || cover.root_generation != capability->root_generation)
+    return fallback("expired_or_old_coverage");
+
+  path->pages.clear();
+  path->pages.reserve(capability->page_count);
+  const NodeState* current = tip;
+  while (current != nullptr) {
+    if (current->depth >= capability->page_count)
+      return fallback("depth_overflow");
+    path->pages.push_back(PageEvidenceRecord{current->page_hash, current->depth, {}});
+    if (current->depth == 0) break;
+    const NodeState* parent = FindNode(*family, current->parent_id);
+    if (parent == nullptr || parent->depth + 1 != current->depth)
+      return fallback("missing_or_invalid_parent");
+    current = parent;
+  }
+  if (current == nullptr || current->depth != 0 ||
+      current->page_hash != family_key.family_root_hash ||
+      path->pages.size() != capability->page_count)
+    return fallback("root_lineage");
+  std::reverse(path->pages.begin(), path->pages.end());
+  path->has_expected_tip = true;
+  path->expected_tip = capability->expected_tip;
+  *path_digest = capability->canonical_path_digest;
+  *evidence_digest = capability->complete_page_evidence_digest;
+  *reused = true;
+  return true;
+}
+
+void CycleStateMachine::TrackCapability(const EvidenceCapabilityRecord& capability) {
+  const Bytes key = EncodeEvidenceCapabilityKey(
+      EvidenceCapabilityKey{capability.family, capability.canonical_path_digest});
+  const auto previous = capabilities_.find(key);
+  if (previous != capabilities_.end()) {
+    const Bytes previous_tip = EncodeNodeRecordKey(
+        NodeRecordKey{previous->second.family, previous->second.expected_tip.node_id});
+    auto tips = capability_keys_by_tip_.find(previous_tip);
+    if (tips != capability_keys_by_tip_.end()) {
+      tips->second.erase(key);
+      if (tips->second.empty()) capability_keys_by_tip_.erase(tips);
+    }
+  }
+  capabilities_[key] = capability;
+  capability_keys_by_tip_[EncodeNodeRecordKey(
+      NodeRecordKey{capability.family, capability.expected_tip.node_id})].insert(key);
+}
+
+void CycleStateMachine::EraseCapabilitiesForTip(
+    const FamilyKey& family, const Id128& tip,
+    std::vector<RecordMutation>* mutations, bool update_memory) {
+  const Bytes tip_key = EncodeNodeRecordKey(NodeRecordKey{family, tip});
+  const auto indexed = capability_keys_by_tip_.find(tip_key);
+  if (indexed == capability_keys_by_tip_.end()) return;
+  for (const Bytes& key : indexed->second) {
+    if (mutations != nullptr)
+      mutations->push_back({RecordKind::kEvidenceCapability, key, true, {}});
+    if (update_memory) capabilities_.erase(key);
+  }
+  if (update_memory) capability_keys_by_tip_.erase(indexed);
 }
 
 NodeId CycleStateMachine::FindOnlineNode(const FamilyState& family, const Bytes& page_hash) const {
@@ -664,7 +810,7 @@ StoreStatus CycleStateMachine::Persist(JournalEntry entry) {
   return status;
 }
 
-LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
+LookupResult CycleStateMachine::IssueLookup(LookupCommand command) {
   LookupResult result;
   if (recovery_required_) {
     result.result = FsmResult::kUnavailable;
@@ -700,8 +846,11 @@ LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
   }
 
   Digest path_digest{}, evidence_digest{};
+  bool evidence_reused = false;
   if (command.operation_id.empty() ||
-      !ValidateEvidence(command.family, command.path, &path_digest, &evidence_digest, &result)) {
+      !ResolveEvidence(command.family, command.evidence_capability, command.issued_at_ms,
+                       &command.path, &path_digest, &evidence_digest, &evidence_reused,
+                       &result)) {
     if (command.operation_id.empty()) result.result = FsmResult::kInvalidEvidence;
     return result;
   }
@@ -790,8 +939,9 @@ LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
     token.anchor = RootRef(command.family, fence);
   }
 
-  const auto lookup_digest = ComputeLookupInputDigest(command.family, command.operation_id,
-                                                       command.path, command.requested_ttl);
+  const auto lookup_digest = ComputeLookupInputDigest(
+      command.family, command.operation_id, path_digest, evidence_digest,
+      command.requested_ttl);
   if (!lookup_digest) {
     result.result = FsmResult::kInvalidEvidence;
     result.detail = "lookup input encoding failed";
@@ -824,6 +974,25 @@ LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
     result.detail = "lookup token encoding failed";
     return result;
   }
+  std::optional<EvidenceCapabilityRecord> issued_capability;
+  if (evidence_reused) {
+    issued_capability = command.evidence_capability;
+  } else if (token.has_expected_tip) {
+    EvidenceCapabilityRecord capability;
+    capability.family = command.family;
+    capability.data_epoch = token.data_epoch;
+    capability.family_incarnation = token.family_incarnation;
+    capability.root_generation = fence.current_root_generation;
+    capability.root_locked_ttl = fence.current_root_locked_ttl;
+    capability.expected_tip = token.expected_tip;
+    capability.canonical_path_digest = path_digest;
+    capability.complete_page_evidence_digest = evidence_digest;
+    capability.validated_apply_index = command.apply_index;
+    capability.page_count = static_cast<std::uint32_t>(command.path.pages.size());
+    issued_capability = std::move(capability);
+  }
+  if (issued_capability.has_value())
+    operation.issued_capability_encoding = EncodeEvidenceCapability(*issued_capability);
   JournalEntry entry;
   entry.apply_index = command.apply_index;
   entry.term = command.term;
@@ -833,6 +1002,12 @@ LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
   entry.mutations.push_back({RecordKind::kOperation,
                              EncodeOperationRecordKey(OperationRecordKey{command.family, command.operation_id}),
                              false, EncodeOperationRecord(operation)});
+  if (issued_capability.has_value() && !evidence_reused) {
+    entry.mutations.push_back({RecordKind::kEvidenceCapability,
+        EncodeEvidenceCapabilityKey(EvidenceCapabilityKey{
+            command.family, issued_capability->canonical_path_digest}), false,
+        EncodeEvidenceCapability(*issued_capability)});
+  }
   ExpiryIndexKey expiry_key;
   expiry_key.gc_at_ms = prune_barrier;
   expiry_key.type = ExpiryType::kOperation;
@@ -859,14 +1034,16 @@ LookupResult CycleStateMachine::IssueLookup(const LookupCommand& command) {
   operations_[OperationMapKey(command.family, command.operation_id)] =
       OperationStateValue{command.family, operation, token};
   ++operation_counts_by_family_[FamilyMapKey(command.family)];
+  if (issued_capability.has_value()) TrackCapability(*issued_capability);
   result.result = FsmResult::kOk;
   result.has_token = true;
   result.token = token;
   result.alive_depth = token.alive_depth;
+  result.evidence_capability = std::move(issued_capability);
   return result;
 }
 
-LookupResult CycleStateMachine::ReadLookup(const LookupCommand& command) {
+LookupResult CycleStateMachine::ReadLookup(LookupCommand command) {
   LookupResult result;
   if (recovery_required_) {
     result.result = FsmResult::kUnavailable;
@@ -902,9 +1079,77 @@ LookupResult CycleStateMachine::ReadLookup(const LookupCommand& command) {
     result.detail = "read barrier is behind token issuance";
     return result;
   }
-  const auto input = ComputeLookupInputDigest(command.family, command.operation_id,
-                                               command.path, command.requested_ttl);
-  if (!input || existing->second.record.lookup_input_digest != *input) {
+  Digest path_digest{}, evidence_digest{};
+  bool evidence_reused = false;
+  bool capability_history_required = false;
+  bool operation_bound_capability = false;
+  if (command.evidence_capability.has_value() && command.path.pages.empty() &&
+      existing->second.record.canonical_lookup_token_payload ==
+          EncodeLookupToken(existing->second.token)) {
+    capability_history_required = true;
+    const EvidenceCapabilityRecord& capability = *command.evidence_capability;
+    operation_bound_capability = HasOperationCapabilityEncoding(
+        existing->second.record, EncodeEvidenceCapability(capability));
+    const LookupToken& token = existing->second.token;
+    const NodeRefRecord& tip = token.expected_tip;
+    const bool matches_token =
+        capability.schema_version == 1 &&
+        EncodeFamilyKey(capability.family) == EncodeFamilyKey(token.family) &&
+        capability.data_epoch == token.data_epoch &&
+        capability.family_incarnation == token.family_incarnation &&
+        capability.root_generation == token.read_root_generation &&
+        capability.root_locked_ttl == token.read_root_locked_ttl &&
+        capability.validated_apply_index != 0 &&
+        capability.validated_apply_index <= token.read_apply_index &&
+        token.has_expected_tip && capability.expected_tip.node_id == tip.node_id &&
+        capability.expected_tip.node_incarnation == tip.node_incarnation &&
+        capability.expected_tip.page_hash == tip.page_hash &&
+        capability.expected_tip.depth == tip.depth &&
+        capability.page_count == tip.depth + 1 &&
+        (tip.depth != 0 || tip.page_hash == token.family.family_root_hash) &&
+        capability.canonical_path_digest == token.canonical_path_digest &&
+        capability.complete_page_evidence_digest == token.complete_page_evidence_digest;
+    const auto replay_digest = matches_token ? ComputeLookupInputDigest(
+        command.family, command.operation_id, capability.canonical_path_digest,
+        capability.complete_page_evidence_digest, command.requested_ttl) : std::nullopt;
+    // Read replay is authorized by this operation's exact persisted
+    // capability history, not its mutable latest-value capability slot.
+    if (replay_digest && *replay_digest == existing->second.record.lookup_input_digest &&
+        existing->second.record.requested_ttl == command.requested_ttl &&
+        operation_bound_capability) {
+      path_digest = capability.canonical_path_digest;
+      evidence_digest = capability.complete_page_evidence_digest;
+      evidence_reused = true;
+    }
+  }
+  if (!evidence_reused &&
+      !ResolveEvidence(command.family, command.evidence_capability, command.issued_at_ms,
+                       &command.path, &path_digest, &evidence_digest, &evidence_reused,
+                       &result))
+    return result;
+  const auto input = ComputeLookupInputDigest(
+      command.family, command.operation_id, path_digest, evidence_digest,
+      command.requested_ttl);
+  bool same_input = input && existing->second.record.lookup_input_digest == *input;
+  if (!same_input && !evidence_reused) {
+    const auto legacy = ComputeLookupInputDigest(command.family, command.operation_id,
+                                                  command.path, command.requested_ttl);
+    same_input = legacy && existing->second.record.lookup_input_digest == *legacy;
+  }
+  const bool same_token_evidence =
+      existing->second.token.canonical_path_digest == path_digest &&
+      existing->second.token.complete_page_evidence_digest == evidence_digest &&
+      existing->second.record.requested_ttl == command.requested_ttl;
+  if (capability_history_required && evidence_reused && same_token_evidence &&
+      !operation_bound_capability) {
+    result.result = FsmResult::kInvalidEvidence;
+    result.evidence_fallback_required = true;
+    result.has_token = false;
+    result.detail = "evidence capability rejected (operation_capability_origin); "
+                    "retry with complete page evidence";
+    return result;
+  }
+  if ((!same_input && !(evidence_reused && same_token_evidence)) || !same_token_evidence) {
     result.result = FsmResult::kOperationIdConflict;
     result.detail = "lookup retry has different input";
     return result;
@@ -913,6 +1158,7 @@ LookupResult CycleStateMachine::ReadLookup(const LookupCommand& command) {
   result.has_token = true;
   result.token = existing->second.token;
   result.alive_depth = result.token.alive_depth;
+  if (evidence_reused) result.evidence_capability = command.evidence_capability;
   return result;
 }
 

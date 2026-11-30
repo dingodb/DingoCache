@@ -259,6 +259,7 @@ FsmResult CycleStateMachine::Collect(const GcCommand& command) {
         entry.mutations.push_back({RecordKind::kNodeUniqueIndex,
             EncodeNodeUniqueKey(NodeUniqueKey{key.family, state.page_hash}), true, {}});
         drop_index(stored.key);
+        EraseCapabilitiesForTip(key.family, state.id, &entry.mutations, false);
         pruned_nodes.emplace(state.id, key.family);
         pruned_children[state.parent_id].first = key.family;
         ++pruned_children[state.parent_id].second;
@@ -341,6 +342,7 @@ FsmResult CycleStateMachine::Collect(const GcCommand& command) {
               EncodeNodeRecordKey(NodeRecordKey{key.family, root_node.second.id}), true, {}});
           entry.mutations.push_back({RecordKind::kNodeUniqueIndex,
               EncodeNodeUniqueKey(NodeUniqueKey{key.family, root_node.second.page_hash}), true, {}});
+          EraseCapabilitiesForTip(key.family, root_node.second.id, &entry.mutations, false);
         }
         drop_index(stored.key);
         fence_dropped = true;
@@ -429,6 +431,7 @@ FsmResult CycleStateMachine::Collect(const GcCommand& command) {
         recovery_required_ = true;
         return FsmResult::kUnavailable;
       }
+      EraseCapabilitiesForTip(family->key, id, nullptr, true);
       family->live_nodes.erase(hash);
       family->hash_by_id.erase(id);
       family->online_by_id.erase(id);
@@ -477,6 +480,8 @@ FsmResult CycleStateMachine::Collect(const GcCommand& command) {
     operations_.at(ExpiryOperationKey(operation_key)).record = retired;
   }
   if (fence_dropped) {
+    EraseCapabilitiesForTip(target->key, RootRef(target->key, target->fence).node_id,
+                            nullptr, true);
     target->live_nodes.clear();
     target->hash_by_id.clear();
     target->online_by_id.clear();

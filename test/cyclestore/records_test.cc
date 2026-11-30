@@ -284,6 +284,31 @@ void TestAllRecordRoundTrips() {
   expiry.expected_gc_at_ms = -1;
   expiry.object_apply_index = 13;
   ExpectRoundTrip(expiry, EncodeExpiryIndex, DecodeExpiryIndex);
+
+  EvidenceCapabilityRecord capability;
+  capability.family = SampleFamily();
+  capability.data_epoch = 11;
+  capability.family_incarnation = 2;
+  capability.root_generation = 3;
+  capability.root_locked_ttl = TtlClass::k1h;
+  capability.expected_tip.node_id = PatternId(20);
+  capability.expected_tip.node_incarnation = PatternId(21);
+  capability.expected_tip.page_hash = {0xaa, 0xbb};
+  capability.expected_tip.depth = 1;
+  capability.canonical_path_digest = PatternDigest(22);
+  capability.complete_page_evidence_digest = PatternDigest(23);
+  capability.validated_apply_index = 13;
+  capability.page_count = 2;
+  const Bytes capability_key = EncodeEvidenceCapabilityKey(
+      EvidenceCapabilityKey{capability.family, capability.canonical_path_digest});
+  EvidenceCapabilityKey decoded_capability_key;
+  std::string capability_error;
+  REQUIRE(DecodeEvidenceCapabilityKey(capability_key, &decoded_capability_key,
+                                      &capability_error));
+  CHECK(EncodeFamilyKey(decoded_capability_key.family) ==
+        EncodeFamilyKey(capability.family));
+  CHECK(decoded_capability_key.canonical_path_digest == capability.canonical_path_digest);
+  ExpectRoundTrip(capability, EncodeEvidenceCapability, DecodeEvidenceCapability);
 }
 
 void TestMalformedAndVersionedDecoding() {
@@ -399,8 +424,32 @@ void TestIndependentValueGoldenRecords() {
       "800000000000000d"            // final_state_at
       "800000000000000e"            // receipt_gc_at
       "0000000000000005"            // token_apply_index
-      "01";                         // token_expired
-  CHECK(EncodeOperationRecord(operation) == BytesFromHex(operation_golden));
+      "01"                          // token_expired
+      "00"                          // legacy commit input digest semantics
+      "0000000000000000";           // empty issued and final capability history
+  const Bytes encoded_operation = EncodeOperationRecord(operation);
+  CHECK(encoded_operation == BytesFromHex(operation_golden));
+  Bytes legacy_operation = encoded_operation;
+  legacy_operation.resize(legacy_operation.size() - 9);
+  OperationRecord decoded_legacy;
+  std::string legacy_error;
+  REQUIRE(DecodeOperationRecord(legacy_operation, &decoded_legacy, &legacy_error));
+  CHECK(!decoded_legacy.commit_input_semantic_v2);
+  CHECK(decoded_legacy.issued_capability_encoding.empty());
+  CHECK(decoded_legacy.final_capability_encoding.empty());
+  operation.commit_input_semantic_v2 = true;
+  EvidenceCapabilityRecord capability;
+  capability.schema_version = 1;
+  capability.validated_apply_index = 15;
+  capability.expected_tip.depth = 0;
+  capability.page_count = 1;
+  operation.final_capability_encoding = EncodeEvidenceCapability(capability);
+  OperationRecord decoded_history;
+  REQUIRE(DecodeOperationRecord(EncodeOperationRecord(operation),
+                                &decoded_history, &legacy_error));
+  CHECK(decoded_history.commit_input_semantic_v2);
+  CHECK(decoded_history.final_capability_encoding ==
+        operation.final_capability_encoding);
 }
 
 void TestFieldLevelEvidenceMutation() {

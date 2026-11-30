@@ -530,7 +530,10 @@ TEST(RamTier, WriteBackFlushFailureIsPostAckAndUnhealthy) {
   const std::string value(500, 'f');
 
   EXPECT_EQ(rt.PutWriteBack(K(104), value.data(), value.size()).status, Status::kOk);
-  ASSERT_TRUE(WaitFor([&] { return rt.FlushDropped() == 1u; }));
+  ASSERT_TRUE(WaitFor([&] {
+    return rt.FlushDropped() == 1u && !rt.healthy();
+  })) << "timed out waiting for loss: flush_dropped=" << rt.FlushDropped()
+      << ", healthy=" << rt.healthy();
   EXPECT_EQ(rt.PostAckFlushFailures(), 1u);
   EXPECT_EQ(rt.DirtyObjects(), 0u);
   EXPECT_FALSE(rt.healthy());
@@ -2328,7 +2331,10 @@ TEST(RamTierFlushFailure, AfterTheLastAttemptTheValueIsDroppedAndCounted) {
   const std::string value(500, 'd');
   ASSERT_EQ(rt.PutWriteBack(K(1), value.data(), value.size()).status,
             Status::kOk);
-  ASSERT_TRUE(WaitFor([&] { return rt.FlushDropped() == 1u; }));
+  ASSERT_TRUE(WaitFor([&] {
+    return rt.FlushDropped() == 1u && !rt.healthy();
+  })) << "timed out waiting for loss: flush_dropped=" << rt.FlushDropped()
+      << ", healthy=" << rt.healthy();
   EXPECT_EQ(sink.count(), 4u);
   EXPECT_EQ(rt.FlushRetries(), 3u);
   EXPECT_EQ(rt.PostAckFlushFailures(), 1u);
@@ -2365,7 +2371,10 @@ TEST(RamTierFlushFailure, FlushToAFailedTargetIsNotRetried) {
   const std::string value(500, 't');
   ASSERT_EQ(rt.PutWriteBack(K(1), value.data(), value.size()).status,
             Status::kOk);
-  ASSERT_TRUE(WaitFor([&] { return rt.FlushDropped() == 1u; }));
+  ASSERT_TRUE(WaitFor([&] {
+    return rt.FlushDropped() == 1u && !rt.healthy();
+  })) << "timed out waiting for loss: flush_dropped=" << rt.FlushDropped()
+      << ", healthy=" << rt.healthy();
   EXPECT_EQ(sink.count(), 1u);
   EXPECT_EQ(rt.FlushRetries(), 0u);
   EXPECT_EQ(rt.PostAckFlushFailures(), 1u);
@@ -2386,8 +2395,10 @@ TEST(RamTierFlushFailure, HealthRecoversWhenFlushesSucceedAgain) {
     return rt.PutWriteBack(K(id), value.data(), value.size()).status;
   };
   ASSERT_EQ(put(1), Status::kOk);
-  ASSERT_TRUE(WaitFor([&] { return rt.FlushDropped() == 1u; }));
-  ASSERT_FALSE(rt.healthy());
+  ASSERT_TRUE(WaitFor([&] {
+    return rt.FlushDropped() == 1u && !rt.healthy();
+  })) << "timed out waiting for loss: flush_dropped=" << rt.FlushDropped()
+      << ", healthy=" << rt.healthy();
 
   failing = false;
   for (uint64_t id = 10; id < 17; ++id) ASSERT_EQ(put(id), Status::kOk);
@@ -2781,10 +2792,12 @@ TEST(RamTierFlushFailure, FailuresAfterRefusalsStillEndInALoss) {
   ASSERT_EQ(rt.PutWriteBack(K(1), value.data(), value.size()).status,
             Status::kOk);
   // DirtyObjects() acquire-read pairs with the post-NoteDrop() release
-  // decrement; admission added the only dirty object before this wait.
+  // decrement; flush_dropped_ is published before NoteDrop clears healthy_.
+  // Wait for every terminal effect rather than the legitimate interval between.
   ASSERT_TRUE(WaitFor([&] {
-    return rt.FlushDropped() == 1u && rt.DirtyObjects() == 0;
-  }));
+    return rt.FlushDropped() == 1u && rt.DirtyObjects() == 0 && !rt.healthy();
+  })) << "timed out waiting for loss: flush_dropped=" << rt.FlushDropped()
+      << ", dirty=" << rt.DirtyObjects() << ", healthy=" << rt.healthy();
   EXPECT_EQ(sink.calls.load(), 5);
   EXPECT_EQ(rt.FlushNoRoom(), 2u);
   EXPECT_EQ(rt.FlushRetries(), 2u);

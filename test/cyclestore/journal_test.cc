@@ -203,6 +203,51 @@ void TestAppendReadAndDeterministicReplay() {
   CHECK(CanonicalReplayDigest(without_duplicates) == digest);
 }
 
+void TestCapabilityMutationRoundTripAndReplay() {
+  EvidenceCapabilityRecord capability;
+  capability.schema_version = 1;
+  capability.family = FamilyKey{"scope", "domain", {0, 0xff}};
+  capability.canonical_path_digest.fill(0x5a);
+  capability.expected_tip.depth = 0;
+  capability.page_count = 1;
+  capability.validated_apply_index = 1;
+  RecordMutation put{RecordKind::kEvidenceCapability,
+      EncodeEvidenceCapabilityKey(EvidenceCapabilityKey{
+          capability.family, capability.canonical_path_digest}),
+      false, EncodeEvidenceCapability(capability)};
+  JournalEntry first = Entry(1, 7, 4);
+  first.mutations = {put, MetaMutation(1, 7)};
+  JournalEntry second = Entry(2, 7, 5);
+  RecordMutation erase = put;
+  erase.erase = true;
+  erase.value.clear();
+  second.mutations = {erase, MetaMutation(2, 7)};
+
+  TempJournal temp("capability-round-trip");
+  JournalIssue issue;
+  REQUIRE(AppendJournalEntry(temp.path, first, &issue));
+  REQUIRE(AppendJournalEntry(temp.path, second, &issue));
+  const JournalReadResult read = ReadJournal(temp.path);
+  REQUIRE(read.ok());
+  REQUIRE(read.entries.size() == 2);
+  CHECK(read.entries[0].mutations[0].kind == RecordKind::kEvidenceCapability);
+  EvidenceCapabilityRecord decoded;
+  std::string error;
+  REQUIRE(DecodeEvidenceCapability(read.entries[0].mutations[0].value, &decoded, &error));
+  CHECK(decoded.canonical_path_digest == capability.canonical_path_digest);
+  CHECK(decoded.validated_apply_index == 1);
+
+  Bytes record_key = put.key;
+  record_key.insert(record_key.begin(), static_cast<std::uint8_t>(RecordKind::kEvidenceCapability));
+  ReplayState before_erase;
+  REQUIRE(ReplayJournal({read.entries[0]}, &before_erase, &issue));
+  CHECK(before_erase.records.find(record_key) != before_erase.records.end());
+  ReplayState after_erase;
+  REQUIRE(ReplayJournal(read.entries, &after_erase, &issue));
+  CHECK(after_erase.records.find(record_key) == after_erase.records.end());
+  CHECK(after_erase.last_applied_index == 2);
+}
+
 void TestTruncatedHeaderAndPayloadPreserveValidPrefix() {
   JournalEntry first = Entry(1, 7, 4);
   first.mutations = {FamilyMutation(1), MetaMutation(1, 7)};
@@ -350,6 +395,7 @@ int main() {
   test::suite.Case("CrcVectorAndFrameRoundTrip", TestCrcVectorAndFrameRoundTrip);
   test::suite.Case("NewJournalSyncsParentDirectory", TestNewJournalSyncsParentDirectory);
   test::suite.Case("AppendReadAndDeterministicReplay", TestAppendReadAndDeterministicReplay);
+  test::suite.Case("CapabilityMutationRoundTripAndReplay", TestCapabilityMutationRoundTripAndReplay);
   test::suite.Case("TruncatedHeaderAndPayloadPreserveValidPrefix", TestTruncatedHeaderAndPayloadPreserveValidPrefix);
   test::suite.Case("CrcMismatchAndMalformedFrameAreNotRepaired", TestCrcMismatchAndMalformedFrameAreNotRepaired);
   test::suite.Case("ValueFieldMutationSurvivesFrameCrcButFailsRecordDecode", TestValueFieldMutationSurvivesFrameCrcButFailsRecordDecode);

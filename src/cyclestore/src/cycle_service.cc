@@ -79,6 +79,43 @@ PathEvidenceRecord PathFromProto(const v1::PathEvidence& source) {
   return destination;
 }
 
+EvidenceCapabilityRecord CapabilityFromProto(const v1::EvidenceCapability& source) {
+  EvidenceCapabilityRecord destination;
+  destination.schema_version = source.schema_version();
+  destination.family = FamilyFromProto(source.family());
+  destination.data_epoch = source.data_epoch();
+  destination.family_incarnation = source.family_incarnation();
+  destination.root_generation = source.root_generation();
+  destination.root_locked_ttl = TtlFromProto(source.root_locked_ttl());
+  destination.expected_tip = NodeRefFromProto(source.expected_tip());
+  const auto copy_digest = [](const std::string& input, Digest* output) {
+    if (input.size() == output->size())
+      std::copy(input.begin(), input.end(), output->begin());
+  };
+  copy_digest(source.canonical_path_digest(), &destination.canonical_path_digest);
+  copy_digest(source.complete_page_evidence_digest(),
+              &destination.complete_page_evidence_digest);
+  destination.validated_apply_index = source.validated_apply_index();
+  destination.page_count = source.page_count();
+  return destination;
+}
+
+void CapabilityToProto(const EvidenceCapabilityRecord& source,
+                       v1::EvidenceCapability* destination) {
+  destination->set_schema_version(source.schema_version);
+  FamilyToProto(source.family, destination->mutable_family());
+  destination->set_data_epoch(source.data_epoch);
+  destination->set_family_incarnation(source.family_incarnation);
+  destination->set_root_generation(source.root_generation);
+  destination->set_root_locked_ttl(TtlToProto(source.root_locked_ttl));
+  NodeRefToProto(source.expected_tip, destination->mutable_expected_tip());
+  destination->set_canonical_path_digest(RawBytes(source.canonical_path_digest));
+  destination->set_complete_page_evidence_digest(
+      RawBytes(source.complete_page_evidence_digest));
+  destination->set_validated_apply_index(source.validated_apply_index);
+  destination->set_page_count(source.page_count);
+}
+
 void TokenToProto(const LookupToken& source, TtlClass requested_ttl,
                   v1::LookupResponse* response) {
   const Bytes canonical = EncodeLookupToken(source);
@@ -143,6 +180,8 @@ LookupCommand LookupCommandFromProto(const v1::LookupRequest& request,
   command.family = FamilyFromProto(request.family());
   command.operation_id = request.operation_id();
   command.path = PathFromProto(request.path());
+  if (request.has_evidence_capability())
+    command.evidence_capability = CapabilityFromProto(request.evidence_capability());
   command.requested_ttl = TtlFromProto(request.requested_ttl());
   command.apply_index = apply_index;
   command.term = term;
@@ -159,6 +198,8 @@ CommitCommand CommitCommandFromProto(const v1::CommitRequest& request,
   CommitCommand command;
   command.canonical_lookup_token = BytesFromString(request.token().canonical_payload());
   command.path = PathFromProto(request.path());
+  if (request.has_evidence_capability())
+    command.evidence_capability = CapabilityFromProto(request.evidence_capability());
   command.prefill_completed_at_ms = request.prefill_completed_at_ms();
   command.apply_index = apply_index;
   command.term = term;
@@ -171,6 +212,9 @@ v1::LookupResponse LookupResponseFromFsm(const LookupResult& result,
   v1::LookupResponse response;
   response.set_result(static_cast<v1::CycleResult>(static_cast<std::uint32_t>(result.result)));
   if (result.has_token) TokenToProto(result.token, requested_ttl, &response);
+  if (result.evidence_capability.has_value())
+    CapabilityToProto(*result.evidence_capability, response.mutable_evidence_capability());
+  response.set_evidence_fallback_required(result.evidence_fallback_required);
   response.set_shadow_only(true);
   response.set_no_replication(false);
   return response;
@@ -179,6 +223,14 @@ v1::LookupResponse LookupResponseFromFsm(const LookupResult& result,
 v1::CommitResponse CommitResponseFromFsm(const CommitResult& result,
                                           bool has_final_receipt) {
   v1::CommitResponse response;
+  if (result.evidence_fallback_required ||
+      (result.result == FsmResult::kInvalidEvidence && !has_final_receipt)) {
+    response.set_transport_error(v1::INVALID_EVIDENCE);
+    response.set_evidence_fallback_required(result.evidence_fallback_required);
+    response.set_shadow_only(true);
+    response.set_no_replication(false);
+    return response;  // Never manufacture a receipt shadowing a durable FINAL.
+  }
   response.set_transport_error(has_final_receipt ? v1::RESULT_UNSPECIFIED
                                                  : v1::UNAVAILABLE);
   if (has_final_receipt) {
@@ -201,6 +253,9 @@ v1::CommitResponse CommitResponseFromFsm(const CommitResult& result,
     output->set_receipt_digest(RawBytes(receipt.receipt_digest));
   }
   response.set_receipt_replayed(has_final_receipt && result.receipt_replayed);
+  if (result.evidence_capability.has_value())
+    CapabilityToProto(*result.evidence_capability, response.mutable_evidence_capability());
+  response.set_evidence_fallback_required(result.evidence_fallback_required);
   response.set_shadow_only(true);
   response.set_no_replication(false);
   return response;

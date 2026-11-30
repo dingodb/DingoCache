@@ -293,6 +293,22 @@ def main():
                         accepted_at_ms=t0,
                         receipt_barrier=positive_only_fence["receipt_barrier_highwater_ms"])
 
+        malformed_lookup = cluster.business(
+            leader, "lookup", lookup_request("malformed-full-no-final"),
+            "malformed-full-no-final-lookup")
+        malformed_request = commit_request(malformed_lookup, t0)
+        malformed_request["path"]["pages"] = []
+        for attempt in ("initial", "retry"):
+            invalid = cluster.business(
+                leader, "commit", malformed_request,
+                f"malformed-full-no-final-{attempt}")
+            assert invalid["transportError"] == "INVALID_EVIDENCE"
+            assert not invalid.get("evidenceFallbackRequired", False)
+            assert "receipt" not in invalid
+        cluster.observe("CHECK", case="malformed_full_commit_is_deterministic",
+                        initial="INVALID_EVIDENCE", retry="INVALID_EVIDENCE",
+                        fabricated_receipts=0)
+
         cluster.set_clocks(t0 + 1000)
         renew_lookup = cluster.business(leader, "lookup", lookup_request("renew"), "renew-lookup")
         assert renew_lookup["payload"]["intent"] == "RENEW_OR_EXTEND"

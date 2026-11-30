@@ -280,6 +280,30 @@ class DfkvStoreConnector(KVConnectorBase_V1, SupportsHMA):
         finally:
             self._finish_call()
 
+    def on_prefill_executed(self, request: Request, prefill_stats: Any) -> None:
+        """Companion vLLM core hook; not present in unpatched upstream cores."""
+        self._begin_call()
+        try:
+            assert self.connector_scheduler is not None
+            self.connector_scheduler.on_prefill_executed(request, prefill_stats)
+        finally:
+            self._finish_call()
+
+    def mark_cyclestore_evidence_ready(
+        self, request_id: str, contributor: str, complete_pages: int,
+        physical_evidence_digest: bytes, put_completed_tokens: int | None = None,
+        committed_complete_pages: int | None = None, put_failed_tokens: int = 0,
+    ) -> None:
+        """Ingress for the operation-level full-rank/PP/KDA evidence aggregator."""
+        self._begin_call()
+        try:
+            assert self.connector_scheduler is not None
+            self.connector_scheduler.mark_cyclestore_evidence_ready(
+                request_id, contributor, complete_pages, physical_evidence_digest,
+                put_completed_tokens, committed_complete_pages, put_failed_tokens)
+        finally:
+            self._finish_call()
+
     def request_finished(
         self,
         request: Request,

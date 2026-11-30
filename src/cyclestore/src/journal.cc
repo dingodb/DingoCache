@@ -78,7 +78,10 @@ std::uint32_t Load32(const std::uint8_t bytes[4]) {
   return value;
 }
 
-bool ValidKind(std::uint8_t kind) { return kind >= 1 && kind <= 8; }
+bool ValidKind(std::uint8_t kind) {
+  return kind >= static_cast<std::uint8_t>(RecordKind::kShardMeta) &&
+      kind <= static_cast<std::uint8_t>(RecordKind::kEvidenceCapability);
+}
 
 Bytes MutationMapKey(const RecordMutation& mutation) {
   Bytes key;
