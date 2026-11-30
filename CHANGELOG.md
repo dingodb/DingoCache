@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 2.45.1 — 2026-12-01
+
+- Release: the release workflow read the debug tarball listing with
+  `grep -q`, whose early exit made `tar` fail on the closed pipe under
+  `pipefail`; the `v2.45.0` tag therefore has no published release. 2.45.1
+  is the first release carrying the 2.45.0 changes below; no other code
+  change.
+
 ## 2.45.0 — 2026-12-01
 
 - Server, storage engine: the log engine's relocation budget
