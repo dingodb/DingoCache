@@ -167,6 +167,15 @@ std::vector<Status> RdmaTransport::RangeIntoMulti(
   return result;
 }
 
+int RdmaTransport::RemainingMs(const OpState* op, int cap_ms) {
+  if (!op || op->deadline_us == 0) return cap_ms;
+  const uint64_t now = rdma::RailPolicy::NowMicros();
+  const uint64_t left_us = op->deadline_us > now ? op->deadline_us - now : 0;
+  const int left_ms = static_cast<int>(std::min<uint64_t>(
+      (left_us + 999) / 1000, std::numeric_limits<int>::max()));
+  return cap_ms < 0 ? left_ms : std::min(cap_ms, left_ms);
+}
+
 size_t RdmaTransport::ConnectionBound(size_t required) const {
   const size_t logical_max = OpBound();
   size_t wanted = std::max(required, connection_min_block_bytes_);
