@@ -7,7 +7,7 @@
   counters, so a run shows whether `DFKV_RDMA_FUSED_PULL_RELEASE` took effect.
 - Docs: `DFKV_RDMA_FUSED_PULL_RELEASE` now states measured effects. On one
   rail with RAM hits, clients sleeping on completion events: single-key GET
-  p50 9-22% lower, a 16-key 64 KiB batch 37% lower, p99 20-36% lower. With
+  p50 9-22% lower, a 16-key 64 KiB batch 37% lower, p99 19-36% lower. With
   `DFKV_RDMA_SPIN_US=50` single-key p50 is 5-31% higher (the server waits
   for the previous grant's invalidation before answering), batch p50 13%
   lower, p99 20-37% lower. Mixed old/new client and server, with the switch
