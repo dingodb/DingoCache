@@ -232,6 +232,31 @@ static void ReportDiagnostics(const char* phase, const std::string& before,
           before, after, "dfkv_rdma_endpoint_cache_misses_total"),
       (unsigned long long)CounterDelta(
           before, after, "dfkv_rdma_endpoint_cache_evictions_total"));
+  // The pull-read exchanges: a standalone RELEASE is one more round trip per
+  // grant; with DFKV_RDMA_FUSED_PULL_RELEASE the next PREPARE carries it.
+  std::printf(
+      "DIAG_PULL phase=%s prepares=%llu reads=%llu releases=%llu "
+      "fused_conns=%llu fused_prepares=%llu fused_ready=%llu "
+      "fused_status=%llu fused_rejections=%llu fused_pending=%llu\n",
+      phase,
+      (unsigned long long)CounterDelta(
+          before, after, "dfkv_rdma_client_pull_prepares_total"),
+      (unsigned long long)CounterDelta(
+          before, after, "dfkv_rdma_client_pull_reads_total"),
+      (unsigned long long)CounterDelta(
+          before, after, "dfkv_rdma_client_pull_releases_total"),
+      (unsigned long long)CounterDelta(
+          before, after, "dfkv_rdma_client_fused_pull_connections_total"),
+      (unsigned long long)CounterDelta(
+          before, after, "dfkv_rdma_client_fused_prepare_requests_total"),
+      (unsigned long long)CounterDelta(
+          before, after, "dfkv_rdma_client_fused_ready_responses_total"),
+      (unsigned long long)CounterDelta(
+          before, after, "dfkv_rdma_client_fused_status_responses_total"),
+      (unsigned long long)CounterDelta(
+          before, after, "dfkv_rdma_client_fused_release_rejections_total"),
+      (unsigned long long)PromMetricValue(
+          after, "dfkv_rdma_client_fused_pull_pending_grants"));
 }
 
 namespace {
