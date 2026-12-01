@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- Key schema v3 (HiCache and vLLM connectors; one cold start on upgrade, no
+  migration). The namespace names the model, weights revision and KV format
+  only: no TP, DP, PP, PCP or DCP size, and no per-rank geometry (layers,
+  heads, bytes per block). An object key names the share of a page it holds,
+  after Mooncake's page-hash + shard + object-name form but with the split
+  size: empty for a full replica (MLA latent, DSA indexer, MLA draft,
+  DeepSeek V4 side pools), `tp(shares, index)` for head-split K/V and
+  KDA/Mamba state, `pcp`/`dcp(size, rank)` for token or layer shards, and
+  the absolute layer range of a PP stage instead of its rank. Instances of
+  one model that differ only in compute topology (TP8 with PCP4/DPA2,
+  PCP8/DPA1 or PCP1/DPA8; prefill or decode) share pages; per-rank pools
+  of another split size miss, so a hybrid model across TP sizes misses as a
+  whole and never reads another split's bytes. New helpers
+  `dfkv_common.shard_key`/`shard_key_affixes`; LMCache keeps the v2 key.
+- HiCache: `model_revision` is required (it is what tells two weights of one
+  served name apart now that the namespace holds no model geometry);
+  `bind_runtime_layout` is always on and `false` fails startup; the draft
+  pool's tag carries its class and layer count. `dtype_tag`, `head_num`,
+  `head_dim` and `dp_size` no longer enter the identity.
+- vLLM: `share_across_dp_sizes` is removed (DP is in no key). The namespace's
+  group layout keeps each group's spec types and format, without per-rank
+  fields and layer names.
+- `dfkv_common.replay_lineage` decodes v3 vLLM keys.
+
 ## 2.45.2 — 2026-12-01
 
 - Release: tools and documentation only; `dfkv_server`, `dfkv_mds` and the

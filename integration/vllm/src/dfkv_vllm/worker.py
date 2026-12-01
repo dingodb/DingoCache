@@ -33,6 +33,8 @@ from typing import Any, TypeVar
 
 import torch
 from dfkv_common import (
+    KEY_SCHEMA_V3,
+    VLLM_V3,
     apply_rank_local_rail_affinity,
     canonical_namespace,
     pool_key_hash_field,
@@ -232,18 +234,24 @@ def _warn_pipeline_lookup_scope(pp_size: int, kv_transfer_config: Any) -> bool:
     return True
 
 
-def _identity_dp_size(extra_config: Any, dp_size: int) -> int:
-    """The data-parallel size the object identity carries.
+def _tp_shares(tp_size: int, num_kv_heads: int) -> int:
+    """Distinct TP shares of an attention group's block: one per KV head
+    group when there are fewer KV heads than TP ranks (ranks of one head
+    hold the same bytes), else one per rank."""
+    # Same replica step as _key_stripe_identity, whose key rank indexes it.
+    replica_step = tp_size // num_kv_heads if 0 < num_kv_heads < tp_size else 1
+    return tp_size // replica_step
 
-    Each DP replica computes the same bytes for the same prefix (``dp_rank``
-    is already -1 in every key), so the DP size does not change an object;
-    binding it only makes deployments of different DP sizes miss each
-    other's objects. ``share_across_dp_sizes`` drops it. Off by default,
-    because it changes every key: objects stored so far are not found once.
-    """
-    if _tcfg.truthy(extra_config.get("share_across_dp_sizes", False)):
-        return 1
-    return dp_size
+
+def _stage_layers(model_config, pp_rank: int, pp_size: int):
+    """Absolute [begin, end) layers of this PP stage, or None without PP."""
+    if pp_size <= 1:
+        return None
+    from vllm.distributed.utils import get_pp_indices
+
+    total = int(model_config.hf_text_config.num_hidden_layers)
+    begin, end = get_pp_indices(total, pp_rank, pp_size)
+    return int(begin), int(end)
 
 
 def _resolve_model_revision(extra_config: Any, model_config: Any) -> str:
@@ -279,8 +287,28 @@ def _resolve_model_revision(extra_config: Any, model_config: Any) -> str:
     return model_identity
 
 
+# Cache-spec fields that state one rank's share (per-rank KV or state heads,
+# shapes and their byte sizes) or a stage's layers. Key schema v3 keys the
+# share in the object key and leaves them out of the namespace, so instances
+# of another TP/PP shape keep the namespace of the same model.
+_PER_RANK_SPEC_FIELDS = frozenset({
+    "num_kv_heads", "num_heads", "shapes", "page_size_padded",
+    "num_head_slots", "state_content_bytes", "max_tp_shards",
+})
+
+
+def _spec_identity(spec) -> dict:
+    return {
+        name: value
+        for name, value in dataclasses.asdict(spec).items()
+        if name not in _PER_RANK_SPEC_FIELDS
+    }
+
+
 def _cache_group_layout(groups: Sequence) -> str:
-    """Bind cached bytes to geometry and the manager's allocation policy."""
+    """Bind cached bytes to the cache format and the manager's allocation
+    policy, without per-rank or per-stage geometry (see _PER_RANK_SPEC_FIELDS):
+    an object's length still tells a different share apart."""
     def encode(value):
         if isinstance(value, torch.dtype):
             return str(value)
@@ -299,31 +327,27 @@ def _cache_group_layout(groups: Sequence) -> str:
             # Keep the legacy geometry projection byte-for-byte stable. v5
             # carries the generation/layout migration independently.
             entries.append({
-                "layers": sorted(group.layer_names),
                 "spec_type": type(group.kv_cache_spec).__qualname__,
-                "spec": dataclasses.asdict(group.kv_cache_spec),
+                "spec": _spec_identity(group.kv_cache_spec),
                 "is_eagle_group": group.is_eagle_group,
             })
             continue
         view = cache_group_view(group)
         entries.append({
             "schema": "manager-config-v1",
-            "layers": sorted(group.layer_names),
             "block_size": view.block_size,
             "dcp_sharded": group.dcp_sharded,
-            "host_resident": group.host_resident,
             "enable_kv_transfer": group.enable_kv_transfer,
             "manager": qualified(view.manager_cls),
             "manager_params": dataclasses.asdict(view.manager_config.params),
-            "specs": [
+            "specs": sorted(
                 {
-                    "layer": layer,
-                    "spec_type": qualified(type(spec)),
-                    "spec": dataclasses.asdict(spec),
+                    (qualified(type(spec)),
+                     json.dumps(_spec_identity(spec), sort_keys=True,
+                                default=encode))
+                    for _layer, spec in view.layer_specs
                 }
-                for layer, spec in view.layer_specs
-            ],
-            "logical_bytes_per_block": logical_bytes_per_block(view),
+            ),
         })
     return json.dumps(
         entries,
@@ -2553,10 +2577,7 @@ class DfkvStoreWorker:
 
         self.metadata = KeyMetadata(
             model_name=model_config.model.rstrip("/").split("/")[-1],
-            dp_size=_identity_dp_size(
-                vllm_config.kv_transfer_config.kv_connector_extra_config,
-                self.dp_size,
-            ),
+            dp_size=self.dp_size,
             dp_rank=-1,
             tp_size=self.tp_size,
             tp_rank=self.head_or_tp_rank,
@@ -2566,6 +2587,8 @@ class DfkvStoreWorker:
             dcp_rank=self.dcp_rank,
             pp_size=self.pp_size,
             pp_rank=self.pp_rank,
+            tp_shares=_tp_shares(self.tp_size, self.num_kv_head),
+            layers=_stage_layers(model_config, self.pp_rank, self.pp_size),
         )
 
         # dfkv uses a native device client and selects its own RNIC through
@@ -2601,35 +2624,24 @@ class DfkvStoreWorker:
         _cache_dtype = str(
             getattr(self.cache_config, "cache_dtype", "unknown"))
         _group_layout = _cache_group_layout(self._kv_cache_groups)
-        _logical_bytes_per_block = [
-            logical_bytes_per_block(view) for view in self._kv_cache_group_views
-        ]
+        # Key schema v3: the namespace names the model, weights and cache
+        # format only; compute topology and per-rank geometry are not in it.
+        # An object key carries the share of a block it holds (key_shard).
         key_namespace = canonical_namespace(
             model_identity,
-            VLLM_RAW_LAYOUT.decode("ascii"),
+            VLLM_V3,
             tenant_id=str(extra.get("tenant_id", "default")),
             model_revision=str(_model_revision),
             dtype=_cache_dtype,
             block_tokens=max(1, self.block_size),
-            layer_count=max(1, self.num_layers),
-            tp_size=self.tp_size,
-            dp_size=_identity_dp_size(extra, self.dp_size),
-            pp_size=self.pp_size,
             layout_fields={
+                "key_schema": KEY_SCHEMA_V3,
                 "storage_layout": VLLM_RAW_LAYOUT.decode("ascii"),
                 "cache_dtype": _cache_dtype,
                 "model_dtype": str(getattr(model_config, "dtype", "unknown")),
                 "block_size": self.block_size,
                 "hash_block_size": self.hash_block_size,
-                "num_layers": self.num_layers,
-                "num_kv_heads": self.num_kv_head,
-                "use_mla": self.use_mla,
-                "pcp_size": self.pcp_size,
-                "dcp_size": self.dcp_size,
                 "group_layout": _group_layout,
-                "logical_bytes_per_block": json.dumps(
-                    _logical_bytes_per_block, separators=(",", ":")
-                ),
                 "kv_cache_layout": getattr(kv_cache_config, "kv_cache_layout", None),
                 **_byte_order_layout_fields(
                     parallel_config,
@@ -2772,6 +2784,11 @@ class DfkvStoreWorker:
                         self.tp_rank
                         if g_idx in self._tp_sharded_groups
                         else self.head_or_tp_rank
+                    ),
+                    tp_shares=(
+                        self.tp_size
+                        if g_idx in self._tp_sharded_groups
+                        else self.metadata.tp_shares
                     ),
                 ),
                 group_block_size(g),

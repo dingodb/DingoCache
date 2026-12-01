@@ -1850,6 +1850,7 @@ class LookupAccountingTest(unittest.TestCase):
             pp_size=2,
             pp_rank=0,
             group_id=0,
+            layers=(0, 30),
         )
 
         class _Client:

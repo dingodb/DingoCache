@@ -154,7 +154,6 @@ LMCache connector access logs, so one setting covers every integration. Format:
 | `lookup_async` | `false` | Ask rank 0 without blocking the scheduler step: the request waits for the answer over the following steps instead. |
 | `model_revision` | engine revision, else hub commit hash, else the model path | The weights version the cache namespace binds. Set it when serving from a local directory: the path stays the same when other weights are put there. Without a known version a local path logs a warning at startup. |
 | `require_model_revision` | `false` | Make a local model path without a known weights version a startup error instead of a warning. |
-| `share_across_dp_sizes` | `false` | Leave the data-parallel size out of the object identity, so deployments of different DP sizes share objects (every DP replica writes the same bytes). Changes every key: objects stored so far are not found once after turning it on. |
 | `lookup_rpc_port` | (ipc auto) | port for the rank-0 scheduler-side prefix-lookup RPC; set only if the default IPC socket name collides. |
 
 Transfer threads are shut down through vLLM's connector `shutdown()` lifecycle
@@ -294,13 +293,23 @@ contains before/after metric evidence.
 ## Identity and raw-value contract
 
 `model_name` is the exact vLLM `model_config.model`, not an extra-config key.
-The binary namespace and every object key bind it to the source-controlled
-`vllm-multiwr-v5` storage-layout ID; operator-supplied aliases are rejected.
+The binary namespace binds it to the source-controlled `vllm/v3` layout ID
+(key schema v3); operator-supplied aliases are rejected. The namespace carries
+no compute topology and no per-rank geometry (KV heads per rank, layers per
+stage, bytes per block), so deployments of one model that differ in TP, DP,
+PCP, DCP or PP share it.
 
-Object keys are self-delimiting binary bytes: `DFKVPOOL\x02`, uint32-LE
-length-framed pool and full page hash, fixed `(uint32 size, int32 rank)` pairs
-for DP/TP/PCP/DCP/PP, uint32 KV-cache group, and the length-framed
-`vllm-multiwr-v5` component. There is exactly one key per logical chunk,
+Object keys are self-delimiting binary bytes (key schema v3): `DFKVPOOL\x03`,
+uint32-LE length-framed pool and full page hash, a length-framed shard field,
+uint32 KV-cache group, and the length-framed `vllm-multiwr-v5` component. The
+shard names which share of a block the object holds: empty for an MLA latent
+without CP (shared by every TP and DP size); `tp(shares, index)` for a
+head-split group, where `shares` is the number of distinct KV head groups (a
+GQA group with fewer KV heads than TP ranks has one share per head group, the
+same object in every TP size that keeps one head group per rank) and
+`tp(tp_size, rank)` for Mamba/KDA state; `pcp`/`dcp(size, rank)` for CP token
+shards; and `layers(begin, end)`, the absolute layers of a PP stage. The DP
+size is in no key. Switching to these keys is one cold start. There is exactly one key per logical chunk,
 independent of its GPU segment count or the negotiated HCA `max_sge`. Every
 native operation receives a pointer plus its exact uint64 length (parallel
 pointer/length arrays for batch and SG); no C-string, decode/re-encode,

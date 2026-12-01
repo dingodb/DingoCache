@@ -293,13 +293,40 @@ connector-produced binary namespace bytes, batch concurrency, and optional
 client registration identity. Unknown flags/version/short structs fail closed.
 There are no post-open membership mutators, operator namespace aliases, or
 geometry parameters. The namespace binds the exact runtime model identity and
-connector raw-layout ID (`sglang-hicache/raw-v1`, `vllm-multiwr-v5`,
+connector raw-layout ID (`sglang-hicache/v3`, `vllm/v3`,
 `lmcache/raw-v1`). 可调字段只有 `tenant_id`（默认 `default`）与
-`model_revision`（默认取 model identity），走各连接器的 extra_config/config 键
+`model_revision`，走各连接器的 extra_config/config 键
 （§2.2 / §3.4 / §4.5）——多租户隔离或模型版本滚动时显式分开
-namespace；operator namespace alias 一律被拒绝（fail-closed）。
+namespace；operator namespace alias 一律被拒绝（fail-closed）。HiCache 的
+`model_revision` 必填（§2.2）。
 
-所有 connector 的对象 key 都是 self-delimiting binary bytes，编码顺序为：
+**Key schema v3（HiCache 与 vLLM）。** namespace 只写模型、权重版本和 KV 格式
+（tenant、model identity、`model_revision`、KV dtype、page/block 大小、
+`key_schema=3` 及连接器的格式字段），不写任何计算拓扑（TP/DP/PP/PCP/DCP 规模）或
+随 rank 变化的几何（每 rank 头数、层数、每块字节数）。对象 key 写"这个对象装的是页的
+哪一份"，参考 Mooncake 的"页哈希 + 分片坐标 + 对象名"，但分片坐标带切分规模：
+
+```
+"DFKVPOOL\x03"
+u32le(len(pool)) || pool
+u32le(len(page_hash)) || page_hash
+u32le(len(shard)) || shard            # 完整副本时 len=0
+u32le(group)
+u32le(len(component)) || component
+
+shard = (u32le(len(axis)) || axis || u32le(a) || u32le(b))*，按 tp, pcp, dcp, layers 顺序
+  tp/pcp/dcp: a = 切分份数(>=2), b = 本份序号
+  layers:     [a, b) 为 PP stage 的绝对层号区间
+```
+
+每个 rank 都持有相同字节的对象（MLA latent、DSA indexer、MLA 草稿、DeepSeek V4
+各侧池）分片坐标为空，所以只差计算拓扑的实例（TP8 的 PCP4/DPA2、PCP8/DPA1、
+PCP1/DPA8，P 与 D）寻址同一对象。按头切分的对象（MHA/GQA K/V、KDA/Mamba 状态、
+MHA 草稿）写 `tp(份数, 序号)`：份数必须写，否则 TP4 与 TP8 的同号 rank 对象等长、
+内容不同。vLLM 的 GQA 在 KV 头数少于 TP 时，份数是不同头组的个数，同一头组在不同 TP
+下 key 相同。vLLM 的 PCP/DCP 与 SGLang 的 DCP 按 token 切分，坐标保留。PP 写层区间而
+不是 `pp_rank`，stage 边界相同的部署之间也共享。DP 不进任何 key。LMCache 仍用下述 v2
+对象 key：
 
 ```
 "DFKVPOOL\x02"
@@ -309,6 +336,9 @@ u32le(len(page_hash)) || page_hash
 u32le(group)
 u32le(len(component)) || component
 ```
+
+v3 与 v2 的 namespace 和对象 key 不同，换用 v3 客户端即一次冷启动；旧对象不会被
+读到，也不会被覆盖，由淘汰回收。
 
 `pool`、`page_hash`、`component` 可含 NUL、分隔符与非 UTF-8 字节；它们不做
 文本 decode/re-encode，也不经过 Python `hash()`。SG key 在上述完整 bytes 后
@@ -529,11 +559,11 @@ digest `sha256:e56358a68b06427362283c8c8a9d7d706448082ae53098ea1131b5d51aa1fd62`
 `rdma_depth`/`require_rdma`/`rdma_numa`、`rail_affinity`/
 `rail_affinity_fallbacks`、`prefill_cp_storage_layout`（MLA attention-CP 必须显式
 声明；当前仅接受可执行的`replicated`，`sharded`拒绝启动），canonical namespace
-的可配键 `tenant_id`（默认 `default`）、`model_revision`（默认取 model identity），以及
-identity/layout 字段 `page_size`（默认 64）/`kv_cache_dtype`/`dtype_tag`/
-`head_num`/`head_dim`/`dp_size`——这些都进 canonical namespace，改动即换
-namespace（表现为一次冷缓存）；
-`bind_runtime_layout`（默认 `false`，见 §2.2 末尾；改变对象 key）、
+的可配键 `tenant_id`（默认 `default`）、`model_revision`（**必填**，命名约定
+`<模型>-<量化>-<权重版本>`，不写并行形态），以及 `page_size`（默认 64）、
+`kv_cache_dtype`——这些进 canonical namespace，改动即换 namespace（一次冷缓存）。
+`dtype_tag`/`head_num`/`head_dim`/`dp_size` 仍被接受但不进身份（key schema v3）；
+`bind_runtime_layout` 恒为开启，设为 false 拒绝启动（见 §2.2 末尾）；
 `node_dedup`（对应 env `DFKV_CLIENT_NODE_DEDUP`，见 §1.5）、
 `backup_exist_gate`（save 前的 exist 探测门）、
 `client_stats_poll_s`（10s，`0`=关）、
@@ -563,11 +593,22 @@ parallel context 时相同）。`HiCacheStorageConfig` 也没有 DCP 字段时�
 
 `pcp_size`/`dcp_size` 默认 `1`，此时对应 rank 固定为 `0`。任一 size
 大于 `1` 时必须显式提供 `0 <= rank < size`；size/rank 不是整数、越界或缺失
-都会在打开 dfkv client 前拒绝启动。默认分片对象保留运行态PCP/DCP rank。
-对于SGLang明确部署为完整复制的MLA Prefill-CP，必须配置
-`"prefill_cp_storage_layout":"replicated"`：对象key保留运行态`pcp_size`但统一使用
-writer的`pcp_rank=0`，使单writer与所有reader寻址一致。该模式与DCP或
-`enable_dsa_cache_layer_split`不兼容；未知/分片布局fail closed。
+都会在打开 dfkv client 前拒绝启动。DCP 对象和非复制的 CP 对象（`per_cp_rank`，即
+layer split）在 key 里保留 `pcp`/`dcp`（份数, 序号）。对于 SGLang 明确部署为完整复制
+的 MLA Prefill-CP，必须配置 `"prefill_cp_storage_layout":"replicated"`：这些对象
+不带 CP 坐标（与 PCP1 实例同 key），writer 仍只选 `pcp_rank=0`。该模式与 DCP 或
+`enable_dsa_cache_layer_split` 不兼容；未知/分片布局 fail closed。
+
+**跨并行形态共享（key schema v3）。** 同一模型、同一 `model_revision`、`tenant_id`、
+KV dtype、page size 的实例，不论 TP/PCP/DPA/PP 形态，副本对象（MLA 主 KV、DSA
+indexer、MLA 草稿、DeepSeek V4 侧池）共用 key，例如 TP8 的 PCP4/DPA2、PCP8/DPA1、
+PCP1/DPA8 互相读写，P 与 D 也一样；writer 选举不变（每个 attention-TP 组、PCP rank 0
+写一份）。按头切分的池（KDA/Mamba 状态、MHA K/V）只在切分份数相同的实例之间共享；
+混合模型（Kimi K3/K3.1、GLM-5.3-Flash）跨 TP 时这些池 miss，恢复按各池命中取最小，
+所以整体 miss，不会读错。PP 实例的对象带 stage 的绝对层区间（取自主 host pool 的
+`start_layer` 与目标层数，缺失时拒绝），只与层区间相同的 stage 共享。另外须满足：
+共享 host 形态对象的实例 `--hicache-mem-layout` 相同（布局 tag 不同即 miss；L2-bypass
+的 device 形态对象不看 host 布局），草稿结构（类名、层数）不同的实例只是草稿 miss。
 
 #### 多模型/多租户配置（对应 §5 四维度）
 
@@ -578,7 +619,7 @@ writer的`pcp_rank=0`，使单writer与所有reader寻址一致。该模式与DC
 | ① Group | `mds_group` extra_config | `"mds_group":"glm-prod"` |
 | ③ tenant_id | `tenant_id` extra_config | `"tenant_id":"prod-chat"` |
 | ④ model_name | SGLang `--served-model-name`（或 `--model-path` 解析而来） | `--served-model-name glm-5.2` |
-| ④ model_revision | `model_revision` extra_config（默认 = model_name） | `"model_revision":"nvfp4-2026-08"` |
+| ④ model_revision | `model_revision` extra_config（必填） | `"model_revision":"glm-5.3-nvfp4-v1"` |
 
 生产双业务线共环配置示例（同模型一权、两 tenant）：
 
@@ -594,24 +635,23 @@ sglang serve /models/glm-5.2-nvfp4 --served-model-name glm-5.2 \
     "model_revision":"nvfp4-2026-08"}'
 ```
 
-布局参数变化（dtype/量化/层数/TP）**必须 bump `model_revision`**，
-同 model_name+ 默认 revision = 自动隐含同 layout，可能命中 byte-incompatible bytes。
-在不同 rank 上生成不同 canonical object bytes，不能依赖默认 rank。
+权重或量化变化**必须换 `model_revision`**：namespace 不再带层数、头数等几何，
+同 served name、同 revision 即被当作同一份权重。并行形态（TP/PCP/DPA/PP）不要写进
+revision，否则同一模型的不同形态无法共享。
 
-**哪些不一致会被自动挡住，哪些不会。** namespace 自动带上的只有 model_name（SGLang
-传入；unified 布局时含其 storage format tag）、`tp_size`、`pp_size`、是否 MLA、
-`pcp_size`/`dcp_size`；对象 key 另带各轴 rank、pool 和组件。`page_size`、
-`kv_cache_dtype`、`layer_num`、`head_num`/`head_dim` 只取自 extra_config（不填即默认
-值）。读取一律按字节长度精确匹配（host 读要求长度相等，device 读要求每组读满），所以：
+**哪些不一致会被自动挡住，哪些不会。** namespace 带 model_name（SGLang 传入，含
+dtype 后缀；unified 布局时含其 storage format tag）、`model_revision`、
+`kv_cache_dtype`、`page_size`、`key_schema`；对象 key 带 pool（含格式标签）、分片坐标
+和组件。读取一律按字节长度精确匹配（host 读要求长度相等，device 读要求每组读满），所以：
 
 - 只会变成冷 miss（安全）：page_size 不同（页哈希和对象大小都变）、层数或每层宽度
-  不同、kv dtype 字节宽度不同（如 bf16 与 fp8）、TP/PP/CP 切分不同。
-- 会被当成命中、读进错误字节：同一 served name 换了权重或权重量化；同宽度的 kv dtype
-  （fp8 e4m3 与 e5m2、bf16 与 fp16）；host pool 布局不同而页大小相同（MHA 的
-  `page_first` 按 token 排、`page_first_direct`/`page_head` 按层或按头排）。
+  不同、kv dtype 字节宽度不同（如 bf16 与 fp8）、按头切分的份数不同、PP 层区间不同、
+  host pool 布局或 pool 类不同（格式标签）。
+- 会被当成命中、读进错误字节：同一 served name、同一 `model_revision` 换了权重或权重
+  量化；同宽度的 kv dtype（fp8 e4m3 与 e5m2）且 pool 只报存储类型（见下）。
 
 权重和量化只能靠 `model_revision`：连接器从 HiCache 接口拿不到权重身份。pool 的字节
-格式可以由 `bind_runtime_layout`（extra_config，默认 `false`）绑定：打开后，排列某个对象
+格式由 `bind_runtime_layout` 绑定（key schema v3 恒为开启）：排列某个对象
 的 pool 算出一个标签，写进该对象 key 的 pool 字段；格式不同的读者因此 miss。哪个 pool
 给哪种 key 打标签：host 形态的 key（裸对象 key）用 host pool 的类名、`layout`、`dtype`
 和每页对象数；device 形态的 key（L2-bypass 的 SG 对象，按 device pool 排列）用 device
@@ -619,9 +659,9 @@ pool 的类名、`dtype`，主 KV 另加每 token 的 stride 和层数。device 
 所以只在 host 布局上不同的实例仍共享 device 形态的对象；类名不同（同行宽、不同打包）则
 不共享。只有其中一种 pool 的（device-only sidecar、draft、只有 host 的侧池）两种形态
 都用那一个。host pool 缺 `layout` 或 `dtype`、device pool 缺 `dtype` 时，每个 pool 打
-一条 WARNING 说明缺哪个字段。默认关闭是因为它改变所有对象 key：打开后此前存的对象都
-找不到（一次冷启动），所以同一 namespace 下的实例要一起打开；打开期间，SGLang 升级若
-改了 pool 类名，同样是一次冷启动。限制：pool 的 `dtype` 若是存储类型（如以 uint8 存
+一条 WARNING 说明缺哪个字段。草稿 pool 的标签另含草稿 pool 类名与层数。SGLang 升级若
+改了 pool 类名，是一次冷启动。同名 pool 以另一种格式再次注册时报错（先前只是逻辑锚点
+的除外）。限制：pool 的 `dtype` 若是存储类型（如以 uint8 存
 fp8）而非 KV 的元素类型，同宽度的 fp8 变体分不出，仍需在 extra_config 写
 `kv_cache_dtype` 或换 `model_revision`；在注册 pool 之前构造 key 会报错。
 
@@ -633,10 +673,10 @@ fp8）而非 KV 的元素类型，同宽度的 fp8 变体分不出，仍需在 e
 不到的不删。`DFKV_ST_INVALID` 不算证据（本进程的块上限、坏缓冲、节点拒绝都会给它），
 永不触发删除。每个 key 每个进程只改写一次，之后同一 key 再读到长度不符只计数；每个存储
 后端第一次遇到时打一条 WARNING。计数器是 `dfkv_hicache_length_mismatch_keys_total`。
-它持续上涨说明两种布局的实例共享了同一个 namespace，彼此覆盖对方的对象：给它们不同的
-`model_revision`，或打开 `bind_runtime_layout`。同理，改变对象大小的滚动升级若不换
-`model_revision`，新旧实例在升级期间会互相删除对方的对象（每个 key 每个进程一次），而
-不只是 miss；这是升级时换 `model_revision` 或打开 `bind_runtime_layout` 的又一个理由。
+它持续上涨说明两种对象大小的实例共享了同一组 key（例如同一 revision 下权重或草稿配置
+不同），彼此覆盖对方的对象：给它们不同的 `model_revision`。同理，改变对象大小的滚动
+升级若不换 `model_revision`，新旧实例在升级期间会互相删除对方的对象（每个 key 每个
+进程一次），而不只是 miss。
 
 ### 2.3 HiCache 关键 flag
 
@@ -1163,7 +1203,6 @@ namespace/key 不一致是预期 cold miss。**空环 / MDS 不可达**可直接
 | `lookup_async` | `false` | 按需 | 不阻塞调度步地询问 rank0：请求在后续若干步里等待结果。 |
 | `model_revision` | 引擎 revision，否则 hub commit hash，否则模型路径 | 本地目录必设 | namespace 绑定的权重版本。本地目录换权重时路径不变，旧 KV 会被新权重读走；没有可知版本的本地路径启动时告警。 |
 | `require_model_revision` | `false` | 按需 | 本地模型路径且无可知权重版本时启动报错，而不是告警。 |
-| `share_across_dp_sizes` | `false` | 按需 | 对象身份不再包含 DP 大小，使不同 DP 规模的部署共用对象（各 DP 副本写的字节相同）。打开会改变所有 key：此前存的对象找不到一次。 |
 | `lookup_rpc_port` | ipc 自动 | 一般不设 | rank0 前缀查询 RPC，仅 socket 名冲突时设 |
 | `client_register` | `1`（MDS 发现时） | 默认即可 | MDS 客户端注册开关（`0` 关；env `DFKV_CLIENT_REGISTER=0` 等价，见 §1.1） |
 | `tenant_id` | `default` | 多租户时显式设 | canonical namespace 的 tenant 字段（§1.4） |
@@ -1172,7 +1211,7 @@ namespace/key 不一致是预期 cold miss。**空环 / MDS 不可达**可直接
 `load_async=True` 在 KDA+MLA hybrid 上的验证（2026-11-10，单机 8 卡，Kimi-Linear-48B-A3B，TP8，vLLM `v0.23.1rc1.dev7153`，dfkv 2.35.1）：并发 1、32K 前缀，冷轮后 reset 本地前缀缓存、热轮整段前缀从 L3 读回（外部命中 262,144 token，仅计算 512 token 后缀），`True` 与 `False` 的热轮输出都与冷轮逐 token 一致（8/8）；并发 16、64K 前缀，两种模式的外部命中、本地命中与计算 token 完全相同，零失败，输出一致率相同（受批形状非确定性影响，两种模式均约 53/64）。DSA indexer 池（Kimi K3.1）尚未覆盖。
 
 启动时校验本表：与 `model_revision`、`require_model_revision`、
-`share_across_dp_sizes`、`tenant_id`、`enable_cross_layers_blocks` 只差一两个字符的
+`tenant_id`、`enable_cross_layers_blocks` 只差一两个字符的
 未知键（如 `modle_revision`）直接拒绝启动，规则与 HiCache（§2.1）相同；整数键
 （`batch_concurrency`、`mds_poll_ms`、`recv_workers`、`load_window_keys`、
 `lookup_cache_ttl_ms`、`lookup_timeout_ms`、`lookup_rpc_port`）不是整数时拒绝启动。

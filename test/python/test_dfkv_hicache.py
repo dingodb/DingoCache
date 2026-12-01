@@ -55,6 +55,7 @@ def _env(key, value):
 
 from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig  # noqa: E402
 import dfkv_hicache  # noqa: E402  (RED until implemented)
+from dfkv_common import shard_key  # noqa: E402
 import dfkv_access_log as alog  # noqa: E402
 
 
@@ -308,6 +309,7 @@ class DingoFSHiCacheTest(unittest.TestCase):
             extra_config={
                 "members": members,
                 "interface_v1": 1,
+                "model_revision": f"{model}-rev",
             })
 
     def _plugin(self, cfg, pool):
@@ -349,52 +351,65 @@ class DingoFSHiCacheTest(unittest.TestCase):
 
     def test_namespace_is_derived_from_model_identity_and_layout(self):
         members, _, _ = self._node("namespace")
-        cfg = self._cfg(members, model="org/model")
-        st = dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
-        self.assertEqual(
-            st._key_namespace,
-            dfkv_hicache.canonical_namespace(
-                "org/model",
-                dfkv_hicache.SGLANG_HICACHE_RAW_V1,
-                dtype="unknown",
-                block_tokens=64,
-                tp_size=8,
-                layout_fields={
-                    "page_size": 64,
-                    "dtype": "unknown",
-                    "dtype_tag": 0,
-                    "is_mla": True,
-                    "layer_num": 0,
-                    "head_num": 0,
-                    "head_dim": 0,
-                    "pcp_size": 1,
-                    "dcp_size": 1,
-                },
-            ),
+        expected = dfkv_hicache.canonical_namespace(
+            "org/model",
+            dfkv_hicache.SGLANG_HICACHE_V3,
+            model_revision="org/model-rev",
+            dtype="unknown",
+            block_tokens=64,
+            layout_fields={
+                "page_size": 64,
+                "dtype": "unknown",
+                "key_schema": 3,
+            },
         )
+        # Key schema v3: no compute topology and no model geometry, so any
+        # TP/PP shape and any declared layer/head numbers share it.
+        for tp_size, extra in ((8, {}), (1, {"layer_num": 78, "head_num": 1,
+                                              "head_dim": 576, "dp_size": 8})):
+            cfg = self._cfg(members, model="org/model", tp_size=tp_size)
+            cfg.extra_config.update(extra)
+            st = dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
+            self.assertEqual(st._key_namespace, expected, tp_size)
 
-    def test_bind_runtime_layout_separates_host_layouts(self):
+    def test_model_revision_is_required(self):
+        for revision in (None, "", "  "):
+            cfg = self._cfg("n=127.0.0.1:1")
+            if revision is None:
+                cfg.extra_config.pop("model_revision")
+            else:
+                cfg.extra_config["model_revision"] = revision
+            with self.subTest(revision=revision):
+                with self.assertRaisesRegex(
+                        ValueError, "model_revision is required"):
+                    dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
+
+    def test_bind_runtime_layout_cannot_be_disabled(self):
+        cfg = self._cfg("n=127.0.0.1:1")
+        cfg.extra_config["bind_runtime_layout"] = False
+        with self.assertRaisesRegex(ValueError, "can no longer be disabled"):
+            dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
+
+    def test_host_layout_is_bound_into_object_keys(self):
         """Pages of a pool in another host layout have the size of this
-        pool's and different bytes. Without bind_runtime_layout (the default)
-        they are served; with it they miss."""
+        pool's and different bytes: they miss. The same layout hits."""
         members, _, _ = self._node("layoutbind")
-        for bind, expected in ((None, [True]), (True, [False])):
-            model = f"layout-bind-{bind}"
-            pools, plugins = [], []
-            for layout in ("page_first", "page_first_direct"):
-                cfg = self._cfg(members, model=model)
-                if bind is not None:
-                    cfg.extra_config["bind_runtime_layout"] = bind
-                pool = FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE)
-                pool.layout = layout
-                pools.append(pool)
-                plugins.append(self._plugin(cfg, pool))
-            writer, reader = plugins
-            self.assertEqual(writer._bind_runtime_layout, bool(bind))
-            pools[0].fill_page(0, 0x5A)
-            idx = list(range(self.PAGE_SIZE))
-            self.assertEqual(writer.batch_set_v1(["p"], idx), [True])
-            self.assertEqual(reader.batch_get_v1(["p"], idx), expected, bind)
+        pools, plugins = [], []
+        for layout in ("page_first", "page_first_direct", "page_first"):
+            pool = FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE)
+            pool.layout = layout
+            pools.append(pool)
+            plugins.append(self._plugin(
+                self._cfg(members, model="layout-bind"), pool))
+        writer, other_layout, same_layout = plugins
+        self.assertTrue(writer._bind_runtime_layout)
+        pools[0].fill_page(0, 0x5A)
+        idx = list(range(self.PAGE_SIZE))
+        self.assertEqual(writer.batch_set_v1(["p"], idx), [True])
+        self.assertEqual(other_layout.batch_get_v1(["p"], idx), [False])
+        self.assertEqual(same_layout.batch_get_v1(["p"], idx), [True])
+        self.assertEqual(pools[2].page_bytes_at(0),
+                         bytes([0x5A]) * self.PAGE_BYTES)
 
     def test_prefill_cp_replicated_writer_key_cross_rank_roundtrip(self):
         members, _, _ = self._node("cpreplicated")
@@ -438,6 +453,116 @@ class DingoFSHiCacheTest(unittest.TestCase):
             with self.subTest(layout=layout):
                 with self.assertRaisesRegex(ValueError, message):
                     dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
+
+    # --- key schema v3: one key per replicated page across parallel shapes ---
+    def _shape(self, members, *, tp_rank, tp_size, pcp=None,
+               model="glm-shared", revision=None):
+        """One rank of an instance of the given attention-parallel shape.
+
+        Under DP attention SGLang hands the backend attn_tp_size as tp_size,
+        so TP8 with PCP4/DPA2 or PCP1/DPA8 shows tp_size=1 and TP8 with
+        PCP8/DPA1 shows tp_size=8.
+        """
+        cfg = self._cfg(members, tp_rank=tp_rank, tp_size=tp_size, model=model)
+        if revision is not None:
+            cfg.extra_config["model_revision"] = revision
+        if pcp is not None:
+            cfg.extra_config.update({
+                "pcp_size": pcp[0], "pcp_rank": pcp[1],
+                "prefill_cp_storage_layout": "replicated",
+            })
+        parallel = SimpleNamespace(
+            attn_tp_rank=tp_rank,
+            attn_cp_size=pcp[0] if pcp else 1,
+            attn_cp_rank=pcp[1] if pcp else 0,
+            attn_dcp_size=1,
+            attn_dcp_rank=0,
+            enable_prefill_cp=pcp is not None,
+            enable_dsa_cache_layer_split=False,
+        )
+        kv = FakeMlaPool(2, self.PAGE_BYTES, self.PAGE_SIZE)
+        indexer = FakeDSAIndexerPool(2, 1024, self.PAGE_SIZE)
+        with patch.object(dfkv_hicache, "_probe_parallel_context",
+                          return_value=(parallel, None)):
+            st = dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
+        st.register_mem_pool_host(kv)
+        st.register_mem_host_pool_v2(indexer, "indexer")
+        return st, kv, indexer
+
+    def _shape_put(self, st, kv, indexer, page_hash, kv_byte, idx_byte):
+        from sglang.srt.mem_cache.hicache_storage import PoolTransfer
+        kv.fill_page(0, kv_byte)
+        indexer.fill_page(0, idx_byte)
+        hi = list(range(self.PAGE_SIZE))
+        self.assertEqual(st.batch_set_v1([page_hash], hi), [True])
+        res = st.batch_set_v2([PoolTransfer(
+            name="indexer", host_indices=hi, keys=[page_hash])])
+        self.assertEqual(res["indexer"], [True])
+
+    def _shape_get(self, st, kv, indexer, page_hash):
+        from sglang.srt.mem_cache.hicache_storage import PoolTransfer
+        kv.zero()
+        indexer.zero()
+        hi = list(range(self.PAGE_SIZE))
+        kv_hit = st.batch_get_v1([page_hash], hi)
+        res = st.batch_get_v2([PoolTransfer(
+            name="indexer", host_indices=hi, keys=[page_hash])])
+        return (kv_hit[0], res["indexer"][0],
+                kv.page_bytes_at(0), indexer.page_bytes_at(0))
+
+    def test_replica_pages_roundtrip_across_pcp_dpa_shapes(self):
+        members, _, _ = self._node("crossshape")
+        pcp4 = self._shape(members, tp_rank=0, tp_size=1, pcp=(4, 0))
+        pcp8 = self._shape(members, tp_rank=5, tp_size=8, pcp=(8, 5))
+        pcp1 = self._shape(members, tp_rank=0, tp_size=1)
+        self.assertTrue(pcp4[0]._mla_replica_writer)
+        self.assertFalse(pcp8[0]._mla_replica_writer)
+        self.assertEqual(pcp4[0]._key_namespace, pcp8[0]._key_namespace)
+        self.assertEqual(pcp4[0]._key_namespace, pcp1[0]._key_namespace)
+        kv_a = bytes([0xA4]) * self.PAGE_BYTES
+        idx_a = bytes([0x4A]) * 1024
+        # PCP4/DPA2 writes; PCP8/DPA1 and PCP1/DPA8 load the same page.
+        self._shape_put(*pcp4, "page-a", 0xA4, 0x4A)
+        for reader in (pcp8, pcp1):
+            self.assertEqual(self._shape_get(*reader, "page-a"),
+                             (True, True, kv_a, idx_a))
+        # Reverse: PCP1/DPA8 writes; PCP4/DPA2 and PCP8/DPA1 load it.
+        kv_b = bytes([0xB1]) * self.PAGE_BYTES
+        idx_b = bytes([0x1B]) * 1024
+        self._shape_put(*pcp1, "page-b", 0xB1, 0x1B)
+        for reader in (pcp4, pcp8):
+            self.assertEqual(self._shape_get(*reader, "page-b"),
+                             (True, True, kv_b, idx_b))
+        # Another weights revision of the same served name misses.
+        other = self._shape(members, tp_rank=0, tp_size=1,
+                            revision="glm-shared-other-quant")
+        self.assertFalse(self._shape_get(*other, "page-a")[0])
+
+    def test_per_rank_state_misses_across_tp_sizes(self):
+        """A head-split pool (Kimi KDA state) keys each rank's share with the
+        split size: the same rank of another TP size misses, never reads a
+        share of the same length with other heads."""
+        from sglang.srt.mem_cache.hicache_storage import PoolTransfer
+        T, C = 4096, 512
+        members, _, _ = self._node("perrankshape")
+        stores = []
+        for tp_size in (16, 16, 8):
+            cfg = self._cfg(members, model="kimi-k3", tp_rank=3,
+                            tp_size=tp_size)
+            st = dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
+            st.register_mem_pool_host(FakeLogicalAnchorPool(self.PAGE_SIZE))
+            mamba = FakeHybridStatePool(1, T, C, self.PAGE_SIZE)
+            st.register_mem_host_pool_v2(mamba, "mamba")
+            stores.append((st, mamba))
+        hi = list(range(self.PAGE_SIZE))
+        writer, same, other = stores
+        writer[1].fill_page(0, 0x33)
+        self.assertEqual(writer[0].batch_set_v2([PoolTransfer(
+            name="mamba", host_indices=hi, keys=["k"])])["mamba"], [True])
+        self.assertEqual(same[0].batch_get_v2([PoolTransfer(
+            name="mamba", host_indices=hi, keys=["k"])])["mamba"], [True])
+        self.assertEqual(other[0].batch_get_v2([PoolTransfer(
+            name="mamba", host_indices=hi, keys=["k"])])["mamba"], [False])
 
     def test_rdma_depth_is_preserved_for_connection_fanout(self):
         members, _, _ = self._node("rdepth")
@@ -560,8 +685,8 @@ class DingoFSHiCacheTest(unittest.TestCase):
     def test_generic_get_roundtrip(self):
         # Generic (non zero-copy) set/get round-trips a page through dfkv.
         members, _, _ = self._node("gget")
-        cfg = self._cfg(members)
-        st = dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
+        st = self._plugin(self._cfg(members),
+                          FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE))
         payload = bytes((i * 7) & 0xFF for i in range(self.PAGE_BYTES))
         self.assertTrue(st.set("g0", payload))
         tgt = FlatBuf(self.PAGE_BYTES)
@@ -571,8 +696,8 @@ class DingoFSHiCacheTest(unittest.TestCase):
 
     def test_generic_batch_get(self):
         members, _, _ = self._node("gbget")
-        cfg = self._cfg(members)
-        st = dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
+        st = self._plugin(self._cfg(members),
+                          FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE))
         p0, p1 = bytes([1]) * self.PAGE_BYTES, bytes([2]) * self.PAGE_BYTES
         self.assertTrue(st.set("b0", p0))
         self.assertTrue(st.set("b1", p1))
@@ -822,30 +947,27 @@ class DingoFSHiCacheTest(unittest.TestCase):
         st._storage_pcp_rank = (
             0 if st.prefill_cp_storage_layout == "replicated"
             else st.pcp_rank)
+        if st.enable_pp:
+            # A stage of ten layers per PP rank unless stated.
+            st._pp_layers = kw.get(
+                "pp_layers", (10 * st.pp_rank, 10 * st.pp_rank + 10))
         st._pool_component_names = {"extra": ("all",)}
         st._pool_replicated = {"extra": True}
         return st
 
     def test_keys_use_canonical_binary_pool_schema(self):
+        key = shard_key
         mla = self._keyonly(is_mla=True)
         self.assertEqual(
             mla._keys(b"abc\x00\xff"),
-            [
-                dfkv_hicache.pool_key(
-                    b"abc\x00\xff", pool="kv", tp_size=8, tp_rank=-1,
-                    component="all")
-            ],
+            [key(b"abc\x00\xff", pool="kv", component="all")],
         )
         self.assertNotEqual(mla._keys(b"abc\x00\xff"), mla._keys(b"abc"))
         mha = self._keyonly(is_mla=False, tp_rank=2, tp_size=8)
         self.assertEqual(
             mha._keys("abc"),
-            [
-                dfkv_hicache.pool_key(
-                    "abc", pool="kv", tp_size=8, tp_rank=2, component="k"),
-                dfkv_hicache.pool_key(
-                    "abc", pool="kv", tp_size=8, tp_rank=2, component="v"),
-            ],
+            [key("abc", pool="kv", shard=(("tp", 8, 2),), component="k"),
+             key("abc", pool="kv", shard=(("tp", 8, 2),), component="v")],
         )
 
     def test_replicated_prefill_cp_uses_writer_key(self):
@@ -862,10 +984,51 @@ class DingoFSHiCacheTest(unittest.TestCase):
         self.assertEqual(rank0._keys("same-page"), rank7._keys("same-page"))
         self.assertEqual(
             rank7._keys("same-page"),
-            [dfkv_hicache.pool_key(
-                "same-page", pool="kv", tp_size=8, tp_rank=-1,
-                pcp_size=8, pcp_rank=0, component="all")],
+            [shard_key("same-page", pool="kv", component="all")],
         )
+
+    def test_replica_keys_ignore_compute_topology(self):
+        shapes = (
+            dict(tp_size=1, pcp_size=4, pcp_rank=0,
+                 prefill_cp_storage_layout="replicated"),
+            dict(tp_size=8, tp_rank=5, pcp_size=8, pcp_rank=5,
+                 prefill_cp_storage_layout="replicated"),
+            dict(tp_size=1),
+            dict(tp_size=8, tp_rank=3),
+        )
+        stores = [self._keyonly(**shape) for shape in shapes]
+        expected = [shard_key("page", pool="kv", component="all")]
+        for st in stores:
+            self.assertEqual(st._keys("page"), expected)
+            self.assertEqual(st._pool_keys("extra", "page"),
+                             stores[0]._pool_keys("extra", "page"))
+            self.assertEqual(st._draft_keys("page", 1),
+                             stores[0]._draft_keys("page", 1))
+
+    def test_per_rank_keys_name_the_share_with_its_split_size(self):
+        tp8 = self._keyonly(tp_rank=2, tp_size=8)
+        tp4 = self._keyonly(tp_rank=2, tp_size=4)
+        for st in (tp8, tp4):
+            st._pool_replicated["extra"] = False
+        self.assertEqual(
+            tp8._pool_keys("extra", "page"),
+            [shard_key("page", pool="extra",
+                                     shard=(("tp", 8, 2),), component="all")])
+        # Share 2 of a 4-way split holds other heads than share 2 of 8.
+        self.assertNotEqual(tp8._pool_keys("extra", "page"),
+                            tp4._pool_keys("extra", "page"))
+        # An MHA draft (two segments per page) is per-rank too.
+        self.assertEqual(
+            tp8._draft_keys("page", 2),
+            [shard_key("page", pool="draft",
+                                     shard=(("tp", 8, 2),), component=c)
+             for c in ("k", "v")])
+        # A TP-1 rank holds every head: no share.
+        tp1 = self._keyonly(tp_rank=0, tp_size=1, is_mla=False)
+        self.assertEqual(
+            tp1._keys("page"),
+            [shard_key("page", pool="kv", component=c)
+             for c in ("k", "v")])
 
     def test_keys_separate_pcp_and_dcp_physical_ranks(self):
         page_hash = b"same-page\x00hash"
@@ -877,17 +1040,11 @@ class DingoFSHiCacheTest(unittest.TestCase):
             key0 = rank0._keys(page_hash)[0]
             key1 = rank1._keys(page_hash)[0]
             self.assertNotEqual(key0, key1)
-            expected = {
-                "pcp_size": 2 if axis == "pcp" else 1,
-                "pcp_rank": 1 if axis == "pcp" else 0,
-                "dcp_size": 2 if axis == "dcp" else 1,
-                "dcp_rank": 1 if axis == "dcp" else 0,
-            }
             self.assertEqual(
                 key1,
-                dfkv_hicache.pool_key(
-                    page_hash, pool="kv", tp_size=8, tp_rank=-1,
-                    component="all", **expected))
+                shard_key(
+                    page_hash, pool="kv", shard=((axis, 2, 1),),
+                    component="all"))
 
     def test_multirank_pcp_dcp_require_explicit_in_range_rank(self):
         for axis in ("pcp", "dcp"):
@@ -939,68 +1096,54 @@ class DingoFSHiCacheTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no discovered layout"):
                 st._pool_keys("unsafe", "page")
 
-    def test_keys_mha_pp_on_encodes_pp_rank(self):
+    def test_keys_mha_pp_on_encodes_stage_layers(self):
+        key = shard_key
         pp0 = self._keyonly(
             is_mla=False, tp_rank=0, tp_size=8, pp_rank=0, pp_size=4)
         pp1 = self._keyonly(
             is_mla=False, tp_rank=0, tp_size=8, pp_rank=1, pp_size=4)
-        self.assertEqual(
-            pp0._keys("xyz"),
-            [
-                dfkv_hicache.pool_key(
-                    "xyz", tp_size=8, tp_rank=0,
-                    pp_size=4, pp_rank=0, component="k"),
-                dfkv_hicache.pool_key(
-                    "xyz", tp_size=8, tp_rank=0,
-                    pp_size=4, pp_rank=0, component="v"),
-            ],
-        )
-        self.assertEqual(
-            pp1._keys("xyz"),
-            [
-                dfkv_hicache.pool_key(
-                    "xyz", tp_size=8, tp_rank=0,
-                    pp_size=4, pp_rank=1, component="k"),
-                dfkv_hicache.pool_key(
-                    "xyz", tp_size=8, tp_rank=0,
-                    pp_size=4, pp_rank=1, component="v"),
-            ],
-        )
+        for st, layers in ((pp0, (0, 10)), (pp1, (10, 20))):
+            shard = (("tp", 8, 0), ("layers",) + layers)
+            self.assertEqual(
+                st._keys("xyz"),
+                [key("xyz", shard=shard, component="k"),
+                 key("xyz", shard=shard, component="v")])
         self.assertNotEqual(set(pp0._keys("xyz")), set(pp1._keys("xyz")))
 
-    def test_keys_mla_pp_on_encodes_pp_rank(self):
+    def test_keys_mla_pp_on_encodes_stage_layers(self):
         pp0 = self._keyonly(is_mla=True, pp_rank=0, pp_size=2)
         pp1 = self._keyonly(is_mla=True, pp_rank=1, pp_size=2)
         self.assertEqual(
             pp0._keys("h"),
-            [dfkv_hicache.pool_key(
-                "h", tp_size=8, tp_rank=-1,
-                pp_size=2, pp_rank=0, component="all")],
-        )
-        self.assertEqual(
-            pp1._keys("h"),
-            [dfkv_hicache.pool_key(
-                "h", tp_size=8, tp_rank=-1,
-                pp_size=2, pp_rank=1, component="all")],
-        )
+            [shard_key(
+                "h", shard=(("layers", 0, 10),), component="all")])
         self.assertNotEqual(pp0._keys("h"), pp1._keys("h"))
+        # Stages of two deployments that hold the same layers share keys,
+        # whatever their PP rank or size.
+        other = self._keyonly(is_mla=True, pp_rank=3, pp_size=4,
+                              pp_layers=(0, 10))
+        self.assertEqual(other._keys("h"), pp0._keys("h"))
 
-    def test_pool_keys_aux_pool_carries_pp_coordinate(self):
+    def test_pool_keys_aux_pool_carries_stage_layers(self):
         pp0 = self._keyonly(is_mla=True, pp_rank=0, pp_size=2)
-        pp1 = self._keyonly(is_mla=True, pp_rank=1, pp_size=2)
         self.assertEqual(
             pp0._pool_keys("extra", "p"),
-            [dfkv_hicache.pool_key(
-                "p", pool="extra", tp_size=8, tp_rank=-1,
-                pp_size=2, pp_rank=0, component="all")],
-        )
-        self.assertEqual(
-            pp1._pool_keys("extra", "p"),
-            [dfkv_hicache.pool_key(
-                "p", pool="extra", tp_size=8, tp_rank=-1,
-                pp_size=2, pp_rank=1, component="all")],
-        )
+            [shard_key(
+                "p", pool="extra", shard=(("layers", 0, 10),),
+                component="all")])
         self.assertEqual(pp0._pool_keys("kv", "p"), pp0._keys("p"))
+
+    def test_pp_keys_need_the_stage_layer_range(self):
+        st = self._keyonly(is_mla=True, pp_rank=0, pp_size=2)
+        del st._pp_layers
+        with self.assertRaisesRegex(RuntimeError, "layer range"):
+            st._keys("p")
+        pool = SimpleNamespace(start_layer=40, target_layer_num=39,
+                               layer_num=40)
+        st._note_stage_layers(pool)
+        self.assertEqual(st._pp_layers, (40, 79))
+        with self.assertRaisesRegex(RuntimeError, "no layer range"):
+            st._note_stage_layers(SimpleNamespace())
 
     def test_keys_pp_isolates_across_full_tp_pp_matrix(self):
         # Exhaustive: no two (tp_rank, pp_rank) pairs may produce the same key
@@ -1060,18 +1203,23 @@ class DingoFSHiCacheTest(unittest.TestCase):
         # stage holds a different KV slice for the same prefix. Before the fix,
         # _keys() ignored pp_rank and the stages overwrote each other.
         members, _, _ = self._node("pp")
-        pool0 = FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE)
+        def stage_pool(pp_rank):
+            pool = FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE)
+            pool.start_layer, pool.layer_num = 4 * pp_rank, 4
+            return pool
+
+        pool0 = stage_pool(0)
         pool0.fill_page(0, 0xAA)
         st0 = self._plugin(self._cfg(members, pp_rank=0, pp_size=2), pool0)
         st0.batch_set_v1(["shared"], list(range(self.PAGE_SIZE)))
         # pp_rank=1 writes a different payload for the same page_hash; with the
         # fix it must NOT clobber pp_rank=0's object.
-        pool1 = FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE)
+        pool1 = stage_pool(1)
         pool1.fill_page(0, 0xBB)
         st1 = self._plugin(self._cfg(members, pp_rank=1, pp_size=2), pool1)
         st1.batch_set_v1(["shared"], list(range(self.PAGE_SIZE)))
         # pp_rank=0 reads back its OWN bytes, not pp_rank=1's.
-        pool0_r = FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE)
+        pool0_r = stage_pool(0)
         st0_r = self._plugin(self._cfg(members, pp_rank=0, pp_size=2), pool0_r)
         self.assertEqual(st0_r.batch_get_v1(["shared"], list(range(self.PAGE_SIZE))),
                          [True])
@@ -1732,7 +1880,7 @@ class DfkvAccessLogTest(unittest.TestCase):
             "members": members,
             "dtype_tag": 0x46384534, "page_size": self.PAGE_SIZE,
             "layer_num": 78, "head_num": 1, "head_dim": 576,
-            "interface_v1": 1,
+            "interface_v1": 1, "model_revision": "test-rev",
         }
         ec.update(alog_extra)
         return HiCacheStorageConfig(
@@ -1793,7 +1941,7 @@ class DfkvAccessLogTest(unittest.TestCase):
         members = self._node("ag")
         path = os.path.join(self.tmp, "acc.{rank}.log")
         cfg = self._cfg(members, {"access_log": 1, "access_log_path": path})
-        st = self._plugin(cfg)
+        st = self._plugin(cfg, FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE))
         payload = bytes((i * 3) & 0xFF for i in range(self.PAGE_BYTES))
         self.assertTrue(st.set("g0", payload))
         self.assertIs(st.get("g0", FlatBuf(self.PAGE_BYTES)).__class__, FlatBuf)
@@ -1878,7 +2026,7 @@ class DfkvAccessLogTest(unittest.TestCase):
         members = self._node("af")
         path = os.path.join(self.tmp, "acc.{rank}.log")
         cfg = self._cfg(members, {"access_log": 1, "access_log_path": path})
-        st = self._plugin(cfg)
+        st = self._plugin(cfg, FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE))
         self.assertFalse(st.set("f0", None))  # value None -> "fail none"
 
         def _boom(*a, **k):
@@ -2209,7 +2357,7 @@ class DfkvClientRegistrationTest(unittest.TestCase):
             "mds_endpoints": mds, "mds_group": "t-grp",
             "dtype_tag": 0x46384534, "page_size": self.PAGE_SIZE,
             "layer_num": 78, "head_num": 1, "head_dim": 576,
-            "interface_v1": 1,
+            "interface_v1": 1, "model_revision": "test-rev",
         }
         if extra:
             ec.update(extra)
@@ -2283,7 +2431,7 @@ class DfkvClientRegistrationTest(unittest.TestCase):
             "members": "n1=127.0.0.1:1",
             "dtype_tag": 0x46384534, "page_size": self.PAGE_SIZE,
             "layer_num": 78, "head_num": 1, "head_dim": 576,
-            "interface_v1": 1,
+            "interface_v1": 1, "model_revision": "test-rev",
         }
         cfg = HiCacheStorageConfig(
             tp_rank=0, tp_size=8, is_mla_model=True, is_page_first_layout=False,
@@ -2388,7 +2536,7 @@ class PutRetryTest(unittest.TestCase):
             is_page_first_layout=False, model_name="glm-retry",
             extra_config={
                 "members": "n0=127.0.0.1:1",
-                "interface_v1": 1,
+                "interface_v1": 1, "model_revision": "test-rev",
             })
         with patch.object(dfkv_hicache, "_load_lib", return_value=fake):
             st = dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
@@ -2421,10 +2569,11 @@ class PutRetryTest(unittest.TestCase):
         self.assertEqual(st.recovered, [3])
 
     def test_persistent_failures_stay_false(self):
-        key = dfkv_hicache.pool_key(
-            "k0", pool="kv", tp_size=8, tp_rank=-1, component="all")
-        fake, calls = self._fake_lib(fail_always_keys={key})
+        failing = set()   # filled below: the key carries the pool's format tag
+        fake, calls = self._fake_lib(fail_always_keys=failing)
         st = self._plugin(fake)
+        key, = st._keys("k0")
+        failing.add(key)
         res = self._set(st, 4)
         self.assertEqual(res, [False, True, True, True])
         self.assertEqual(len(calls["put"]), 2)

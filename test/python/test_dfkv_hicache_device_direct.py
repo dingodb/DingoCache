@@ -31,6 +31,7 @@ import numpy as np  # noqa: E402
 from sglang.srt.mem_cache.hicache_storage import (  # noqa: E402
     HiCacheStorageConfig, PoolTransfer)
 import dfkv_hicache  # noqa: E402
+from dfkv_common import shard_key  # noqa: E402
 
 _FENCE_ENV = "DFKV_GPU_LOAD_FENCE"
 _saved_fence = None
@@ -568,7 +569,7 @@ class TestDeviceDirectEndToEnd(unittest.TestCase):
         extra = {
             "members": members, "dtype_tag": 0,
             "page_size": self.PAGE_SIZE, "layer_num": self.LAYER_NUM,
-            "head_num": 1, "head_dim": self.KV_DIM, "interface_v1": 1,
+            "head_num": 1, "head_dim": self.KV_DIM, "interface_v1": 1, "model_revision": "test-rev",
         }
         if rdma:
             # The node serves RDMA: the client must use it, not fall back.
@@ -739,6 +740,7 @@ class TestDeviceDirectEndToEnd(unittest.TestCase):
         of one batch_exists_v2 over 5 side pools."""
         st = self._plugin(self._node("existsv2"))
         st.mem_pool_host = _NumpyHostPool(4096)
+        st._note_pool_layout("kv", st.mem_pool_host)   # its keys' format tag
         pages = [f"e{i}" for i in range(256)]
         self.assertEqual(st.batch_set_v1(pages, list(range(256))),
                          [True] * 256)
@@ -777,6 +779,7 @@ class TestDeviceDirectEndToEnd(unittest.TestCase):
                 return None
 
         st.mem_pool_host = _LogicalAnchor()
+        st._note_pool_layout("kv", st.mem_pool_host)   # its keys' format tag
         st._anchor_notice_printed = True
         sample = "dfkv_rdma_client_adhoc_user_mr_total"
         counts = []
@@ -1023,16 +1026,13 @@ class TestDeviceDirectEndToEnd(unittest.TestCase):
         mla_draft = st._draft_keys(h, 1)
         self.assertEqual(
             mla_draft,
-            [dfkv_hicache.pool_key(
-                h, pool="draft", tp_size=2, tp_rank=-1,
-                pp_size=1, pp_rank=0, component="all")],
+            [shard_key(h, pool="draft", component="all")],
         )
         mha_draft = st._draft_keys(h, 2)
         self.assertEqual(
             mha_draft,
-            [dfkv_hicache.pool_key(
-                 h, pool="draft", tp_size=2, tp_rank=1,
-                 pp_size=1, pp_rank=0, component=component)
+            [shard_key(h, pool="draft", shard=(("tp", 2, 1),),
+                       component=component)
              for component in ("k", "v")],
         )
 
@@ -1119,9 +1119,7 @@ class TestDeviceDirectEndToEnd(unittest.TestCase):
         h = "abc123"
         self.assertEqual(
             st._pool_keys("draft_indexer", h),
-            [dfkv_hicache.pool_key(
-                h, pool="draft_indexer", tp_size=1, tp_rank=-1,
-                pp_size=1, pp_rank=0, component="all")],
+            [shard_key(h, pool="draft_indexer", component="all")],
         )
         self.assertNotEqual(st._pool_keys("draft_indexer", h), st._draft_keys(h, 1))
         self.assertNotEqual(st._pool_keys("draft_indexer", h), st._pool_keys("indexer", h))

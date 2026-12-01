@@ -38,7 +38,8 @@ def _cfg():
     return HiCacheStorageConfig(
         tp_rank=0, tp_size=8, is_mla_model=True, is_page_first_layout=False,
         model_name="glm-5.1",
-        extra_config={"members": MEMBERS, "interface_v1": 1})
+        extra_config={"members": MEMBERS, "interface_v1": 1,
+                      "model_revision": "rdma-e2e-rev"})
 
 
 def main():

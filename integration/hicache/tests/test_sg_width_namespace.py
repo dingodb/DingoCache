@@ -61,6 +61,7 @@ def _install_sglang_shim() -> None:
 _install_sglang_shim()
 
 import dfkv_hicache as H  # noqa: E402
+from dfkv_common import shard_key  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -455,8 +456,8 @@ class TestParallelCoordinates(unittest.TestCase):
         self.assertEqual(len(set(keys)), 10)
         self.assertEqual(
             keys[0],
-            H.pool_key("page", pool="kv", tp_size=8, tp_rank=-1,
-                       pcp_size=8, pcp_rank=3, component="l000"))
+            shard_key("page", pool="kv", shard=(("pcp", 8, 3),),
+                      component="l000"))
 
     def test_v1_single_object_api_fails_closed_on_a_layer_split_page(self):
         inst = _mk_instance(29)
@@ -468,20 +469,20 @@ class TestParallelCoordinates(unittest.TestCase):
         _mk_instance(29)._require_single_object_page("set")
         _mk_instance(29, mla=False)._require_single_object_page("get")
 
-    def test_packed_kv_pool_keys_are_unchanged(self):
-        # Guards the on-disk schema of every existing deployment.
+    def test_packed_kv_pool_keys_follow_key_schema_v3(self):
+        # Guards the on-disk schema (v3): a replica has no share, an MHA rank
+        # names its share of the heads with the split size.
         mla = _mk_instance(29)
         self.assertEqual(mla._sub(), 1)
         self.assertEqual(
             mla._keys("page"),
-            [H.pool_key("page", pool="kv", tp_size=8, tp_rank=-1,
-                        component="all")])
+            [shard_key("page", pool="kv", component="all")])
         kv = _mk_instance(29, mla=False)
         self.assertEqual(kv._sub(), 2)
         self.assertEqual(
             kv._keys("page"),
-            [H.pool_key("page", pool="kv", tp_size=8, tp_rank=3,
-                        component=c) for c in ("k", "v")])
+            [shard_key("page", pool="kv", shard=(("tp", 8, 3),),
+                       component=c) for c in ("k", "v")])
 
     def test_mla_writer_is_elected_per_physical_cp_shard(self):
         self.assertFalse(H._is_mla_replica_writer(True, 3, None, 1, 0))
@@ -549,14 +550,13 @@ class TestFlattenDeviceKeyNames(unittest.TestCase):
         sizes = [512] * nlayers
         return ptrs, sizes
 
-    def test_default_width_uses_canonical_v2_key(self):
+    def test_default_width_uses_canonical_v3_key(self):
         inst = _mk_instance(29)
         nl = 13
         ptrs, sizes = self._seglists(nl)
         stride, sks, sp, ss = inst._flatten_device(
             [b"hash\x00\xff"], [ptrs], [sizes])
-        base = H.pool_key(
-            b"hash\x00\xff", tp_size=8, tp_rank=-1, component="all")
+        base = shard_key(b"hash\x00\xff", component="all")
         self.assertEqual(sks, [H.sg_key(base, 29, 0)])
         self.assertEqual(stride, 1)
         self.assertEqual(len(sp[0]), nl)
@@ -567,8 +567,7 @@ class TestFlattenDeviceKeyNames(unittest.TestCase):
         ptrs, sizes = self._seglists(nl)
         stride, sks, sp, ss = inst._flatten_device(
             ["hash0"], [ptrs], [sizes])
-        base = H.pool_key(
-            "hash0", tp_size=8, tp_rank=-1, component="all")
+        base = shard_key("hash0", component="all")
         self.assertEqual(
             sks, [H.sg_key(base, 4, group) for group in range(4)])
         self.assertEqual(stride, 4)
@@ -583,14 +582,15 @@ class TestFlattenDeviceKeyNames(unittest.TestCase):
         inst.enable_pp = True
         inst.pp_size = 2
         inst.pp_rank = 1
+        inst._pp_layers = (5, 10)
         ptrs, sizes = self._seglists(3)
         stride, sks, sp, ss = inst._flatten_device(
             ["hash0"], [ptrs, ptrs], [sizes, sizes])
         expected = [
             H.sg_key(
-                H.pool_key(
-                    "hash0", tp_size=8, tp_rank=3,
-                    pp_size=2, pp_rank=1, component=component),
+                shard_key(
+                    "hash0", shard=(("tp", 8, 3), ("layers", 5, 10)),
+                    component=component),
                 4, 0,
             )
             for component in ("k", "v")
@@ -601,7 +601,7 @@ class TestFlattenDeviceKeyNames(unittest.TestCase):
 class TestSgBinaryAbi(unittest.TestCase):
     def test_sg_calls_keep_each_pointer_aligned_with_exact_length(self):
         key = H.sg_key(
-            H.pool_key(b"hash\x00\xff", component=b"all\x00\xfe"), 4, 0)
+            shard_key(b"hash\x00\xff", component=b"all\x00\xfe"), 4, 0)
         seen = []
 
         def assert_key(key_ptrs, key_lens):
@@ -673,8 +673,7 @@ class TestCrossWidthIsolation(unittest.TestCase):
         reader4 = _mk_instance(4)
         reader4._ring = ring
         sks, hits = self._probe(reader4, ["hashX"])
-        base = H.pool_key(
-            "hashX", tp_size=8, tp_rank=-1, component="all")
+        base = shard_key("hashX", component="all")
         self.assertEqual(sks, [H.sg_key(base, 4, 0)])
         self.assertEqual(hits, 0)
 
@@ -684,8 +683,7 @@ class TestCrossWidthIsolation(unittest.TestCase):
         reader = _mk_instance(4)
         reader._ring = ring
         sks, hits = self._probe(reader, ["hashX"])
-        base = H.pool_key(
-            "hashX", tp_size=8, tp_rank=-1, component="all")
+        base = shard_key("hashX", component="all")
         self.assertEqual(sks, [H.sg_key(base, 4, 0)])
         self.assertEqual(hits, 1)
 
@@ -695,8 +693,7 @@ class TestCrossWidthIsolation(unittest.TestCase):
         reader = _mk_instance(29)
         reader._ring = ring
         sks, hits = self._probe(reader, ["hashX"])
-        base = H.pool_key(
-            "hashX", tp_size=8, tp_rank=-1, component="all")
+        base = shard_key("hashX", component="all")
         self.assertEqual(sks, [H.sg_key(base, 29, 0)])
         self.assertEqual(hits, 1)
 

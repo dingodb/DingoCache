@@ -90,8 +90,9 @@ class _CaptureStore:
 
 
 def _decode_pool_key(wire):
-    """Strictly decode all self-delimiting fields in an actual PoolKey."""
-    magic = b"DFKVPOOL\x02"
+    """Strictly decode all self-delimiting fields in an actual PoolKey
+    (key schema v3)."""
+    magic = b"DFKVPOOL\x03"
     assert wire.startswith(magic)
     offset = len(magic)
 
@@ -106,9 +107,8 @@ def _decode_pool_key(wire):
 
     pool = field()
     page_hash = field()
-    # Exactly five (size, rank) pairs precede group_id/component.
-    axes = struct.unpack_from("<IiIiIiIiIi", wire, offset)
-    offset += 5 * 8
+    # The shard field (empty for a full replica) precedes group_id/component.
+    shard = field()
     group_id, = struct.unpack_from("<I", wire, offset)
     offset += 4
     component = field()
@@ -116,7 +116,7 @@ def _decode_pool_key(wire):
     return {
         "pool": pool,
         "page_hash": page_hash,
-        "axes": axes,
+        "shard": shard,
         "group_id": group_id,
         "component": component,
     }
@@ -245,7 +245,7 @@ def test_shared_prefix_dedup_routes_and_native_identity_have_no_request_lineage(
     for key in (*second_probe, *first_probe):
         decoded = _decode_pool_key(key)
         assert decoded["page_hash"]
-        assert decoded["axes"] == (1, -1, 1, 0, 1, 0, 1, 0, 1, 0)
+        assert decoded["shard"] == b""
         assert decoded["group_id"] == 0
     assert [_native_block_key(key) for key in second_probe[:2]] == [
         _native_block_key(key) for key in first_probe[:2]

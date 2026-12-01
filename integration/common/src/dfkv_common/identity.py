@@ -451,6 +451,91 @@ def pool_key(
     return prefix + hash_field + suffix
 
 
+_SHARD_POOL_MAGIC = b"DFKVPOOL\x03"
+# Canonical order of shard axes inside one key. "tp"/"pcp"/"dcp" carry
+# (size, index) of a rank-split share; "layers" carries an absolute
+# [begin, end) layer range.
+_SHARD_AXES = ("tp", "pcp", "dcp", "layers")
+SGLANG_HICACHE_V3 = "sglang-hicache/v3"
+VLLM_V3 = "vllm/v3"
+KEY_SCHEMA_V3 = 3
+
+
+def _shard_field(shard) -> bytes:
+    """Encode what part of a page an object holds; empty for a full replica.
+
+    ``shard`` is a sequence of ``(axis, a, b)`` in ``_SHARD_AXES`` order, each
+    axis at most once. For a rank axis ``a`` is the split size (>= 2: a split
+    of one is no split and must be omitted) and ``b`` the index in it; for
+    ``layers`` ``[a, b)`` is a non-empty absolute layer range. The size is in
+    the key, not only the index: share 1 of a 4-way and of an 8-way head split
+    are different bytes of the same length.
+    """
+    out = bytearray()
+    last = -1
+    for item in shard:
+        axis, a, b = item
+        if axis not in _SHARD_AXES:
+            raise ValueError(f"unknown shard axis {axis!r}")
+        order = _SHARD_AXES.index(axis)
+        if order <= last:
+            raise ValueError("shard axes must be unique and in canonical order")
+        last = order
+        _uint(a, 32, f"{axis} shard")
+        _uint(b, 32, f"{axis} shard")
+        if axis == "layers":
+            if a >= b:
+                raise ValueError("layers shard must be a non-empty range")
+        elif a < 2 or b >= a:
+            raise ValueError(
+                f"{axis} shard must satisfy size >= 2 and 0 <= index < size")
+        out += _field(axis) + struct.pack("<II", a, b)
+    return _field(bytes(out)) if out else struct.pack("<I", 0)
+
+
+def shard_key_affixes(
+    *,
+    pool: BytesLike = "kv",
+    shard=(),
+    group_id: int = 0,
+    component: BytesLike = "all",
+) -> tuple[bytes, bytes]:
+    """The bytes of a v3 object key before and after its page hash field.
+
+    A v3 key names an object by its content: the page hash, which share of
+    the page (``shard``, empty when every rank holds the same bytes) and the
+    component. It carries no compute topology, so instances of any TP, CP,
+    DP or PP shape that hold the same share address the same object.
+    """
+    pool_bytes = _required_bytes(pool, "pool")
+    component_bytes = _required_bytes(component, "component")
+    if len(component_bytes) > _MAX_COMPONENT_BYTES:
+        raise ValueError("component exceeds 256 bytes")
+    _uint(group_id, 32, "group_id")
+    return (
+        _SHARD_POOL_MAGIC + _field(pool_bytes),
+        b"".join((
+            _shard_field(tuple(shard)),
+            struct.pack("<I", group_id),
+            _field(component_bytes),
+        )),
+    )
+
+
+def shard_key(
+    page_hash: BytesLike,
+    *,
+    pool: BytesLike = "kv",
+    shard=(),
+    group_id: int = 0,
+    component: BytesLike = "all",
+) -> bytes:
+    """Encode one v3 (content-addressed) object key."""
+    prefix, suffix = shard_key_affixes(
+        pool=pool, shard=shard, group_id=group_id, component=component)
+    return prefix + pool_key_hash_field(page_hash) + suffix
+
+
 def sg_key(key: bytes, width: int, group: int) -> bytes:
     """Append self-delimiting scatter geometry to a binary logical key."""
     if not isinstance(key, bytes):

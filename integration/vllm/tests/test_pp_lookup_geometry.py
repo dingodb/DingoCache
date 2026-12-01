@@ -54,7 +54,9 @@ _METADATA = {
 
 
 def _md(pp_rank: int) -> KeyMetadata:
-    return KeyMetadata(**{**_METADATA, "pp_rank": pp_rank})
+    # Each stage holds its own absolute layers (key schema v3).
+    return KeyMetadata(**{**_METADATA, "pp_rank": pp_rank,
+                          "layers": (8 * pp_rank, 8 * pp_rank + 8)})
 
 
 def _onewire_key(md: KeyMetadata, h: BlockHash) -> bytes:

@@ -92,7 +92,7 @@ def _construct(extra):
 
 
 @pytest.mark.parametrize("key", ["modle_revision", "require_model_revison",
-                                 "share_across_dp_size", "tenantid"])
+                                 "tenantid"])
 def test_a_misspelt_identity_key_fails_startup(key):
     # Unread, its default would apply: deployments meant to be told apart
     # would share keys.

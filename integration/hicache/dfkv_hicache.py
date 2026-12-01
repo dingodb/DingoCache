@@ -30,17 +30,17 @@ from typing import List, Optional
 from sglang.srt.mem_cache.hicache_storage import HiCacheStorage, HiCacheStorageConfig
 from dfkv_common import (
     DfkvClientOptionsV2,
-    SGLANG_HICACHE_RAW_V1,
+    KEY_SCHEMA_V3,
+    SGLANG_HICACHE_V3,
     apply_rank_local_rail_affinity,
     canonical_namespace,
     reject_namespace_override,
     make_client_options_v2,
     make_key_array,
     make_key_buffer,
-    pool_key,
-    pool_key_affixes,
     pool_key_hash_field,
     sg_key,
+    shard_key_affixes,
 )
 from dfkv_common import cabi as dfkv_cabi
 from dfkv_common.client_metrics import read_native_snapshot
@@ -758,16 +758,12 @@ def _pool_transfer_result(cls, final, hit, restorable):
 
 
 @functools.lru_cache(maxsize=4096)
-def _key_frames(pool, components, tp_size, tp_rank, pcp_size, pcp_rank,
-                dcp_size, dcp_rank, pp_size, pp_rank):
-    """The pool_key affixes of each component: all of an object key but the
-    page hash field, validated and packed once per distinct set of
-    coordinates instead of once per key."""
+def _key_frames(pool, components, shard):
+    """The v3 key affixes of each component: all of an object key but the
+    page hash field, validated and packed once per distinct shard instead of
+    once per key."""
     return tuple(
-        pool_key_affixes(pool=pool, tp_size=tp_size, tp_rank=tp_rank,
-                         pcp_size=pcp_size, pcp_rank=pcp_rank,
-                         dcp_size=dcp_size, dcp_rank=dcp_rank,
-                         pp_size=pp_size, pp_rank=pp_rank, component=component)
+        shard_key_affixes(pool=pool, shard=shard, component=component)
         for component in components)
 
 
@@ -1085,10 +1081,14 @@ class DfkvHiCache(HiCacheStorage):
             # per hot round on the canary — write pressure that starved the
             # very reads the cache exists for). One batch_exist (collapsed by
             # the rendezvous) filters them out. backup_exist_gate=0 disables.
-            # Off by default because it changes every object key: see
-            # _pool_id() and docs/CONNECTORS.md.
-            self._bind_runtime_layout = _truthy(
-                cfg.get("bind_runtime_layout", False))
+            # Key schema v3 always binds the byte format of each pool into its
+            # object keys (_pool_id): same-size objects in another host layout
+            # or element type miss instead of loading as this pool's bytes.
+            if not _truthy(cfg.get("bind_runtime_layout", True)):
+                raise ValueError(
+                    "bind_runtime_layout can no longer be disabled: key schema "
+                    "v3 always keys objects by their pool's byte format")
+            self._bind_runtime_layout = True
             self._backup_exist_gate = _truthy(
                 cfg.get("backup_exist_gate",
                         os.environ.get("DFKV_BACKUP_EXIST_GATE", "1")))
@@ -1100,31 +1100,30 @@ class DfkvHiCache(HiCacheStorage):
             _tcfg.require_isolation_name(
                 self.model_identity, field="model_name")
             _page_size = int(cfg.get("page_size", 64))
-            _layer_num = int(cfg.get("layer_num", 0))
             _dtype = str(cfg.get(
                 "kv_cache_dtype", cfg.get("dtype_tag", "unknown")))
+            _revision = str(cfg.get("model_revision", "")).strip()
+            if not _revision:
+                raise ValueError(
+                    "extra_config.model_revision is required: with no model "
+                    "geometry in the namespace it is what tells two weights of "
+                    "one served name apart (e.g. <model>-<quant>-<version>)")
+            # Key schema v3: the namespace names the model, weights and KV
+            # format only. Compute topology (TP/DP/PP/CP sizes) is not in it;
+            # an object key carries the share of a page it holds (_shard).
+            # Model geometry (layers, heads) follows from the revision and is
+            # checked against the registered pools instead of keyed.
             self._key_namespace = canonical_namespace(
                 self.model_identity,
-                SGLANG_HICACHE_RAW_V1,
+                SGLANG_HICACHE_V3,
                 tenant_id=str(cfg.get("tenant_id", "default")),
-                model_revision=str(
-                    cfg.get("model_revision", self.model_identity)),
+                model_revision=_revision,
                 dtype=_dtype,
                 block_tokens=max(1, _page_size),
-                layer_count=max(1, _layer_num),
-                tp_size=self.tp_size,
-                dp_size=max(1, int(cfg.get("dp_size", 1))),
-                pp_size=self.pp_size,
                 layout_fields={
                     "page_size": _page_size,
                     "dtype": _dtype,
-                    "dtype_tag": int(cfg.get("dtype_tag", 0)),
-                    "is_mla": self.is_mla,
-                    "layer_num": _layer_num,
-                    "head_num": int(cfg.get("head_num", 0)),
-                    "head_dim": int(cfg.get("head_dim", 0)),
-                    "pcp_size": self.pcp_size,
-                    "dcp_size": self.dcp_size,
+                    "key_schema": KEY_SCHEMA_V3,
                 },
             )
             group = cfg.get("mds_group", "default")
@@ -1418,6 +1417,11 @@ class DfkvHiCache(HiCacheStorage):
         fields = ("dtype",) if device else _LAYOUT_FIELDS
         facts = _runtime_layout_facts(pool, fields) + tuple(extra)
         known = getattr(self, attr).setdefault(name, facts)
+        if known != facts and getattr(self, "_pool_logical", {}).get(name):
+            # A marker-only (logical anchor) registration holds no payload
+            # bytes; a later registration of the name with a layout replaces
+            # it (register_mem_host_pool_v2 drops the logical state).
+            getattr(self, attr)[name] = known = facts
         if known != facts:
             raise RuntimeError(
                 f"pool {name!r} registered again with another layout, dtype "
@@ -1479,6 +1483,7 @@ class DfkvHiCache(HiCacheStorage):
     def register_mem_pool_host(self, mem_pool_host):
         self._check_pool_dcp(mem_pool_host, "HiCache primary host pool")
         self._check_pool_page_size(mem_pool_host)
+        self._note_stage_layers(mem_pool_host)
         self._note_pool_layout("kv", mem_pool_host)
         if self.transport_mode == "rdma":
             import torch
@@ -1526,6 +1531,9 @@ class DfkvHiCache(HiCacheStorage):
             self.registered_pools = {}
         name = str(host_pool_name)
         self._check_pool_dcp(host_pool, f"HiCache host pool {name!r}")
+        if name in ("kv", "__default__") and getattr(
+                self, "_pp_layers", None) is None:
+            self._note_stage_layers(host_pool)
         self._note_pool_layout(
             "kv" if name in ("kv", "__default__") else name, host_pool)
         # Per-page component count for this pool. Multi-pool layouts are never
@@ -1897,7 +1905,14 @@ class DfkvHiCache(HiCacheStorage):
                 raise
             self.mem_pool_device_draft = mem_pool_device_draft
             self._note_load_device(mem_pool_device_draft)
-            self._note_pool_layout("draft", mem_pool_device_draft, device=True)
+            # The draft's own shape tags its keys: instances whose drafts
+            # differ (class, layer count) miss on the draft only and still
+            # share the target KV and indexer.
+            self._note_pool_layout(
+                "draft", mem_pool_device_draft, device=True,
+                extra=(("class", type(mem_pool_device_draft).__name__),
+                       ("layer_num",
+                        getattr(mem_pool_device_draft, "layer_num", None))))
             result.result = (
                 f"registered {registered} draft device region(s)"
                 if registered else "no draft device buffer registered")
@@ -1956,16 +1971,6 @@ class DfkvHiCache(HiCacheStorage):
 
 
     # --- canonical pool-key schema -----------------------------------------
-    def _storage_pcp(self, replicated: bool) -> tuple[int, int]:
-        """Return the CP coordinate encoded in one physical object key."""
-        rank = (
-            getattr(self, "_storage_pcp_rank", 0)
-            if replicated
-            and getattr(self, "prefill_cp_storage_layout", None) == "replicated"
-            else self.pcp_rank
-        )
-        return self.pcp_size, rank
-
     def _kv_components(self) -> tuple[str, ...]:
         """Components of one physical "kv" page object.
 
@@ -1994,20 +1999,67 @@ class DfkvHiCache(HiCacheStorage):
             )
 
     def _keys(self, page_hash: str | bytes, device: bool = False) -> List[bytes]:
-        tp = -1 if self.is_mla else self.tp_rank
-        pp = self.pp_rank if self.enable_pp else 0
-        pcp_size, pcp_rank = self._storage_pcp(self.is_mla)
         components = self._kv_components()
         frames = self._key_frames(
             self._pool_id("kv", len(components), device),
-            tuple(components), tp, pcp_size, pcp_rank, pp)
+            tuple(components), self.is_mla)
         return _keys_from_frames(frames, page_hash)
 
-    def _key_frames(self, pool, components, tp, pcp_size, pcp_rank, pp):
-        """pool_key affixes of one pool's components (validated once)."""
-        return _key_frames(pool, components, self.tp_size, tp, pcp_size,
-                           pcp_rank, self.dcp_size, self.dcp_rank,
-                           self.pp_size if self.enable_pp else 1, pp)
+    def _shard(self, replicated: bool) -> tuple:
+        """Which share of a page this rank's objects of one pool hold.
+
+        Empty for a full replica (every rank of every shape holds the same
+        bytes), so instances that differ only in compute topology address the
+        same object. Otherwise each axis that splits the page names this
+        rank's share, with the split size: a head split by TP, a CP split that
+        is not replicated (layer-split DSA), a DCP token split, and the
+        absolute layer range of a PP stage.
+        """
+        shard = []
+        if not replicated and self.tp_size > 1:
+            shard.append(("tp", self.tp_size, self.tp_rank))
+        if self.pcp_size > 1 and not (
+                replicated
+                and self.prefill_cp_storage_layout == "replicated"):
+            shard.append(("pcp", self.pcp_size, self.pcp_rank))
+        if self.dcp_size > 1:
+            shard.append(("dcp", self.dcp_size, self.dcp_rank))
+        if self.enable_pp:
+            shard.append(("layers",) + self._stage_layers())
+        return tuple(shard)
+
+    def _stage_layers(self) -> tuple[int, int]:
+        """Absolute [begin, end) layer range of this PP stage's pools."""
+        layers = getattr(self, "_pp_layers", None)
+        if layers is None:
+            raise RuntimeError(
+                "pipeline parallelism needs the stage's layer range "
+                "(start_layer/end_layer of the primary host pool) before "
+                "object keys can be built")
+        return layers
+
+    def _note_stage_layers(self, host_pool) -> None:
+        """Record the PP stage's absolute layer range from its primary pool:
+        ``start_layer`` and the count of target layers (``target_layer_num``
+        when an MTP draft is fused into the pool, else ``layer_num``). The
+        pool's ``end_layer`` is not used: SGLang pools disagree on whether it
+        is inclusive."""
+        if not getattr(self, "enable_pp", False):
+            return
+        begin = getattr(host_pool, "start_layer", None)
+        count = getattr(host_pool, "target_layer_num", None)
+        if count is None:
+            count = getattr(host_pool, "layer_num", None)
+        if begin is None or not count or int(count) <= 0:
+            raise RuntimeError(
+                "pipeline parallelism: the primary host pool states no layer "
+                f"range (start_layer={begin!r}, layer count={count!r}); "
+                "object keys name a stage's share by its absolute layers")
+        self._pp_layers = (int(begin), int(begin) + int(count))
+
+    def _key_frames(self, pool, components, replicated: bool):
+        """v3 key affixes of one pool's components (validated once)."""
+        return _key_frames(pool, components, self._shard(replicated))
 
     def _sub(self) -> int:
         return len(self._kv_components())
@@ -3055,13 +3107,9 @@ class DfkvHiCache(HiCacheStorage):
         if pool_name in ("kv", "__default__"):
             return self._keys(page_hash, device)
         components = self._pool_components(pool_name)
-        pp = self.pp_rank if self.enable_pp else 0
-        replicated = self._pool_is_replicated(pool_name)
-        tp = -1 if replicated else self.tp_rank
-        pcp_size, pcp_rank = self._storage_pcp(replicated)
         frames = self._key_frames(
             self._pool_id(pool_name, len(components), device),
-            tuple(components), tp, pcp_size, pcp_rank, pp)
+            tuple(components), self._pool_is_replicated(pool_name))
         return _keys_from_frames(frames, page_hash)
 
     def _pool_sub(self, pool_name: str) -> int:
@@ -3413,14 +3461,11 @@ class DfkvHiCache(HiCacheStorage):
     def _draft_keys(
         self, page_hash: str | bytes, sub: int,
     ) -> List[bytes]:
-        pp = self.pp_rank if self.enable_pp else 0
         replicated = sub == 1
-        tp = -1 if replicated else self.tp_rank
-        pcp_size, pcp_rank = self._storage_pcp(replicated)
         components = ("all",) if replicated else ("k", "v")
         frames = self._key_frames(
             self._pool_id("draft", len(components), True),
-            components, tp, pcp_size, pcp_rank, pp)
+            components, replicated)
         return _keys_from_frames(frames, page_hash)
 
     def batch_set_v1_device_draft(self, keys, device_indices, extra_info=None) -> List[bool]:
