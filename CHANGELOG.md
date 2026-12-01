@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Docs: `docs/CONNECTORS.md` states that a client is not used across
+  `fork()`: RDMA connections, QPs, MRs and registered memory belong to the
+  process that created them (the client does not call `ibv_fork_init`), so a
+  child started with fork()+exec() or spawn creates its own client.
 - Tools: `python -m dfkv_common.replay_policy` replays the ordered prefix
   paths of a replay-trace capture against LRU, FIFO and CLOCK, each also with
   the two chain-aware orders (a request's pages tail first; evicting a page

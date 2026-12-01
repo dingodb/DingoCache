@@ -153,6 +153,13 @@ memory 留余量。pool acquisition、pin/register、CUDA copy 或 stream sync �
 归还后释放其余 pool slot 并记录 driver 释放错误；`fork()` 后的 child 拒绝使用
 parent 继承的 CUDA pool 状态。
 
+**进程 fork**：client（`dfkv_open_v*` 句柄 / `KVClient` / 连接器实例）不跨
+`fork()` 使用。RDMA 连接、QP、MR 和注册的内存属于创建它的进程；client 不调用
+`ibv_fork_init`，child 继承到的这些句柄既不能用于读写，也不能由 child 析构。
+需要多进程时用 `fork()`+`exec()`（或 spawn）启动子进程，在子进程里新建 client；
+parent 建的 client 只由 parent 使用和关闭。
+TCP 传输同样按此约定，不依赖继承的 socket 状态。
+
 #### 1.2.1 逻辑块上限、connection class 与 receive budget
 
 `DFKV_RDMA_MAX_BLOCK_BYTES` 是逻辑安全上限。每次 data Acquire 取当前
