@@ -258,7 +258,7 @@ class ReplayLineageTest(unittest.TestCase):
         result = _only(_project([_request("r", [truncated])], _history(_native(root))))
         self.assertEqual(result["reason"], "invalid_child_block_hash")
         self.assertIsNone(result["child_native_key"])
-        for key in (_object_key(child) + b"route-anchor", b"DFKVPOOL\x02bad"):
+        for key in (_object_key(child) + b"route-anchor", b"DFKVPOOL\x03bad"):
             with self.subTest(key_length=len(key)):
                 result = _only(_project([
                     _request("r", [_object(child, root, object_key=key)])

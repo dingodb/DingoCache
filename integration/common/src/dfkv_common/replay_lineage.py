@@ -21,11 +21,11 @@ from __future__ import annotations
 import re
 import struct
 
-from .identity import pool_key_affixes, pool_key_hash_field
+from .identity import pool_key_hash_field, shard_key_affixes
 from .replay_trace import block_key_filename
 
 SCHEMA_VERSION = 1
-_POOL_MAGIC = b"DFKVPOOL\x02"
+_POOL_MAGIC = b"DFKVPOOL\x03"
 _NATIVE_KEY = re.compile(r"[0-9a-f]{48}\Z")
 _PLACEMENT_SOURCES = {"offloaded", "placement", "route_anchor"}
 
@@ -69,19 +69,41 @@ def _history(history_inventory):
     return known, error
 
 
+def _shard_axes(encoded):
+    """Decode a v3 shard field's ``(axis, a, b)`` entries, None if malformed."""
+    shard, offset = [], 0
+    while offset < len(encoded):
+        if len(encoded) - offset < 4:
+            return None
+        size = struct.unpack_from("<I", encoded, offset)[0]
+        offset += 4
+        if size == 0 or len(encoded) - offset < size + 8:
+            return None
+        try:
+            axis = encoded[offset:offset + size].decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        offset += size
+        a, b = struct.unpack_from("<II", encoded, offset)
+        offset += 8
+        shard.append((axis, a, b))
+    return tuple(shard)
+
+
 def _pool_affixes(object_key, child_hash):
-    """Return affixes only for an exact canonical vLLM PoolKey encoding."""
+    """Return affixes only for an exact canonical vLLM PoolKey encoding
+    (key schema v3)."""
     if not isinstance(object_key, bytes) or not object_key.startswith(_POOL_MAGIC):
         return None
     offset = len(_POOL_MAGIC)
 
-    def field():
+    def field(allow_empty=False):
         nonlocal offset
         if len(object_key) - offset < 4:
             return None
         size = struct.unpack_from("<I", object_key, offset)[0]
         offset += 4
-        if size == 0 or size > len(object_key) - offset:
+        if (size == 0 and not allow_empty) or size > len(object_key) - offset:
             return None
         value = object_key[offset:offset + size]
         offset += size
@@ -91,23 +113,18 @@ def _pool_affixes(object_key, child_hash):
     page_hash = field()
     if pool is None or page_hash != child_hash.hex().encode("ascii"):
         return None
-    if len(object_key) - offset < 44:
+    shard = field(allow_empty=True)
+    shard = None if shard is None else _shard_axes(shard)
+    if shard is None or len(object_key) - offset < 4:
         return None
-    axes = struct.unpack_from("<IiIiIiIiIiI", object_key, offset)
-    offset += 44
+    group_id = struct.unpack_from("<I", object_key, offset)[0]
+    offset += 4
     component = field()
     if component is None or len(component) > 256 or offset != len(object_key):
         return None
     try:
-        prefix, suffix = pool_key_affixes(
-            pool=pool,
-            dp_size=axes[0], dp_rank=axes[1],
-            tp_size=axes[2], tp_rank=axes[3],
-            pcp_size=axes[4], pcp_rank=axes[5],
-            dcp_size=axes[6], dcp_rank=axes[7],
-            pp_size=axes[8], pp_rank=axes[9],
-            group_id=axes[10], component=component,
-        )
+        prefix, suffix = shard_key_affixes(
+            pool=pool, shard=shard, group_id=group_id, component=component)
     except (TypeError, ValueError):
         return None
     if object_key != prefix + pool_key_hash_field(child_hash.hex()) + suffix:

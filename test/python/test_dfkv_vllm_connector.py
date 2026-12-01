@@ -600,6 +600,7 @@ class LogicalChunkNamespaceTest(unittest.TestCase):
             pp_size=2,
             pp_rank=1,
             group_id=5,
+            layers=(30, 60),
         )
         chunk_hash = bytes(range(32))
         generated = PoolKey(metadata, chunk_hash).to_bytes()

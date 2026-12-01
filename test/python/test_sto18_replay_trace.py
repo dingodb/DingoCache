@@ -919,7 +919,7 @@ class ConnectorTraceConstructionTest(unittest.TestCase):
             attn_dp_rank=0, attn_cp_size=1, attn_cp_rank=0)
         cfg = dfkv_hicache.HiCacheStorageConfig(
             tp_rank=0, tp_size=1, is_mla_model=False, model_name="dp-trace",
-            extra_config={"members": "n0=127.0.0.1:1", "interface_v1": 1,
+            extra_config={"members": "n0=127.0.0.1:1", "interface_v1": 1, "model_revision": "test-rev",
                           "client_stats_poll_s": 0, "dp_size": 0})
         trace_coordinates = []
 
@@ -936,7 +936,8 @@ class ConnectorTraceConstructionTest(unittest.TestCase):
             writer_type.from_env.side_effect = capture_trace
             connector = dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
         self.assertEqual(trace_coordinates[0]["dp_size"], 1)
-        self.assertEqual(namespace.call_args.kwargs["dp_size"], 1)
+        # Key schema v3: the namespace carries no DP (or other compute) size.
+        self.assertNotIn("dp_size", namespace.call_args.kwargs)
         self.assertIsNone(connector._replay_trace)
 
 

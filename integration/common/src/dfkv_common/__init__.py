@@ -7,9 +7,12 @@ from .cabi import (
     make_key_buffer,
 )
 from .identity import (
+    KEY_SCHEMA_V3,
     LMCACHE_RAW_V1,
     SGLANG_HICACHE_RAW_V1,
+    SGLANG_HICACHE_V3,
     VLLM_RAW_V1,
+    VLLM_V3,
     NamespaceDescriptor,
     ObjectDescriptor,
     PoolKind,
@@ -22,6 +25,8 @@ from .identity import (
     pool_key_affixes,
     pool_key_hash_field,
     sg_key,
+    shard_key,
+    shard_key_affixes,
     tenant_hash,
 )
 from .rail_affinity import (
@@ -36,7 +41,12 @@ __all__ = [
     "make_client_options_v2",
     "make_key_array",
     "make_key_buffer",
+    "KEY_SCHEMA_V3",
     "LMCACHE_RAW_V1",
+    "SGLANG_HICACHE_V3",
+    "VLLM_V3",
+    "shard_key",
+    "shard_key_affixes",
     "SGLANG_HICACHE_RAW_V1",
     "VLLM_RAW_V1",
     "NamespaceDescriptor",

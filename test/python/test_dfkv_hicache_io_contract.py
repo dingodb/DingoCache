@@ -19,6 +19,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", "integration", "hicache"))
 
 import dfkv_hicache  # noqa: E402
+from dfkv_common import shard_key  # noqa: E402
 from sglang.srt.mem_cache.hicache_storage import (  # noqa: E402
     HiCacheStorageConfig, PoolTransfer)
 
@@ -680,7 +681,7 @@ class DpAttentionKeysAreShared(unittest.TestCase):
             attn_dp_rank=attn_dp_rank, attn_cp_size=1, attn_cp_rank=0)
         cfg = HiCacheStorageConfig(
             tp_rank=1, tp_size=4, is_mla_model=False, model_name="dp-test",
-            extra_config={"members": "n0=127.0.0.1:1", "interface_v1": 1,
+            extra_config={"members": "n0=127.0.0.1:1", "interface_v1": 1, "model_revision": "test-rev",
                           "client_stats_poll_s": 0})
         with unittest.mock.patch.object(dfkv_hicache, "_load_lib",
                                         return_value=_OpenOnlyLib()), \
@@ -690,6 +691,8 @@ class DpAttentionKeysAreShared(unittest.TestCase):
             st = dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
         st._pool_component_names = {"state": ("temporal",)}
         st._pool_replicated = {"state": False}
+        st._note_pool_layout("kv", _HostPool(components=2, nbytes=4096))
+        st._note_pool_layout("state", _HostPool(components=1, nbytes=4096))
         return st
 
     def test_same_attention_shard_in_two_dp_groups_shares_keys(self):
@@ -700,8 +703,9 @@ class DpAttentionKeysAreShared(unittest.TestCase):
         self.assertEqual(group0._pool_keys("state", "p"),
                          group1._pool_keys("state", "p"))
         self.assertEqual(group0._keys("p"), [
-            dfkv_hicache.pool_key("p", pool="kv", tp_size=4, tp_rank=1,
-                                  component=c) for c in ("k", "v")])
+            shard_key("p", pool=group0._pool_id("kv", 2),
+                      shard=(("tp", 4, 1),), component=c)
+            for c in ("k", "v")])
 
 
 class KeysArePackedOnce(unittest.TestCase):
@@ -712,12 +716,11 @@ class KeysArePackedOnce(unittest.TestCase):
         st = _plugin(is_mla=False, tp_size=8, tp_rank=3)
         st._pool_component_names = {"state": ("temporal", "conv0")}
         st._pool_replicated = {"state": False}
-        expected = [dfkv_hicache.pool_key(f"q{i}", pool="kv", tp_size=8,
-                                          tp_rank=3, component=c)
+        shard = (("tp", 8, 3),)
+        expected = [shard_key(f"q{i}", pool="kv", shard=shard, component=c)
                     for i in range(100) for c in ("k", "v")]
-        expected_side = [dfkv_hicache.pool_key(f"q{i}", pool="state",
-                                               tp_size=8, tp_rank=3,
-                                               component=c)
+        expected_side = [shard_key(f"q{i}", pool="state", shard=shard,
+                                   component=c)
                          for i in range(100) for c in ("temporal", "conv0")]
         calls = []
 
@@ -730,12 +733,9 @@ class KeysArePackedOnce(unittest.TestCase):
         frames = getattr(dfkv_hicache, "_key_frames", None)
         if frames is not None:
             frames.cache_clear()
-        affixes = getattr(dfkv_hicache, "pool_key_affixes", None)
         with unittest.mock.patch.object(
-                dfkv_hicache, "pool_key", counted(dfkv_hicache.pool_key)), \
-                unittest.mock.patch.object(
-                    dfkv_hicache, "pool_key_affixes",
-                    counted(affixes) if affixes else None, create=True):
+                dfkv_hicache, "shard_key_affixes",
+                counted(dfkv_hicache.shard_key_affixes)):
             keys = [sk for i in range(100) for sk in st._keys(f"q{i}")]
             side = [sk for i in range(100)
                     for sk in st._pool_keys("state", f"q{i}")]
@@ -870,7 +870,7 @@ class ExtraConfigThroughTheBackend(unittest.TestCase):
     def _backend(self, **extra):
         cfg = HiCacheStorageConfig(
             tp_rank=0, tp_size=1, is_mla_model=True, model_name="cfg-test",
-            extra_config={"members": "n0=127.0.0.1:1", "interface_v1": 1,
+            extra_config={"members": "n0=127.0.0.1:1", "interface_v1": 1, "model_revision": "test-rev",
                           "client_stats_poll_s": 0, **extra})
         with unittest.mock.patch.object(dfkv_hicache, "_load_lib",
                                         return_value=_OpenOnlyLib()):
@@ -1072,9 +1072,9 @@ class _LaidOutHostPool(_HostPool):
 
 
 class RuntimeLayoutBinding(unittest.TestCase):
-    """bind_runtime_layout: objects of a pool with another byte format (same
-    size, so the exact-size read accepts them) are not served as this
-    pool's. Off by default: then the keys are exactly today's."""
+    """bind_runtime_layout (always on under key schema v3): objects of a pool
+    with another byte format (same size, so the exact-size read accepts
+    them) are not served as this pool's."""
 
     def _plugin(self, store, pool, bind):
         st = _plugin(is_mla=False, _lib=store, transport_mode="tcp",
@@ -1089,20 +1089,6 @@ class RuntimeLayoutBinding(unittest.TestCase):
         reader = self._plugin(store, reader_pool, bind)
         self.assertEqual(writer.batch_set_v1(["page"], [0]), [True])
         return reader.batch_get_v1(["page"], [0]), reader.batch_exists(["page"])
-
-    def test_default_keys_are_unchanged(self):
-        st = self._plugin(_ObjectStore(), _LaidOutHostPool("page_first"),
-                          bind=False)
-        self.assertEqual(st._keys("page"), [
-            dfkv_hicache.pool_key("page", pool="kv", tp_size=1, tp_rank=0,
-                                  component=c) for c in ("k", "v")])
-
-    def test_without_binding_another_layout_is_served(self):
-        # The hazard the switch closes: same size, other byte order, a hit.
-        got = self._write_then_read(_LaidOutHostPool("page_first"),
-                                    _LaidOutHostPool("page_first_direct"),
-                                    bind=False)
-        self.assertEqual(got, ([True], 1))
 
     def test_another_layout_or_dtype_misses(self):
         for reader in (_LaidOutHostPool("page_first_direct"),

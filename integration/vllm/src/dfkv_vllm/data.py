@@ -8,7 +8,7 @@
 import hashlib
 
 from collections.abc import Iterable, MutableSequence, Sequence
-from dfkv_common import pool_key_affixes, pool_key_hash_field
+from dfkv_common import pool_key_hash_field, shard_key_affixes
 from dataclasses import dataclass
 from itertools import product
 
@@ -167,6 +167,12 @@ class KeyMetadata:
     pp_rank: int
     group_id: int = 0
     pool_name: str = "kv"
+    # How many distinct TP shares the group's objects split into, 0 for
+    # tp_size. A GQA group with fewer KV heads than TP ranks has one share
+    # per head group, the same in every TP size that keeps one head per rank.
+    tp_shares: int = 0
+    # Absolute [begin, end) layers of this PP stage; None without PP.
+    layers: tuple[int, int] | None = None
 
 
 @dataclass(order=True)
@@ -192,6 +198,8 @@ class PoolKey:
                 self.key_metadata.pp_rank,
                 self.key_metadata.group_id,
                 self.key_metadata.pool_name,
+                self.key_metadata.tp_shares,
+                self.key_metadata.layers,
                 self.chunk_hash,
             )
         )
@@ -201,21 +209,37 @@ class PoolKey:
         return prefix + pool_key_hash_field(self.chunk_hash) + suffix
 
 
+def key_shard(md: KeyMetadata) -> tuple:
+    """Which share of a block ``md``'s objects hold (key schema v3).
+
+    Empty for a full replica (an MLA latent without CP), so instances that
+    differ only in TP or DP address the same object. A TP share is named by
+    its index among the group's distinct shares together with their count;
+    PCP/DCP shards hold interleaved tokens of a block and keep their
+    coordinates; a PP stage names its absolute layer range.
+    """
+    shard = []
+    if md.tp_rank >= 0:
+        shares = md.tp_shares or md.tp_size
+        if shares > 1:
+            shard.append(("tp", shares, md.tp_rank))
+    if md.pcp_size > 1:
+        shard.append(("pcp", md.pcp_size, md.pcp_rank))
+    if md.dcp_size > 1:
+        shard.append(("dcp", md.dcp_size, md.dcp_rank))
+    if md.pp_size > 1:
+        if md.layers is None:
+            raise ValueError("a PP stage's keys need its absolute layer range")
+        shard.append(("layers", *md.layers))
+    return tuple(shard)
+
+
 def key_affixes(md: KeyMetadata) -> tuple[bytes, bytes]:
     """The bytes of ``md``'s keys before and after the chunk hash field:
     ``PoolKey(md, h).to_bytes() == prefix + pool_key_hash_field(h) + suffix``."""
-    return pool_key_affixes(
+    return shard_key_affixes(
         pool=md.pool_name,
-        dp_size=md.dp_size,
-        dp_rank=md.dp_rank,
-        tp_size=md.tp_size,
-        tp_rank=md.tp_rank,
-        pcp_size=md.pcp_size,
-        pcp_rank=md.pcp_rank,
-        dcp_size=md.dcp_size,
-        dcp_rank=md.dcp_rank,
-        pp_size=md.pp_size,
-        pp_rank=md.pp_rank,
+        shard=key_shard(md),
         group_id=md.group_id,
         component=VLLM_RAW_LAYOUT.decode("ascii"),
     )

@@ -78,7 +78,7 @@ logger = init_logger(__name__)
 # kv_connector_extra_config keys that select the stored bytes' identity (a
 # near-miss of one fails startup) and keys read as integers.
 EXTRA_CONFIG_IDENTITY_KEYS = (
-    "model_revision", "require_model_revision", "share_across_dp_sizes",
+    "model_revision", "require_model_revision",
     "tenant_id", "enable_cross_layers_blocks")
 EXTRA_CONFIG_INTEGER_KEYS = (
     "batch_concurrency", "mds_poll_ms", "recv_workers", "load_window_keys",
