@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 2.45.2 — 2026-12-01
+
+- Release: tools and documentation only; `dfkv_server`, `dfkv_mds` and the
+  client library behave as in 2.45.1.
 - Docs: `docs/CONNECTORS.md` states that a client is not used across
   `fork()`: RDMA connections, QPs, MRs and registered memory belong to the
   process that created them (the client does not call `ibv_fork_init`), so a
