@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.45.3 — 2026-12-02
+
 - Key schema v3 (HiCache and vLLM connectors; one cold start on upgrade, no
   migration). The namespace names the model, weights revision and KV format
   only: no TP, DP, PP, PCP or DCP size, and no per-rank geometry (layers,
