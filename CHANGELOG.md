@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Tools: `python -m dfkv_common.replay_policy` replays the ordered prefix
+  paths of a replay-trace capture against LRU, FIFO and CLOCK, each also with
+  the two chain-aware orders (a request's pages tail first; evicting a page
+  drops its descendants), and reports the reusable prefix per capacity. On
+  five synthetic multi-turn workloads chain awareness gained at most 1.5
+  points for LRU and 3.5 for CLOCK at 5% capacity, about nothing at 15-40%,
+  so no chain-aware eviction is added. On a production capture the result
+  is an approximation (probe paths, not the store's own writes); see
+  `docs/design/replay-trace.md`.
 - Bench: `dfkv_bench` prints a `DIAG_PULL` line per phase with the
   pull-read PREPARE, READ and standalone RELEASE counts and the fused-release
   counters, so a run shows whether `DFKV_RDMA_FUSED_PULL_RELEASE` took effect.

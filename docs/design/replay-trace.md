@@ -193,3 +193,42 @@ Current limitations are explicit: native EXIST/REMOVE have no public per-item
 memory address kind is unavailable at the native item boundary; historical
 parents and live inventory are not discovered; routing/membership generations are
 outside this slice; and no actual production capture/replay verdict is asserted.
+
+## Eviction-order comparison (`replay_policy`)
+
+`dfkv_common.replay_policy` replays ordered prefix paths against a simulated
+cache and reports, per policy and capacity, the **reusable prefix**: pages
+present in an unbroken run from the head when the request arrives, next to the
+object hit rate. Each request probes from the head, reads the reusable prefix
+and writes the rest; rewriting a present page does not move it. Base policies
+are LRU, FIFO and CLOCK (second chance on a read bit); each also runs with the
+two chain-aware variants: `reverse` (a request's reads and
+writes go tail first, so its head ends up newest) and `cascade` (evicting a page
+drops every cached page whose path runs through it). It models eviction order
+only, not engine extents, segments, admission, relocation budget or routing.
+
+`python -m dfkv_common.replay_policy --capacity N [--capacity M ...] TRACE...`
+takes every generation of one capture, refuses one that does not validate
+(an unknown initial inventory is accepted: the simulation starts empty), uses
+the primary `batch_exists` events' ordered page hashes as requests, and prints
+one JSON row per policy and capacity.
+
+On five synthetic multi-turn workloads (Zipf-shared system prompts of 8–256
+pages, 4–64 new pages per turn, 50–500 interleaved conversations, 15,000
+requests each; capacity 5%, 15% and 40% of the unique pages), chain awareness
+changes little where it would be cheap:
+
+| base | best chain-aware gain, capacity 5% | at 15% / 40% |
+|---|---|---|
+| LRU | `reverse` +1.5 points of reusable fraction | ≤ +0.1 |
+| CLOCK | `cascade` +3.5, `reverse` +1.7 | ≤ +1.0 |
+| FIFO | `cascade` +12.3 | ≤ +5.4 |
+
+LRU and CLOCK keep shared heads because every continuation re-reads them; only
+pure insertion order loses heads in bulk. `cascade` needs the server to know
+each object's parent, which no request carries. These are synthetic results.
+On a production capture the command gives an approximation, not a verdict: a
+probe's path starts where the connector began probing (possibly after pages it
+holds locally), the store's writes come from the connector's backups rather
+than from the probes, and parents are known only within one probe (disjoint
+calls are not stitched, see above).
