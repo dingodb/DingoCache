@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `dfkv_disk_route_probe` and the `LogStore` continuous-prefix replay
+  validation harness (`deploy/validation/lse_prefix_replay_smoke.py`) to verify
+  canonical intra-node Ketama disk routing, contiguous prefix hits, and LSE
+  eviction/ghost telemetry without legacy slab dependencies.
 - Expose per-disk `LogStore` eviction quality counters
   (`dfkv_lse_evicted_unread_total`, `dfkv_lse_inline_evicted_records_total`,
   `dfkv_lse_relocated_reread_total`) to distinguish write-once pollution,

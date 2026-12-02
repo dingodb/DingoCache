@@ -184,6 +184,9 @@ install(FILES CMakeLists.txt Makefile Dockerfile .dockerignore
 # --- tests ---
 if(DFKV_BUILD_TESTS)
   enable_testing()
+  add_executable(dfkv_disk_route_probe
+    ${CMAKE_CURRENT_SOURCE_DIR}/deploy/validation/disk_route_probe.cc)
+  target_link_libraries(dfkv_disk_route_probe PRIVATE dfkv_core)
   add_executable(dfkv_slab_fixture_repack
     ${CMAKE_CURRENT_SOURCE_DIR}/test/support/slab_fixture_repack_main.cc)
   target_link_libraries(dfkv_slab_fixture_repack PRIVATE dfkv_core)
@@ -548,6 +551,12 @@ if(DFKV_BUILD_TESTS)
       COMMAND ${PYTHON3}
               ${CMAKE_CURRENT_SOURCE_DIR}/test/python/test_dfkv_drain.py
               ${CMAKE_BINARY_DIR})
+    add_test(NAME python_lse_prefix_replay
+      COMMAND ${PYTHON3} -m unittest test_lse_prefix_replay
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test/python)
+    set_tests_properties(python_lse_prefix_replay PROPERTIES
+      TIMEOUT 90
+      ENVIRONMENT "DFKV_BUILD=${CMAKE_BINARY_DIR};DFKV_ROUTE_PROBE=$<TARGET_FILE:dfkv_disk_route_probe>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/integration/common/src:${CMAKE_CURRENT_SOURCE_DIR}/deploy/validation")
   endif()
 
   # CLI tools integration smoke (dfkv_server + dfkv_smoke + dfkvctl)
