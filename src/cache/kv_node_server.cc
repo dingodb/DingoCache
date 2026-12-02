@@ -742,6 +742,9 @@ std::string KvNodeServer::MetricsText() const {
   metric("dfkv_cache_miss_total", "counter", "Range (GET) ops that missed", m_cache_miss());
   metric("dfkv_exist_hit_total", "counter", "Exist checks that hit", m_exist_hit());
   metric("dfkv_exist_miss_total", "counter", "Exist checks that missed", m_exist_miss());
+  metric("dfkv_exist_batch_requests_total", "counter",
+         "kExistBatch requests answered (their keys count in dfkv_exist_*)",
+         exist_batch_requests_.load(std::memory_order_relaxed));
   {
     static const char* kModes[2] = {"set", "refresh"};
     static const char* kResults[8] = {"miss",      "hit_unprotected",
@@ -1695,6 +1698,9 @@ Status KvNodeServer::ProcessRequestForKey(
       if (samp) exist_lat_.Observe(NowSec() - t0);
       break;
     }
+    case WireOp::kExistBatch:
+      st = ProcessExistBatch(key, length, payload, payload_len, out_data);
+      break;
     case WireOp::kRetain:
       st = ProcessRetain(key, length, payload, payload_len, out_data);
       break;
@@ -1888,6 +1894,35 @@ Status KvNodeServer::ProcessRemovedWithinAges(const BlockKey& prefix_key,
     net::PutU32(&(*out_data)[4 + i * 8], removed[i]);
     net::PutU32(&(*out_data)[8 + i * 8], written[i]);
   }
+  return Status::kOk;
+}
+
+// kExistBatch (op 27): kExist for every key of the request, one reply byte
+// each. Lookups only, as kExist: no retention refresh.
+Status KvNodeServer::ProcessExistBatch(const BlockKey& prefix_key,
+                                       uint64_t count, const char* payload,
+                                       uint64_t payload_len,
+                                       std::string* out_data) {
+  if (out_data == nullptr || count == 0 || count > kExistBatchMaxKeys ||
+      payload == nullptr ||
+      payload_len != kExistBatchHeaderBytes + count * kExistBatchKeyBytes ||
+      net::GetU32(payload) != count)
+    return Status::kInvalid;
+  exist_batch_requests_.fetch_add(1, std::memory_order_relaxed);
+  out_data->assign(static_cast<size_t>(count), '\0');
+  const char* k = payload + kExistBatchHeaderBytes;
+  size_t hit = 0, miss = 0;
+  for (uint64_t i = 0; i < count; ++i, k += kExistBatchKeyBytes) {
+    ValueMetadata metadata;
+    const Status st = LookupForKey(
+        BlockKey{net::GetU64(k), net::GetU64(k + 8), prefix_key.tenant_hash},
+        &metadata);
+    hit += st == Status::kOk;
+    miss += st == Status::kNotFound;
+    (*out_data)[static_cast<size_t>(i)] = static_cast<char>(st);
+  }
+  exist_hit_.fetch_add(hit, std::memory_order_relaxed);
+  exist_miss_.fetch_add(miss, std::memory_order_relaxed);
   return Status::kOk;
 }
 

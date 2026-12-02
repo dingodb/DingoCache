@@ -541,24 +541,23 @@ class ExistsV2Window(unittest.TestCase):
         self.assertEqual(
             st.batch_exists_v2(self.PAGES, self._transfers()).kv_hit_pages, 0)
 
-    def test_side_pools_are_probed_in_one_round_trip(self):
-        # One native existence call for the KV prefix and one for all side
-        # pools; there was one call per side pool.
+    def test_kv_and_side_pools_are_probed_in_one_round_trip(self):
+        # One native existence call for the KV keys and every side pool's
+        # keys of every page; without retention nothing else.
         st = self._plugin(self._present(dsa_missing=set(), swa_pages={9}))
         calls = []
         probe = st._batch_exist_flat
         st._batch_exist_flat = (
-            lambda sks, renew=True: calls.append(len(sks)) or probe(sks))
+            lambda sks, renew=True: calls.append((len(sks), renew))
+            or probe(sks))
         res = st.batch_exists_v2(self.PAGES, self._transfers())
         self.assertEqual(res.kv_hit_pages, 10)
-        self.assertEqual(calls, [10, 20])
+        self.assertEqual(calls, [(30, False)])
 
-    def test_pools_after_an_empty_prefix_get_no_verdict(self):
+    def test_pools_after_an_empty_prefix_get_no_verdict_and_no_renewal(self):
         # dsa leaves no usable prefix (page 1 missing): the reference stops
-        # there and swa gets no verdict. With retention on the ring every side
-        # pool is probed by one batched REFRESH, so swa is renewed with dsa
-        # over the KV-present pages: a probe that does not renew is a per-key
-        # kExist on the wire, 25-30x the cost.
+        # there and swa gets no verdict. The probe does not renew; the
+        # REFRESH after it covers the KV and the judged dsa, not swa.
         present = self._present(dsa_missing={0}, swa_pages=set(range(10)))
         st = self._plugin(present)
         st._has_retain = True
@@ -569,24 +568,48 @@ class ExistsV2Window(unittest.TestCase):
         self.assertEqual(res.kv_hit_pages, 0)
         self.assertNotIn("swa", res.extra_pool_hit_pages)
         self.assertNotIn("dsa", res.extra_pool_hit_pages)
-        # KV prefix, then one call for both side pools; both renew.
-        self.assertEqual([renew for renew, _ in probes], [True, True])
-        side = probes[1][1]
-        self.assertTrue(any(b"dsa" in sk for sk in side), "dsa probed")
-        self.assertTrue(any(b"swa" in sk for sk in side), "swa probed")
+        self.assertEqual([renew for renew, _ in probes], [False, True])
+        probed, renewed = probes[0][1], probes[1][1]
+        self.assertTrue(any(b"swa" in sk for sk in probed), "swa probed")
+        self.assertEqual(len(renewed), 19)  # 10 KV + dsa pages 2..10
+        self.assertFalse(any(b"swa" in sk for sk in renewed), "swa not renewed")
 
-    def test_side_probe_is_a_refresh_not_a_per_key_exist(self):
-        # The side-pool probe must not ask for renew=False: that is the
-        # per-key kExist path. Only two native calls, both renewing.
-        st = self._plugin(self._present(dsa_missing=set(), swa_pages={9}))
+    def test_renewal_covers_the_kv_prefix_of_judged_pools_only(self):
+        # KV present on pages 1..6 and 8..10: the KV found on every queried
+        # page is renewed, as batch_exists does; dsa (judged) over the KV
+        # prefix 1..6 only, swa over its present pages within it.
+        missing = {6}
+
+        def present(sk):
+            for i, page in enumerate(self.PAGES):
+                if page.encode() in sk:
+                    if b"swa" in sk:
+                        return i in {3, 9}
+                    return b"dsa" in sk or i not in missing
+            raise AssertionError(sk)
+        st = self._plugin(present)
+        st._has_retain = True
+        probes = []
+        st._batch_exist_flat = lambda sks, renew=True: (
+            probes.append((renew, list(sks))) or [present(sk) for sk in sks])
+        res = st.batch_exists_v2(self.PAGES, self._transfers())
+        self.assertEqual(res.kv_hit_pages, 4)
+        self.assertEqual([renew for renew, _ in probes], [False, True])
+        renewed = probes[1][1]
+        kv = [sk for sk in renewed if b"dsa" not in sk and b"swa" not in sk]
+        self.assertEqual(len(kv), 9)
+        self.assertEqual(len([sk for sk in renewed if b"dsa" in sk]), 6)
+        self.assertEqual(len([sk for sk in renewed if b"swa" in sk]), 1)
+
+    def test_a_full_miss_renews_nothing(self):
+        st = self._plugin(lambda sk: False)
         st._has_retain = True
         renews = []
-        probe = st._batch_exist_flat
-        st._batch_exist_flat = (
-            lambda sks, renew=True: renews.append(renew) or probe(sks))
+        st._batch_exist_flat = lambda sks, renew=True: (
+            renews.append(renew) or [False] * len(sks))
         self.assertEqual(
-            st.batch_exists_v2(self.PAGES, self._transfers()).kv_hit_pages, 10)
-        self.assertEqual(renews, [True, True])
+            st.batch_exists_v2(self.PAGES, self._transfers()).kv_hit_pages, 0)
+        self.assertEqual(renews, [False])
 
     def test_restorable_lengths_are_reported_when_sglang_has_the_field(self):
         import dataclasses

@@ -130,7 +130,8 @@ dfkvctl stat <ip:port>                        # 单节点原始 /metrics 文本�
 | `dfkv_server_ring_eligible` | gauge | 本节点在心跳里自报的 placement eligibility：健康盘不少于 `DFKV_DEGRADED_MIN_DISKS`（默认 1），且（有 RDMA listener 时）至少一条健康 rail。健康盘不足后恒为 0 直到进程重启；TCP-only 节点也输出 |
 | `dfkv_server_degraded` | gauge | 1：有盘 store 终态故障，节点在其余盘上照常服务、留在 placement（坏盘的 key 由健康盘承接，先未命中、重写后命中）。告警 `DfkvServerDegraded` |
 | `dfkv_cache_put_total` / `dfkv_cache_hit_total` / `dfkv_cache_miss_total` | counter | PUT / GET 命中 / GET 未命中 |
-| `dfkv_exist_hit_total` / `dfkv_exist_miss_total` | counter | Exist 命中 / 未命中 |
+| `dfkv_exist_hit_total` / `dfkv_exist_miss_total` | counter | Exist 命中 / 未命中（按 key 计，含 `kExistBatch` 里的 key） |
+| `dfkv_exist_batch_requests_total` | counter | 回答过的 `kExistBatch`（op 27，一次请求查多个 key，不续期）请求数；2.46 起的客户端在 `BatchExist` 和不支持 retain 时的 REFRESH 回退里使用 |
 | `dfkv_remove_memory_entries` / `dfkv_remove_memory_covered_seconds` | gauge | 近期删除记忆（`DFKV_REMOVE_MEMORY_MS`，DEPLOY §4c-4，只在打开时输出）：记着的 key 数 / 往回多久内的删除节点都知道（启动以来，或丢掉的最新一条之后，至多保留时长） |
 | `dfkv_remove_memory_dropped_total` | counter | 记忆满了丢掉的记录（之后节点知道的时间段变短） |
 | `dfkv_removed_within_ages_requests_total` | counter | 回答过的 `kRemovedWithinAges`（op 26，DEPLOY §4c-6）请求数；客户端没开 `DFKV_RING_READBACK_REWRITE` 时保持 0 |

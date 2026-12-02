@@ -4102,7 +4102,8 @@ void KVClient::RetainNode(const std::string& node, uint64_t tenant,
     sub.reserve(idx.size() - from);
     for (size_t m = from; m < idx.size(); ++m) sub.push_back(bkeys[idx[m]]);
     std::vector<char> ex;
-    const std::vector<Status> sts = t_->ExistMany(node, sub, &ex);
+    std::vector<Status> sts = ExistBatchOnNode(node, sub, &ex);
+    if (sts.empty()) sts = t_->ExistMany(node, sub, &ex);
     for (size_t m = 0; m < sub.size(); ++m) {
       const Status st = m < sts.size() ? sts[m] : Status::kInvalid;
       uint8_t code = kRetError;
@@ -5098,6 +5099,54 @@ std::string PernodeKeyFingerprintForTest(const std::string& key) {
 }  // namespace testing
 
 
+std::vector<Status> KVClient::ExistBatchOnNode(
+    const std::string& node, const std::vector<BlockKey>& keys,
+    std::vector<char>* exists) {
+  constexpr uint64_t kRecheckMs = 60000;
+  {
+    std::lock_guard<std::mutex> lk(no_exist_batch_mu_);
+    const auto it = no_exist_batch_until_.find(node);
+    if (it != no_exist_batch_until_.end()) {
+      if (NowMs() < it->second) return {};
+      no_exist_batch_until_.erase(it);
+    }
+  }
+  exists->assign(keys.size(), 0);
+  std::vector<Status> sts(keys.size(), Status::kInvalid);
+  size_t begin = 0;
+  while (begin < keys.size()) {
+    // One request: up to kExistBatchMaxKeys keys of one tenant.
+    size_t end = begin + 1;
+    while (end < keys.size() && end - begin < kExistBatchMaxKeys &&
+           keys[end].tenant_hash == keys[begin].tenant_hash)
+      ++end;
+    const size_t n = end - begin;
+    std::string out;
+    Status st = t_->ExistBatch(node, keys[begin].tenant_hash, n,
+                               EncodeExistBatchPayload(&keys[begin], n), &out);
+    if (st == Status::kInvalid) {
+      // No op 27 there (a node older than 2.46).
+      std::lock_guard<std::mutex> lk(no_exist_batch_mu_);
+      no_exist_batch_until_[node] = NowMs() + kRecheckMs;
+      return {};
+    }
+    if (st == Status::kOk && out.size() != n) st = Status::kIOError;
+    for (size_t i = 0; i < n; ++i) {
+      Status key_st = st;
+      if (st == Status::kOk) {
+        const uint8_t raw = static_cast<uint8_t>(out[i]);
+        key_st = raw > static_cast<uint8_t>(Status::kInvalid)
+                     ? Status::kIOError
+                     : static_cast<Status>(raw);
+      }
+      sts[begin + i] = key_st;
+      (*exists)[begin + i] = key_st == Status::kOk ? 1 : 0;
+    }
+    begin = end;
+  }
+  return sts;
+}
+
 std::vector<bool> KVClient::BatchExistDirectRouted(
     const std::vector<std::string>& keys, std::vector<Status>* statuses,
     const KvRouteKeys* route_keys) {
@@ -5107,22 +5156,60 @@ std::vector<bool> KVClient::BatchExistDirectRouted(
   const bool pernode_on = PernodeOn();
   std::chrono::steady_clock::time_point call_t0;
   if (pernode_on) call_t0 = std::chrono::steady_clock::now();
-  if (!t_->pipelined()) {  // TCP: parallelize across items with our own threads
-    const bool drain = t_drain_pass;
-    const std::string* route = t_route_to;
-    RunParallel(N, BatchWorkers(N), [&](size_t i) {
-      ReadRouteScope scope(drain, route);
-      e[i] = ExistDirectRouted(keys[i], &raw[i], RouteKeyAt(route_keys, i))
-                 ? 1
-                 : 0;
+  if (!t_->pipelined()) {
+    // TCP: one kExistBatch exchange per node, the nodes in parallel; keys of
+    // a node without the op are probed one by one on our own threads.
+    std::map<std::string, std::vector<size_t>> by_node;
+    std::vector<std::string> routes = RouteReads(
+        N, [&](size_t i) -> const std::string& { return keys[i]; },
+        [&](size_t i) { return RouteKeyAt(route_keys, i); }, RouteOp::kExist);
+    for (size_t i = 0; i < N; ++i)
+      if (!routes[i].empty()) by_node[routes[i]].push_back(i);
+    std::vector<std::pair<std::string, std::vector<size_t>>> groups(
+        by_node.begin(), by_node.end());
+    std::vector<char> per_key(groups.size(), 0);
+    RunParallel(groups.size(), BatchWorkers(groups.size()), [&](size_t g) {
+      const std::string& node = groups[g].first;
+      const std::vector<size_t>& idx = groups[g].second;
+      if (!health_.Healthy(node, NowMs())) return;
+      std::vector<BlockKey> bkeys;
+      bkeys.reserve(idx.size());
+      for (size_t k : idx) bkeys.push_back(block_key_(keys[k]));
+      std::vector<char> ex;
+      const std::vector<Status> sts = ExistBatchOnNode(node, bkeys, &ex);
+      if (sts.empty()) {
+        per_key[g] = 1;
+        return;
+      }
+      ReportPeer(node, sts);
+      for (size_t m = 0; m < idx.size(); ++m) {
+        raw[idx[m]] = sts[m];
+        e[idx[m]] = ex[m];
+      }
+    });
+    // The node's health was asked once, above: asking again per key would
+    // be refused while this call holds the node's trial.
+    std::vector<size_t> rest;
+    for (size_t g = 0; g < groups.size(); ++g)
+      if (per_key[g])
+        rest.insert(rest.end(), groups[g].second.begin(),
+                    groups[g].second.end());
+    RunParallel(rest.size(), BatchWorkers(rest.size()), [&](size_t r) {
+      const size_t i = rest[r];
+      bool exists = false;
+      raw[i] = t_->Exist(routes[i], block_key_(keys[i]), &exists);
+      ReportPeer(routes[i], raw[i]);
+      e[i] = raw[i] == Status::kOk && exists ? 1 : 0;
     });
     if (statuses) *statuses = std::move(raw);
     return std::vector<bool>(e.begin(), e.end());
   }
-  // RDMA: shard each node's keys across pooled connections. ExistMany is
-  // served key-by-key on one QP; a single-node ring would otherwise serialize
-  // thousands of scheduler probes before any KV load can start. Keep original
-  // indices in every shard so result ordering is unchanged.
+  // RDMA: shard each node's keys across pooled connections; a shard is one
+  // kExistBatch exchange per kExistBatchMaxKeys keys. A node without the op
+  // gets ExistMany, served key-by-key on one QP: sharding keeps a single-node
+  // ring from serializing thousands of scheduler probes before any KV load
+  // can start. Keep original indices in every shard so result ordering is
+  // unchanged.
   std::unique_ptr<PernodeStat> unrouted;
   if (pernode_on) unrouted = std::make_unique<PernodeStat>();
   std::map<std::string, std::vector<size_t>> by_node;
@@ -5164,8 +5251,9 @@ std::vector<bool> KVClient::BatchExistDirectRouted(
     std::string shard_dev;
     std::chrono::steady_clock::time_point pn_t0;
     if (pernode_on) pn_t0 = std::chrono::steady_clock::now();
-    std::vector<Status> sts =
-        t_->ExistMany(node, bkeys, &ex, pernode_on ? &shard_dev : nullptr);
+    std::vector<Status> sts = ExistBatchOnNode(node, bkeys, &ex);
+    if (sts.empty())
+      sts = t_->ExistMany(node, bkeys, &ex, pernode_on ? &shard_dev : nullptr);
     if (pernode_on) {
       const uint64_t us = static_cast<uint64_t>(
           std::chrono::duration<double, std::micro>(

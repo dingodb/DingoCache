@@ -765,8 +765,8 @@ class TestDeviceDirectEndToEnd(unittest.TestCase):
             f"[measure] batch_exists_v2, 256 pages x 5 side pools: "
             f"{calls:g} native exist calls, {ms:.2f} ms "
             f"(retention {st._has_retain})\n")
-        # KV probe and one side-pool probe (a batched REFRESH on a ring with
-        # retention, which also renews).
+        # One probe for the KV and every side pool (lookups only), and one
+        # REFRESH renewing what the answer used.
         self.assertEqual(calls, 2)
 
     def test_marker_io_registers_no_memory_per_batch(self):

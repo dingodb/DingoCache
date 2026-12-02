@@ -68,6 +68,15 @@ Status RdmaTransport::Retain(const std::string& node, uint64_t tenant_hash,
                    count, payload.data(), payload.size(), out);
 }
 
+Status RdmaTransport::ExistBatch(const std::string& node, uint64_t tenant_hash,
+                                 uint64_t count, const std::string& payload,
+                                 std::string* out) {
+  if (out == nullptr || count == 0 || count > kExistBatchMaxKeys)
+    return Status::kInvalid;
+  return RoundTrip(node, WireOp::kExistBatch, BlockKey{0, 0, tenant_hash}, 0,
+                   count, payload.data(), payload.size(), out);
+}
+
 Status RdmaTransport::RemovedWithin(const std::string& node,
                                     uint64_t tenant_hash, uint64_t count,
                                     const std::string& payload,

@@ -337,6 +337,7 @@ const char* WireOpLogName(uint8_t op) {
     case WireOp::kRetain: return "retain";
     case WireOp::kRemovedWithin: return "removed_within";
     case WireOp::kRemovedWithinAges: return "removed_within_ages";
+    case WireOp::kExistBatch: return "exist_batch";
     default: return "unknown";
   }
 }
@@ -3120,7 +3121,8 @@ Status RdmaTransport::RoundTrip(const std::string& node, WireOp op,
     const uint64_t response_bound =
         op == WireOp::kMembers || op == WireOp::kRetain ||
                 op == WireOp::kRemovedWithin ||
-                op == WireOp::kRemovedWithinAges
+                op == WireOp::kRemovedWithinAges ||
+                op == WireOp::kExistBatch
             ? rdma::kV2ControlResponseMax
             : 0;
     if (ok && !conn->Decode(
