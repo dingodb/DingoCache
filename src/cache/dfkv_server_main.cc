@@ -35,8 +35,8 @@
 #include "utils/metrics_http.h"
 #include "utils/wire_limits.h"
 #ifdef DFKV_WITH_RDMA
-#include "cache/store_engine.h"
 #include "cache/rdma_server.h"
+#include "cache/store_engine.h"
 #include "transport/rdma_health.h"
 #endif
 
@@ -439,7 +439,7 @@ int main(int argc, char** argv) {
     }
     const char* begin = text.data();
     const char* end = begin + text.size();
-    const auto parsed = std::from_chars(begin, end, *out);
+    const std::from_chars_result parsed = std::from_chars(begin, end, *out);
     if (parsed.ec != std::errc{} || parsed.ptr != end ||
         *out > std::numeric_limits<size_t>::max()) {
       DFKV_LOG_ERROR(std::string(param) + " must be a size_t integer, got '" +

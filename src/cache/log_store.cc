@@ -569,6 +569,9 @@ uint64_t LogStore::GhostNowSec() const {
 void LogStore::RecordEvictionGhostLocked(const BlockKey& key) {
   if (!eviction_ghost_) return;
   const uint64_t settled_at_sec = GhostNowSec();
+  // Eviction ghost history is optional observability metadata; contain STL node
+  // allocation failure here so segment reclaim and inline eviction never abort
+  // or propagate std::bad_alloc into storage paths.
   try {
     if (eviction_ghost_->RecordEviction(key, settled_at_sec)) {
       ++ghost_recorded_;
@@ -2552,7 +2555,7 @@ bool LogStore::InlineReclaimLocked(Lock& lk, uint32_t* out) {
         it->second.loc == Location{victim, s.incarnation, r.offset_blocks})
       keys.push_back(r.key);
   }
-  for (const auto& k : keys) {
+  for (const BlockKey& k : keys) {
     EvictLocked(k, false, /*corrupt_drop=*/false, /*inline_reclaim=*/true);
   }
   if (!SyncCopiesLocked(lk, victim)) return false;
@@ -2826,6 +2829,13 @@ StoreEngine::EvictionGhostReadWitness LogStore::CaptureEvictionGhostRead(
   const std::lock_guard<std::mutex> lk(mu_);
   if (!Serving()) {
     witness.result = EvictionGhostReadWitness::Result::kUnavailable;
+    return witness;
+  }
+  // A currently indexed key cannot be an eviction miss; returning kNoHistory
+  // avoids hashing into eviction_ghost_ on disk hits and prevents a re-inserted
+  // key that later drops on payload CRC mismatch from matching older history.
+  if (index_.find(key) != index_.end()) {
+    witness.result = EvictionGhostReadWitness::Result::kNoHistory;
     return witness;
   }
   const uint64_t now_sec = GhostNowSec();

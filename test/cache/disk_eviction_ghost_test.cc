@@ -1,6 +1,5 @@
 #include "cache/disk_eviction_ghost.h"
 
-#include <gtest/gtest.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -16,9 +15,13 @@
 #include <utility>
 #include <vector>
 
+// Third-party headers.
+#include <gtest/gtest.h>
+
 #include "cache/disk_cache_group.h"
 #include "cache/kv_node_server.h"
 #include "cache/log_store.h"
+#include "cache/ram_tier.h"
 #include "cache/store_engine.h"
 #include "common/kv_types.h"
 #include "common/status.h"
@@ -30,6 +33,25 @@ class KvNodeServerTestPeer {
  public:
   static std::unique_ptr<KvNodeServer> Make(DiskCacheGroup::Options options) {
     return std::unique_ptr<KvNodeServer>(new KvNodeServer(std::move(options)));
+  }
+
+  static void EnableWriteAroundRam(KvNodeServer* server) {
+    RamTier::Options opt;
+    opt.bytes = 16ULL * 4096ULL;
+    opt.large_reserve_bytes = 0;
+    opt.reclaim_interval_ms = 0;
+    opt.is_persisted = [server](const BlockKey& key) {
+      return server->group_.IsCached(key);
+    };
+    opt.disk_generation = [server](const BlockKey& key) {
+      return server->DiskGeneration(key);
+    };
+    server->ram_ = std::make_unique<RamTier>(
+        opt, [server](const BlockKey& key, char* data, size_t len, size_t cap) {
+          return server->group_.CacheDirect(key, data, len, cap);
+        });
+    server->ram_write_back_ = false;
+    server->ram_ack_enabled_ = false;
   }
 };
 
@@ -654,6 +676,107 @@ TEST(LogStoreEvictionGhostTest, InvalidEnvironmentValueFailsGroupStartup) {
   EXPECT_FALSE(group.Healthy());
   EXPECT_NE(group.StartupError().find("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK"),
             std::string::npos);
+}
+
+TEST(LogStoreEvictionGhostTest,
+     ReinsertedResidentKeyAndRamHitsDoNotMatchStaleGhostHistory) {
+  ScopedTempDir tmp("ram_and_reinsert");
+  constexpr uint64_t kCapBytes = 32ULL << 20;
+  std::atomic<uint32_t> now_s{1000};
+  LogStore* raw_log = nullptr;
+
+  DiskCacheGroup::Options group_opt;
+  group_opt.cache_dirs = {tmp.path().string()};
+  group_opt.capacity_bytes = kCapBytes;
+  group_opt.engine = "log";
+  group_opt.engine_factory = [&](const std::string& dir,
+                                 uint64_t cap) -> std::unique_ptr<StoreEngine> {
+    LogStore::Options opt;
+    opt.dir = dir;
+    opt.capacity_bytes = cap;
+    opt.segment_bytes = 4ULL << 20;
+    opt.cleaner = false;
+    opt.preopen = false;
+    opt.relocate_pct = 0;
+    opt.eviction_ghost_capacity = 64;
+    opt.clock = [&]() { return now_s.load(std::memory_order_relaxed); };
+    bool ok = false;
+    std::unique_ptr<LogStore> store = std::make_unique<LogStore>(opt, &ok);
+    raw_log = store.get();
+    return store;
+  };
+
+  std::unique_ptr<KvNodeServer> srv =
+      KvNodeServerTestPeer::Make(std::move(group_opt));
+  ASSERT_TRUE(srv->Healthy());
+  ASSERT_NE(raw_log, nullptr);
+  KvNodeServerTestPeer::EnableWriteAroundRam(srv.get());
+
+  // Seed key 0 into LogStore and promote it into RAM via RangeDirectForKey.
+  const BlockKey target = TestKey(0);
+  const std::string small_val(4096, 'r');
+  std::string out;
+  ASSERT_EQ(
+      srv->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kCache), target, 0,
+                                0, small_val.data(), small_val.size(), &out),
+      Status::kOk);
+  void* raw_aligned = nullptr;
+  ASSERT_EQ(::posix_memalign(&raw_aligned, 4096, 8192), 0);
+  const std::unique_ptr<char, void (*)(void*)> aligned_buf(
+      static_cast<char*>(raw_aligned), &std::free);
+  const char* out_ptr = nullptr;
+  size_t out_len = 0;
+  ASSERT_EQ(srv->RangeDirectForKey(target, 0, small_val.size(),
+                                   aligned_buf.get(), 8192, &out_ptr, &out_len),
+            Status::kOk);
+
+  // Evict key 0 on LogStore via filler writes while its promoted copy stays in
+  // RAM. Ghost records key 0 at t=1010.
+  now_s.store(1010, std::memory_order_relaxed);
+  const std::string filler(900000, 'f');
+  for (uint64_t id = 1; id < 48 && raw_log->IsCached(target); ++id) {
+    ASSERT_EQ(raw_log->Cache(TestKey(id), filler.data(), filler.size()),
+              Status::kOk);
+  }
+  ASSERT_FALSE(raw_log->IsCached(target));
+  ASSERT_GT(raw_log->ObserveEvictionGhost().recorded, 0U);
+
+  // RAM hits across all read entry points must return kOk without recording
+  // ghost misses or matches.
+  now_s.store(1025, std::memory_order_relaxed);
+  EXPECT_EQ(srv->LookupForGet(target), Status::kOk);
+  out.clear();
+  EXPECT_EQ(srv->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kRange),
+                                      target, 0, 0, nullptr, 0, &out),
+            Status::kOk);
+  std::vector<char> dst(4096, 0);
+  EXPECT_EQ(srv->RangeIntoForKey(target, 0, small_val.size(), dst.data(),
+                                 dst.size(), &out_len),
+            Status::kOk);
+  EXPECT_EQ(srv->RangeDirectForKey(target, 0, small_val.size(),
+                                   aligned_buf.get(), 8192, &out_ptr, &out_len),
+            Status::kOk);
+  {
+    PreparedRead prep = srv->PrepareReadForKey(target, 0, small_val.size(),
+                                               aligned_buf.get(), 8192);
+    EXPECT_EQ(prep.status(), Status::kOk);
+  }
+  const LogStore::EvictionGhostObservation after_ram_hits =
+      raw_log->ObserveEvictionGhost();
+  EXPECT_EQ(after_ram_hits.read_misses, 0U);
+  EXPECT_EQ(after_ram_hits.read_history_matches, 0U);
+
+  // While target is absent from LogStore, CaptureEvictionGhostRead sees
+  // kHistory; once re-inserted into LogStore, CaptureEvictionGhostRead returns
+  // kNoHistory so a resident key never matches pre-reinsertion history.
+  EXPECT_EQ(raw_log->CaptureEvictionGhostRead(target).result,
+            StoreEngine::EvictionGhostReadWitness::Result::kHistory);
+  ASSERT_EQ(raw_log->Cache(target, small_val.data(), small_val.size()),
+            Status::kOk);
+  EXPECT_EQ(raw_log->CaptureEvictionGhostRead(target).result,
+            StoreEngine::EvictionGhostReadWitness::Result::kNoHistory);
+
+  ASSERT_TRUE(srv->Shutdown());
 }
 
 }  // namespace

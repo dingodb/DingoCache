@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -14,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from typing import Any, Sequence
@@ -86,6 +89,32 @@ def metric_sum(
             continue
         total += val
     return total
+
+
+def summarize_latencies_ms(samples_ms: Sequence[float]) -> dict[str, float | int]:
+    """Compute deterministic nearest-rank latency quantiles in milliseconds."""
+    if not samples_ms:
+        return {
+            "count": 0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0,
+            "max_ms": 0.0,
+        }
+    ordered = sorted(float(v) for v in samples_ms)
+    n = len(ordered)
+
+    def _pct(p: float) -> float:
+        idx = max(0, min(n - 1, math.ceil((p / 100.0) * n) - 1))
+        return round(ordered[idx], 3)
+
+    return {
+        "count": n,
+        "p50_ms": _pct(50.0),
+        "p95_ms": _pct(95.0),
+        "p99_ms": _pct(99.0),
+        "max_ms": round(ordered[-1], 3),
+    }
 
 
 def deterministic_payload(key: bytes, size: int) -> bytes:
@@ -177,7 +206,7 @@ def probe_routes(
 
 
 class NativeClient:
-    """Thin ctypes wrapper around libdfkv.so v2 batch PUT/GET APIs."""
+    """Thin ctypes wrapper around libdfkv.so v2 batch PUT/GET/RETAIN APIs."""
 
     def __init__(
         self,
@@ -188,6 +217,7 @@ class NativeClient:
     ) -> None:
         self._lib = ctypes.CDLL(str(lib_path))
         self._bind()
+        self._has_retain = cabi.bind_retain(self._lib)
         self._saved_rdma = os.environ.get("DFKV_RDMA")
         os.environ["DFKV_RDMA"] = "1" if transport == "rdma" else "0"
         try:
@@ -314,6 +344,17 @@ class NativeClient:
                 results.append(None)
         return statuses, results
 
+    def batch_retain(
+        self, keys: Sequence[bytes], ttl_s: int, mode: int
+    ) -> list[int]:
+        if not keys:
+            return []
+        if not self._has_retain:
+            raise RuntimeError("libdfkv does not export dfkv_batch_retain")
+        return cabi.call_batch_retain(
+            self._lib, self._handle, keys, ttl_s, mode
+        )
+
     def close(self) -> None:
         if getattr(self, "_handle", None):
             self._lib.dfkv_close(self._handle)
@@ -326,6 +367,40 @@ def _http_get(url: str, timeout: float = 5.0) -> tuple[int, str]:
         return int(resp.status), resp.read().decode("utf-8", errors="replace")
 
 
+class _BackgroundMetricsPoller:
+    """Out-of-band /metrics scraper isolated from foreground data-plane timing."""
+
+    def __init__(self, url: str, interval_ms: int) -> None:
+        self._url = url
+        self._interval_s = max(0.01, interval_ms / 1000.0)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.scrapes = 0
+        self.errors = 0
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                code, text = _http_get(self._url, timeout=2.0)
+                if code == 200 and text:
+                    self.scrapes += 1
+                else:
+                    self.errors += 1
+            except Exception:
+                if not self._stop.is_set():
+                    self.errors += 1
+            self._stop.wait(self._interval_s)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+
+
 def run_smoke(
     *,
     build_dir: Path,
@@ -334,6 +409,12 @@ def run_smoke(
     rdma_dev: str = "",
     server_uring: int = 1,
     slab_write: str = "buffered",
+    ram_tier: str = "off",
+    ram_tier_bytes: int = 64 << 20,
+    relocate_pct: int = 10,
+    retain_ttl_s: int = 0,
+    workers: int = 1,
+    metrics_poll_ms: int = 250,
     per_disk_cap_bytes: int = 32 << 20,
     block_bytes: int = 524288,
     ghost_capacity: int = 256,
@@ -347,6 +428,13 @@ def run_smoke(
     report_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run an end-to-end multi-disk LogStore continuous-prefix smoke test."""
+    if ram_tier not in ("off", "on"):
+        raise ValueError(f"ram_tier must be 'off' or 'on', got {ram_tier!r}")
+    if not (0 <= relocate_pct <= 100):
+        raise ValueError(f"relocate_pct must be in [0, 100], got {relocate_pct}")
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+
     server_bin = build_dir / "dfkv_server"
     lib_path = build_dir / "libdfkv.so"
     probe_bin = build_dir / "dfkv_disk_route_probe"
@@ -378,7 +466,7 @@ def run_smoke(
         "--slab-write",
         slab_write,
         "--ram-tier",
-        "off",
+        ram_tier,
         "--disk-hash-weight",
         str(disk_weight),
         "--eviction-ghost-capacity-per-disk",
@@ -388,17 +476,20 @@ def run_smoke(
         "--metrics-port",
         str(metrics_port),
     ]
+    if ram_tier == "on":
+        argv.extend(["--ram-tier-bytes", str(ram_tier_bytes)])
     if transport == "rdma":
         argv.extend(["--rdma-port", "0", "--server-uring", str(server_uring)])
         if rdma_dev:
             argv.extend(["--rdma-dev", rdma_dev])
 
     server_env = dict(os.environ)
-    server_env["DFKV_LSE_RELOCATE_PCT"] = "100"
+    server_env["DFKV_LSE_RELOCATE_PCT"] = str(relocate_pct)
 
     t_start = time.monotonic()
     proc: subprocess.Popen[str] | None = None
     client: NativeClient | None = None
+    poller: _BackgroundMetricsPoller | None = None
     try:
         with open(log_path, "w", encoding="utf-8") as log_file:
             proc = subprocess.Popen(
@@ -456,7 +547,8 @@ def run_smoke(
         members = f"node0=127.0.0.1:{data_port}"
         client = NativeClient(lib_path, members, ns_bytes, transport)
 
-        # Step 1: Route-oracle qualification before pressure workload.
+        # Step 1: Route-oracle qualification before pressure workload (when RAM
+        # write-back is off, PUTs land synchronously on the routed LogStore).
         qual_keys = [f"qual-block-{i:04d}".encode() for i in range(24)]
         qual_payloads = [deterministic_payload(k, 4096) for k in qual_keys]
         expected_routes = probe_routes(
@@ -474,26 +566,41 @@ def run_smoke(
         if any(st != DFKV_ST_OK for st in qual_statuses):
             raise RuntimeError(f"qualification PUT failed: {qual_statuses}")
 
-        _, prom_after_qual = _http_get(
-            f"http://127.0.0.1:{metrics_port}/metrics"
-        )
-        qual_samples = parse_prometheus(prom_after_qual)
-        observed_counts = [
-            int(
-                metric_sum(
-                    qual_samples,
-                    "dfkv_disk_objects",
-                    {"disk": str(Path(d).resolve())},
+        observed_counts: list[int] = [0] * len(dir_strings)
+        qual_deadline = time.monotonic() + 5.0
+        while True:
+            _, prom_after_qual = _http_get(
+                f"http://127.0.0.1:{metrics_port}/metrics"
+            )
+            qual_samples = parse_prometheus(prom_after_qual)
+            observed_counts = [
+                int(
+                    metric_sum(
+                        qual_samples,
+                        "dfkv_disk_objects",
+                        {"disk": str(Path(d).resolve())},
+                    )
+                    or metric_sum(
+                        qual_samples, "dfkv_disk_objects", {"disk": d}
+                    )
                 )
-                or metric_sum(qual_samples, "dfkv_disk_objects", {"disk": d})
+                for d in dir_strings
+            ]
+            if observed_counts == expected_counts:
+                break
+            if time.monotonic() >= qual_deadline:
+                raise AssertionError(
+                    f"route oracle mismatch: expected {expected_counts}, "
+                    f"observed {observed_counts}"
+                )
+            time.sleep(0.05)
+
+        # Start isolated background /metrics poller before replay traffic.
+        if metrics_poll_ms > 0:
+            poller = _BackgroundMetricsPoller(
+                f"http://127.0.0.1:{metrics_port}/metrics", metrics_poll_ms
             )
-            for d in dir_strings
-        ]
-        if observed_counts != expected_counts:
-            raise AssertionError(
-                f"route oracle mismatch: expected {expected_counts}, "
-                f"observed {observed_counts}"
-            )
+            poller.start()
 
         # Step 2: Continuous-prefix replay interleaved with write-once pollution.
         session_chains: list[list[bytes]] = []
@@ -506,24 +613,93 @@ def run_smoke(
                 payload_map[key] = deterministic_payload(key, block_bytes)
             session_chains.append(chain)
 
-        # Seed shared system prefixes for every session and read them once so
-        # LogStore marks them referenced=true (eligible for cleaner relocation).
+        put_latencies_ms: list[float] = []
+        prefix_get_latencies_ms: list[float] = []
+        retain_calls = 0
+        retain_applied = 0
+        stats_lock = threading.Lock()
+
+        def timed_put(keys: Sequence[bytes], vals: Sequence[bytes]) -> list[int]:
+            assert client is not None
+            t0 = time.perf_counter()
+            st = client.batch_put(keys, vals)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            with stats_lock:
+                put_latencies_ms.append(dt_ms)
+            return st
+
+        def timed_prefix_get(
+            keys: Sequence[bytes],
+        ) -> tuple[list[int], list[bytes | None]]:
+            assert client is not None
+            t0 = time.perf_counter()
+            st, vals = client.batch_get(keys, block_bytes)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            with stats_lock:
+                prefix_get_latencies_ms.append(dt_ms)
+            return st, vals
+
+        # Seed shared system prefixes for every session, read them once so
+        # LogStore marks them referenced=true, and optionally retain them.
         for chain in session_chains:
             prefix = chain[:shared_prefix_blocks]
-            put_st = client.batch_put(
-                prefix, [payload_map[k] for k in prefix]
-            )
+            put_st = timed_put(prefix, [payload_map[k] for k in prefix])
             if any(st not in (DFKV_ST_OK, DFKV_ST_CACHE_FULL) for st in put_st):
                 raise RuntimeError(f"prefix seed PUT error: {put_st}")
-            get_st, got = client.batch_get(prefix, block_bytes)
+            get_st, got = timed_prefix_get(prefix)
             _ = longest_contiguous_prefix(
                 get_st, got, [payload_map[k] for k in prefix]
             )
+            if retain_ttl_s > 0:
+                ret_st = client.batch_retain(
+                    prefix, retain_ttl_s, cabi.DFKV_RETAIN_SET
+                )
+                retain_calls += 1
+                retain_applied += sum(
+                    1 for r in ret_st if r in cabi.RETAIN_PROTECTED_CODES
+                )
 
         noise_keys_written: list[bytes] = []
         total_prefix_queries = 0
         total_prefix_blocks_requested = 0
         total_contiguous_hit_blocks = 0
+
+        def run_session_turn(chain: list[bytes], turn_idx: int) -> None:
+            nonlocal total_prefix_queries, total_prefix_blocks_requested
+            nonlocal total_contiguous_hit_blocks, retain_calls, retain_applied
+            assert client is not None
+            upto = shared_prefix_blocks + turn_idx * turn_blocks
+            query_keys = chain[:upto]
+            expected_vals = [payload_map[k] for k in query_keys]
+            get_st, got_vals = timed_prefix_get(query_keys)
+            contig = longest_contiguous_prefix(get_st, got_vals, expected_vals)
+            if retain_ttl_s > 0 and shared_prefix_blocks > 0:
+                ret_st = client.batch_retain(
+                    chain[:shared_prefix_blocks],
+                    retain_ttl_s,
+                    cabi.DFKV_RETAIN_REFRESH,
+                )
+                applied = sum(
+                    1 for r in ret_st if r in cabi.RETAIN_PROTECTED_CODES
+                )
+            else:
+                applied = 0
+
+            new_keys = chain[upto : upto + turn_blocks]
+            new_vals = [payload_map[k] for k in new_keys]
+            put_new = timed_put(new_keys, new_vals)
+            if any(
+                st not in (DFKV_ST_OK, DFKV_ST_CACHE_FULL) for st in put_new
+            ):
+                raise RuntimeError(f"turn PUT failed: {put_new}")
+
+            with stats_lock:
+                total_prefix_queries += 1
+                total_prefix_blocks_requested += len(query_keys)
+                total_contiguous_hit_blocks += contig
+                if retain_ttl_s > 0 and shared_prefix_blocks > 0:
+                    retain_calls += 1
+                    retain_applied += applied
 
         for turn in range(turns):
             # Inject write-once pollution wave to force segment sealing &
@@ -534,38 +710,32 @@ def run_smoke(
                 for i in range(noise_blocks_per_wave)
             ]
             wave_vals = [deterministic_payload(k, block_bytes) for k in wave_keys]
-            put_st = client.batch_put(wave_keys, wave_vals)
+            put_st = timed_put(wave_keys, wave_vals)
             for k, st in zip(wave_keys, put_st):
                 if st == DFKV_ST_OK:
                     noise_keys_written.append(k)
                 elif st != DFKV_ST_CACHE_FULL:
                     raise RuntimeError(f"noise PUT failed status={st}")
 
-            # Replay conversational prefix GET + append new turn blocks.
-            for chain in session_chains:
-                upto = shared_prefix_blocks + turn * turn_blocks
-                query_keys = chain[:upto]
-                expected_vals = [payload_map[k] for k in query_keys]
-                get_st, got_vals = client.batch_get(query_keys, block_bytes)
-                contig = longest_contiguous_prefix(
-                    get_st, got_vals, expected_vals
-                )
-                total_prefix_queries += 1
-                total_prefix_blocks_requested += len(query_keys)
-                total_contiguous_hit_blocks += contig
-
-                new_keys = chain[upto : upto + turn_blocks]
-                new_vals = [payload_map[k] for k in new_keys]
-                put_new = client.batch_put(new_keys, new_vals)
-                if any(
-                    st not in (DFKV_ST_OK, DFKV_ST_CACHE_FULL) for st in put_new
-                ):
-                    raise RuntimeError(f"turn PUT failed: {put_new}")
+            if workers == 1 or len(session_chains) <= 1:
+                for chain in session_chains:
+                    run_session_turn(chain, turn)
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [
+                        pool.submit(run_session_turn, chain, turn)
+                        for chain in session_chains
+                    ]
+                    for fut in futures:
+                        fut.result()
 
         # Probe older noise keys to exercise eviction-ghost miss correlation.
         probe_noise = noise_keys_written[: min(32, len(noise_keys_written))]
         if probe_noise:
             _ = client.batch_get(probe_noise, block_bytes)
+
+        if poller is not None:
+            poller.stop()
 
         _, final_prom = _http_get(f"http://127.0.0.1:{metrics_port}/metrics")
         final_samples = parse_prometheus(final_prom)
@@ -597,10 +767,19 @@ def run_smoke(
             )
         if io_errors != 0:
             raise AssertionError(f"unexpected dfkv_errors_total={io_errors}")
+        if poller is not None and poller.errors != 0:
+            raise AssertionError(
+                f"background /metrics poller saw {poller.errors} errors"
+            )
 
         summary = {
             "transport": transport,
             "server_uring": server_uring if transport == "rdma" else 0,
+            "ram_tier": ram_tier,
+            "ram_tier_bytes": ram_tier_bytes if ram_tier == "on" else 0,
+            "relocate_pct": relocate_pct,
+            "retain_ttl_s": retain_ttl_s,
+            "workers": workers,
             "disks": len(cache_dirs),
             "per_disk_cap_bytes": per_disk_cap_bytes,
             "block_bytes": block_bytes,
@@ -614,6 +793,15 @@ def run_smoke(
                 / max(1, total_prefix_blocks_requested),
                 4,
             ),
+            "retain_calls": retain_calls,
+            "retain_applied": retain_applied,
+            "background_metrics_scrapes": (
+                poller.scrapes if poller is not None else 0
+            ),
+            "latency": {
+                "prefix_get": summarize_latencies_ms(prefix_get_latencies_ms),
+                "batch_put": summarize_latencies_ms(put_latencies_ms),
+            },
             "metrics": {
                 "cache_put_total": int(
                     metric_sum(final_samples, "dfkv_cache_put_total")
@@ -623,6 +811,9 @@ def run_smoke(
                 ),
                 "cache_miss_total": int(
                     metric_sum(final_samples, "dfkv_cache_miss_total")
+                ),
+                "ram_hit_total": int(
+                    metric_sum(final_samples, "dfkv_ram_hit_total")
                 ),
                 "lse_segments_reclaimed_total": int(
                     metric_sum(
@@ -642,6 +833,11 @@ def run_smoke(
                 ),
                 "lse_evicted_unread_total": int(
                     metric_sum(final_samples, "dfkv_lse_evicted_unread_total")
+                ),
+                "lse_protected_evictions_total": int(
+                    metric_sum(
+                        final_samples, "dfkv_lse_protected_evictions_total"
+                    )
                 ),
                 "lse_inline_evicted_records_total": int(
                     metric_sum(
@@ -683,11 +879,17 @@ def run_smoke(
             )
         return summary
     finally:
+        if poller is not None:
+            poller.stop()
         if client is not None:
             client.close()
         if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
         for child in log_dir.glob("*"):
             child.unlink(missing_ok=True)
         log_dir.rmdir()
@@ -710,9 +912,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--slab-write", choices=("direct", "buffered"), default="buffered"
     )
+    parser.add_argument(
+        "--ram-tier", choices=("off", "on"), default="off"
+    )
+    parser.add_argument("--ram-tier-mib", type=int, default=64)
+    parser.add_argument("--relocate-pct", type=int, default=10)
+    parser.add_argument(
+        "--retain-ttl-s",
+        type=int,
+        default=0,
+        help="Shared-prefix RETAIN TTL in seconds (0 = RETAIN disabled)",
+    )
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--metrics-poll-ms", type=int, default=250)
     parser.add_argument("--per-disk-cap-mib", type=int, default=32)
     parser.add_argument("--block-kib", type=int, default=512)
     parser.add_argument("--ghost-capacity", type=int, default=256)
+    parser.add_argument("--sessions", type=int, default=3)
     parser.add_argument("--turns", type=int, default=4)
     parser.add_argument("--noise-blocks-per-wave", type=int, default=24)
     parser.add_argument("--report", type=Path, default=None)
@@ -726,9 +942,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         rdma_dev=args.rdma_dev,
         server_uring=args.server_uring,
         slab_write=args.slab_write,
+        ram_tier=args.ram_tier,
+        ram_tier_bytes=args.ram_tier_mib << 20,
+        relocate_pct=args.relocate_pct,
+        retain_ttl_s=args.retain_ttl_s,
+        workers=args.workers,
+        metrics_poll_ms=args.metrics_poll_ms,
         per_disk_cap_bytes=args.per_disk_cap_mib << 20,
         block_bytes=args.block_kib << 10,
         ghost_capacity=args.ghost_capacity,
+        sessions=args.sessions,
         turns=args.turns,
         noise_blocks_per_wave=args.noise_blocks_per_wave,
         report_path=args.report,

@@ -3322,3 +3322,49 @@ TEST(RamTier, RetireStaleDurableBeforeDiskPutFastPathsAndDefersPinnedDrop) {
   ASSERT_TRUE(rt.GetPrep(K(103), 0, v2.size(), &check));
   EXPECT_EQ(std::string(check.ptr, check.len), v2);
 }
+
+TEST(RamTier, ReconcileDurableWithDiskRetiresGenerationMismatchAndKeepsMatch) {
+  FlushSink sink;
+  std::atomic<uint64_t> disk_gen{7};
+  std::atomic<size_t> gen_probes{0};
+  RamTier::Options o = Opts(64 * 4096);
+  o.large_reserve_bytes = 0;
+  o.reclaim_interval_ms = 0;
+  o.disk_generation = [&](const BlockKey&) {
+    gen_probes.fetch_add(1, std::memory_order_relaxed);
+    return disk_gen.load(std::memory_order_relaxed);
+  };
+  RamTier rt(o, sink.fn());
+  ASSERT_TRUE(rt.ok());
+
+  // Absent key fast-paths without probing disk generation.
+  EXPECT_FALSE(rt.ReconcileDurableWithDisk(K(201)));
+  EXPECT_EQ(gen_probes.load(), 0u);
+
+  const std::string v1(4096, '1');
+  const std::string v2(4096, '2');
+  ASSERT_TRUE(rt.PutDurable(K(202), v1.data(), v1.size(), /*generation=*/7));
+  gen_probes.store(0, std::memory_order_relaxed);
+
+  // Matching generation keeps the promoted copy resident with a single probe.
+  EXPECT_FALSE(rt.ReconcileDurableWithDisk(K(202)));
+  EXPECT_EQ(gen_probes.load(), 1u);
+  EXPECT_TRUE(rt.Contains(K(202)));
+
+  // Superseded disk generation retires the stale RAM copy while keeping any
+  // active reader pin alive until release.
+  disk_gen.store(8, std::memory_order_relaxed);
+  {
+    RamTier::Hit reader;
+    ASSERT_TRUE(rt.GetPrep(K(202), 0, v1.size(), &reader));
+    EXPECT_TRUE(rt.ReconcileDurableWithDisk(K(202)));
+    EXPECT_EQ(gen_probes.load(), 2u);
+    EXPECT_FALSE(rt.Contains(K(202)));
+    EXPECT_EQ(std::string(reader.ptr, reader.len), v1);
+  }
+  EXPECT_EQ(rt.UsedBytes(), 0u);
+  ASSERT_TRUE(rt.PutDurable(K(202), v2.data(), v2.size(), /*generation=*/8));
+  RamTier::Hit check;
+  ASSERT_TRUE(rt.GetPrep(K(202), 0, v2.size(), &check));
+  EXPECT_EQ(std::string(check.ptr, check.len), v2);
+}

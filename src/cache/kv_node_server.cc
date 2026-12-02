@@ -1586,10 +1586,14 @@ Status KvNodeServer::LookupForKey(const BlockKey& key,
 
 
 Status KvNodeServer::LookupForGet(const BlockKey& key) {
+  size_t ram_len = 0;
+  if (ram_ && ram_->Lookup(key, &ram_len)) {
+    return Status::kOk;
+  }
   const StoreEngine::EvictionGhostReadWitness ghost_read =
       group_.CaptureEvictionGhostRead(key);
   ValueMetadata metadata;
-  const Status st = LookupForKey(key, &metadata);
+  const Status st = group_.Lookup(key, &metadata);
   if (st == Status::kNotFound) {
     cache_miss_.fetch_add(1, std::memory_order_relaxed);
     group_.RecordEvictionGhostMiss(ghost_read);
@@ -1652,6 +1656,7 @@ Status KvNodeServer::ProcessRequestForKey(
         if (ram_) (void)ram_->RetireStaleDurableBeforeDiskPut(key);
         st = group_.Cache(key, payload, payload_len);
         if (st == Status::kOk) {
+          if (ram_) (void)ram_->ReconcileDurableWithDisk(key);
           cache_put_.fetch_add(1, std::memory_order_relaxed);
           bytes_written_.fetch_add(payload_len, std::memory_order_relaxed);
         } else if (st == Status::kIOError) {
@@ -1668,8 +1673,6 @@ Status KvNodeServer::ProcessRequestForKey(
     case WireOp::kRange: {
       bool samp = lat_sampler_.ShouldSample();
       double t0 = samp ? NowSec() : 0.0;
-      const StoreEngine::EvictionGhostReadWitness ghost_read =
-          group_.CaptureEvictionGhostRead(key);
       bool ram_served = false;
       if (ram_) {  // RAM hot tier: serve straight from the arena (copy out), no disk
         RamTier::Hit h;
@@ -1683,6 +1686,8 @@ Status KvNodeServer::ProcessRequestForKey(
         }
       }
       if (!ram_served) {
+        const StoreEngine::EvictionGhostReadWitness ghost_read =
+            group_.CaptureEvictionGhostRead(key);
         const uint64_t fence_epoch = CaptureReadFenceEpoch(key);
         // length==0 stays on the plain path: its scratch would have to be
         // sized at the max-value worst case (a 64 MiB zeroed allocation per
@@ -2103,8 +2108,6 @@ Status KvNodeServer::RangeIntoForKey(const BlockKey& key, uint64_t offset,
                                      size_t* value_len) {
   bool samp = lat_sampler_.ShouldSample();
   double t0 = samp ? NowSec() : 0.0;
-  const StoreEngine::EvictionGhostReadWitness ghost_read =
-      group_.CaptureEvictionGhostRead(key);
   if (ram_) {
     RamTier::Hit h;
     if (ram_->GetPrep(key, offset, length, &h)) {  // RAM hit: copy out, no disk
@@ -2118,6 +2121,8 @@ Status KvNodeServer::RangeIntoForKey(const BlockKey& key, uint64_t offset,
       return Status::kOk;
     }
   }
+  const StoreEngine::EvictionGhostReadWitness ghost_read =
+      group_.CaptureEvictionGhostRead(key);
   Status st;
   const uint64_t fence_epoch = CaptureReadFenceEpoch(key);
   if (coalesce_enabled_ && IsReadFenceStable(fence_epoch)) {
@@ -2198,6 +2203,7 @@ Status KvNodeServer::CacheDirectForKey(
     if (ram_) (void)ram_->RetireStaleDurableBeforeDiskPut(key);
     st = group_.CacheDirect(key, data, len, cap);
     if (st == Status::kOk) {
+      if (ram_) (void)ram_->ReconcileDurableWithDisk(key);
       cache_put_.fetch_add(1, std::memory_order_relaxed);
       bytes_written_.fetch_add(len, std::memory_order_relaxed);
     } else if (st == Status::kIOError) {
@@ -2240,8 +2246,6 @@ Status KvNodeServer::RangeDirectForKey(
     size_t io_cap, const char** out_data, size_t* out_len, size_t* value_len) {
   bool samp = lat_sampler_.ShouldSample();
   double t0 = samp ? NowSec() : 0.0;
-  const StoreEngine::EvictionGhostReadWitness ghost_read =
-      group_.CaptureEvictionGhostRead(key);
   if (ram_) {
     RamTier::Hit h;
     if (ram_->GetPrep(key, offset, length, &h)) {
@@ -2259,6 +2263,8 @@ Status KvNodeServer::RangeDirectForKey(
       return Status::kOk;
     }
   }
+  const StoreEngine::EvictionGhostReadWitness ghost_read =
+      group_.CaptureEvictionGhostRead(key);
   // Promotion needs the same read's full length even when the caller omits it,
   // and which disk value it reads, taken before the read.
   size_t stored_len = 0;
@@ -2318,8 +2324,6 @@ PreparedRead KvNodeServer::PrepareReadForKey(
     const BlockKey& key, uint64_t offset, uint64_t length, char* staging,
     size_t staging_cap) {
   if (staging == nullptr) return PreparedRead::Result(Status::kInvalid);
-  const StoreEngine::EvictionGhostReadWitness ghost_read =
-      group_.CaptureEvictionGhostRead(key);
 
   // RAM preparation is part of the same owner as disk preparation. Arena hits
   // keep their send pin until SEND completion; dedicated allocations copy into
@@ -2378,6 +2382,9 @@ PreparedRead KvNodeServer::PrepareReadForKey(
   if (!force_independent_read && allow_coalesce &&
       read_coalescer_.InFlight(key, offset, length, fence_epoch))
     return PreparedRead::Result(Status::kInvalid);
+
+  const StoreEngine::EvictionGhostReadWitness ghost_read =
+      group_.CaptureEvictionGhostRead(key);
 
   // Which disk value is read, taken before the read: a promotion is installed
   // only if the disk still holds that value when it lands.

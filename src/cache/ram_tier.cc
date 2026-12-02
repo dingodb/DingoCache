@@ -1162,6 +1162,7 @@ bool RamTier::CommitReservation(
       entry.offset = state.offset;
       entry.len = state.len;
       entry.cap = state.cap;
+      entry.disk_generation = state.generation;
       entry.slot_handle = state.slot_handle;
       entry.durable = true;
       entry.send_pins = 1;
@@ -1435,6 +1436,7 @@ bool RamTier::PutDurableImpl(const BlockKey& key, const void* data, size_t len,
       e.offset = offset;
       e.len = len;
       e.cap = cap;
+      e.disk_generation = generation;
       e.slot_handle = slot_handle;
       e.large = std::move(dedicated);
       e.durable = true;
@@ -1639,6 +1641,7 @@ bool RamTier::DropDurableCopy(const BlockKey& key) {
 bool RamTier::RetireStaleDurableBeforeDiskPut(const BlockKey& key) {
   if (shards_.empty() || !opt_.is_persisted) return false;
   Shard& s = ShardFor(key);
+  const PutCompletion* seen = nullptr;
   {
     const std::lock_guard<std::mutex> lk(s.mu);
     const std::unordered_map<BlockKey, Entry, KeyHash>::const_iterator it =
@@ -1647,15 +1650,51 @@ bool RamTier::RetireStaleDurableBeforeDiskPut(const BlockKey& key) {
         !it->second.durable) {
       return false;
     }
+    seen = it->second.completion.get();
   }
   if (opt_.is_persisted(key)) return false;
   const std::lock_guard<std::mutex> lk(s.mu);
   const std::unordered_map<BlockKey, Entry, KeyHash>::iterator it =
       s.index.find(key);
-  if (it == s.index.end() || it->second.remove_pending || !it->second.durable) {
+  if (it == s.index.end() || it->second.remove_pending || !it->second.durable ||
+      it->second.completion.get() != seen) {
     return false;
   }
-  if (opt_.disk_generation && opt_.disk_generation(key) != 0) return false;
+  it->second.remove_pending = true;
+  it->second.stale = true;
+  DropLocked(s, key);
+  return true;
+}
+
+bool RamTier::ReconcileDurableWithDisk(const BlockKey& key) {
+  if (shards_.empty()) return false;
+  Shard& s = ShardFor(key);
+  const PutCompletion* seen = nullptr;
+  uint64_t ram_gen = 0;
+  {
+    const std::lock_guard<std::mutex> lk(s.mu);
+    const std::unordered_map<BlockKey, Entry, KeyHash>::const_iterator it =
+        s.index.find(key);
+    if (it == s.index.end() || it->second.remove_pending ||
+        !it->second.durable) {
+      return false;
+    }
+    seen = it->second.completion.get();
+    ram_gen = it->second.disk_generation;
+  }
+  if (opt_.disk_generation) {
+    const uint64_t disk_gen = opt_.disk_generation(key);
+    if (disk_gen != 0 && disk_gen == ram_gen) return false;
+  } else if (!opt_.is_persisted || opt_.is_persisted(key)) {
+    return false;
+  }
+  const std::lock_guard<std::mutex> lk(s.mu);
+  const std::unordered_map<BlockKey, Entry, KeyHash>::iterator it =
+      s.index.find(key);
+  if (it == s.index.end() || it->second.remove_pending || !it->second.durable ||
+      it->second.completion.get() != seen) {
+    return false;
+  }
   it->second.remove_pending = true;
   it->second.stale = true;
   DropLocked(s, key);
@@ -1768,6 +1807,7 @@ void RamTier::FlushLoop(Shard& s) {
     // object's disk has failed for good (then it is not tried again). A disk
     // with no room has done neither.
     std::vector<char> target_failed(B, 0);
+    std::vector<uint64_t> flushed_gen(B, 0);
     for (size_t i = 0; i < B; ++i) {
       if (result[i] == Status::kCacheFull) {
         flush_no_room_.fetch_add(1, std::memory_order_relaxed);
@@ -1775,8 +1815,11 @@ void RamTier::FlushLoop(Shard& s) {
       }
       if (Refused(result[i])) continue;
       NoteFlushOutcome(result[i] == Status::kOk);
-      if (result[i] != Status::kOk && opt_.flush_target_failed)
+      if (result[i] == Status::kOk && opt_.disk_generation) {
+        flushed_gen[i] = opt_.disk_generation(batch[i].key);
+      } else if (result[i] != Status::kOk && opt_.flush_target_failed) {
         target_failed[i] = opt_.flush_target_failed(batch[i].key) ? 1 : 0;
+      }
     }
     bool dropped_now = false, dropped_target_failed = false;
     {
@@ -1796,6 +1839,7 @@ void RamTier::FlushLoop(Shard& s) {
           if (entry.send_pins == 0) DropLocked(s, batch[i].key);
         } else if (result[i] == Status::kOk) {
           entry.durable = true;
+          entry.disk_generation = flushed_gen[i];
           if (entry.client_acked) {
             const double seconds =
                 std::chrono::duration<double>(

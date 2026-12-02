@@ -444,6 +444,12 @@ class RamTier {
   // the shard lock to avoid stalling shard hits, and leaves valid persisted
   // copies intact for keep-first duplicate PUTs.
   bool RetireStaleDurableBeforeDiskPut(const BlockKey& key);
+  // Post-PUT reconciliation for direct-disk PUTs: if the backing disk evicted
+  // the prior record in the window between RetireStaleDurableBeforeDiskPut and
+  // the disk PUT commit, the disk now holds a newer generation than the
+  // resident durable RAM copy. Retires any mismatched durable copy; O(1)
+  // shard-locked no-op when no durable copy exists.
+  bool ReconcileDurableWithDisk(const BlockKey& key);
 
   // Registers the arena's RDMA MR (set once by the RDMA server after reg_mr).
   void SetArenaMr(void* mr);
@@ -611,6 +617,7 @@ class RamTier {
     uint64_t offset = 0;   // global arena offset; ignored for dedicated values
     uint64_t len = 0;      // exact payload length
     uint64_t cap = 0;      // charged/aligned allocation size
+    uint64_t disk_generation = 0;  // backing disk generation when durable
     SlabAllocator::SlotHandle slot_handle;
     AlignedBuffer large;   // non-null iff this entry is outside the arena
     std::shared_ptr<PutCompletion> completion;

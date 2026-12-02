@@ -61,6 +61,19 @@ class DiskRouteProbeAndLseReplayTest(unittest.TestCase):
                 expected,
             )
 
+    def test_latency_quantiles_and_parameter_validation(self) -> None:
+        empty = smoke.summarize_latencies_ms([])
+        self.assertEqual(empty["count"], 0)
+        self.assertEqual(empty["p99_ms"], 0.0)
+
+        samples = [float(i) for i in range(1, 101)]
+        stats = smoke.summarize_latencies_ms(samples)
+        self.assertEqual(stats["count"], 100)
+        self.assertEqual(stats["p50_ms"], 50.0)
+        self.assertEqual(stats["p95_ms"], 95.0)
+        self.assertEqual(stats["p99_ms"], 99.0)
+        self.assertEqual(stats["max_ms"], 100.0)
+
     def test_route_probe_canonicalization_identity_and_fail_closed(
         self,
     ) -> None:
@@ -178,6 +191,11 @@ class DiskRouteProbeAndLseReplayTest(unittest.TestCase):
                     cache_dirs=disks,
                     transport="tcp",
                     slab_write="buffered",
+                    ram_tier="off",
+                    relocate_pct=10,
+                    retain_ttl_s=120,
+                    workers=2,
+                    metrics_poll_ms=50,
                     per_disk_cap_bytes=32 << 20,
                     block_bytes=524288,
                     ghost_capacity=128,
@@ -198,7 +216,17 @@ class DiskRouteProbeAndLseReplayTest(unittest.TestCase):
                 raise
 
             self.assertTrue(report_file.is_file())
+            self.assertEqual(summary["relocate_pct"], 10)
+            self.assertEqual(summary["retain_ttl_s"], 120)
+            self.assertEqual(summary["workers"], 2)
             self.assertEqual(sum(summary["route_oracle_counts"]), 24)
+            self.assertGreater(summary["retain_applied"], 0)
+            self.assertGreater(
+                summary["latency"]["prefix_get"]["count"], 0
+            )
+            self.assertGreater(
+                summary["latency"]["prefix_get"]["p99_ms"], 0.0
+            )
             metrics = summary["metrics"]
             self.assertEqual(metrics["lse_eviction_ghost_capacity"], 3 * 128)
             self.assertGreater(metrics["lse_records_evicted_total"], 0)

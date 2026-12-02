@@ -34,6 +34,9 @@
 #include <thread>
 #include <vector>
 
+// LogStore test dependency.
+#include "cache/log_store.h"
+
 namespace fs = std::filesystem;
 using namespace dfkv;  // NOLINT
 
@@ -3614,6 +3617,132 @@ TEST(RamTierWiring, ConcurrentLogStoreSameKeyPutsAndRemovesNeverSplitTiers) {
       EXPECT_TRUE(KvNodeServerWiringTestPeer::DiskCached(*server, key))
           << "RAM retained a value absent from LogStore after settled drain";
     }
+
+    server.reset();
+    fs::remove_all(dir);
+  }
+}
+
+// Simulates LogStore Cleaner evicting V1 (generation=1) in the window AFTER
+// RetireStaleDurableBeforeDiskPut saw IsCached(key) == true and BEFORE the
+// direct-disk PUT acquires LogStore::mu_ to commit V2 (generation=2).
+// ReconcileDurableWithDisk must detect the generation mismatch and retire V1
+// from RamTier so subsequent reads serve V2.
+class EvictBeforeTargetPutLogStore : public LogStore {
+ public:
+  using LogStore::LogStore;
+
+  void ArmEvictBeforePut(const BlockKey& target) {
+    target_ = target;
+    armed_.store(true, std::memory_order_release);
+  }
+
+  Status Cache(const BlockKey& key, const void* data, size_t len) override {
+    MaybeEvictTargetBeforeCommit(key);
+    return LogStore::Cache(key, data, len);
+  }
+
+  Status CacheDirect(const BlockKey& key, char* data, size_t len,
+                     size_t cap) override {
+    MaybeEvictTargetBeforeCommit(key);
+    return LogStore::CacheDirect(key, data, len, cap);
+  }
+
+ private:
+  void MaybeEvictTargetBeforeCommit(const BlockKey& key) {
+    if (key == target_ && armed_.exchange(false, std::memory_order_acq_rel)) {
+      const std::string filler(512 * 1024, 'x');
+      for (uint64_t idx = 0; idx < 96 && LogStore::IsCached(target_); ++idx) {
+        const BlockKey filler_key{880000 + idx, 0, 99u};
+        (void)LogStore::Cache(filler_key, filler.data(), filler.size());
+      }
+    }
+  }
+
+  BlockKey target_{};
+  std::atomic<bool> armed_{false};
+};
+
+TEST(RamTierWiring,
+     DirectDiskPutReconcilesEvictionBetweenPrecheckAndLogStoreCommit) {
+  for (bool direct_put : {false, true}) {
+    SCOPED_TRACE(direct_put ? "direct" : "tcp");
+    const fs::path dir =
+        fs::temp_directory_path() /
+        ("dfkv_lse_reconcile_gen_" + std::to_string(direct_put) + "_" +
+         std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    EvictBeforeTargetPutLogStore* raw_store = nullptr;
+    DiskCacheGroup::Options options{{dir.string()}, 32ull << 20, "log"};
+    options.engine_factory =
+        [&](const std::string& path,
+            uint64_t capacity) -> std::unique_ptr<StoreEngine> {
+      LogStore::Options opt;
+      opt.dir = path;
+      opt.capacity_bytes = capacity;
+      opt.segment_bytes = 4ull << 20;
+      opt.relocate_pct = 0;
+      bool ok = false;
+      std::unique_ptr<EvictBeforeTargetPutLogStore> store =
+          std::make_unique<EvictBeforeTargetPutLogStore>(opt, &ok);
+      raw_store = store.get();
+      return store;
+    };
+
+    std::unique_ptr<KvNodeServer> server =
+        KvNodeServerWiringTestPeer::Create(std::move(options));
+    ASSERT_TRUE(server->Healthy());
+    ASSERT_NE(raw_store, nullptr);
+    KvNodeServer* node = server.get();
+    KvNodeServerWiringTestPeer::SetRam(
+        *server, [node](const BlockKey& k, char* d, size_t n, size_t) {
+          return KvNodeServerWiringTestPeer::Persist(*node, k, d, n);
+        });
+    KvNodeServerWiringTestPeer::SetWriteBack(*server, false);
+
+    const BlockKey key{9301, 0};
+    const std::string v1(8192, '1');
+    const std::string v2(8192, '2');
+    alignas(4096) static char io_buf[16 * 1024];
+
+    auto issue_put = [&](const BlockKey& k, const std::string& val) {
+      if (direct_put) {
+        std::memcpy(io_buf, val.data(), val.size());
+        return server->CacheDirectForKey(k, io_buf, val.size(), sizeof(io_buf));
+      }
+      std::string ignored;
+      return server->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kCache),
+                                          k, 0, 0, val.data(), val.size(),
+                                          &ignored);
+    };
+
+    // Write v1 (gen=1) to LogStore and promote it into RAM with
+    // disk_generation=1.
+    ASSERT_EQ(issue_put(key, v1), Status::kOk);
+    const char* read_ptr = nullptr;
+    size_t read_len = 0;
+    size_t stored_len = 0;
+    ASSERT_EQ(
+        server->RangeDirectForKey(key, 0, v1.size(), io_buf, sizeof(io_buf),
+                                  &read_ptr, &read_len, &stored_len),
+        Status::kOk);
+    ASSERT_TRUE(KvNodeServerWiringTestPeer::Resident(*server, key));
+    ASSERT_TRUE(KvNodeServerWiringTestPeer::DiskCached(*server, key));
+
+    // Arm the TOCTOU window: RetireStaleDurableBeforeDiskPut sees
+    // IsCached==true and keeps v1 in RAM, then EvictBeforeTargetPutLogStore
+    // evicts v1 right before LogStore commits v2 with a fresh generation.
+    raw_store->ArmEvictBeforePut(key);
+    ASSERT_EQ(issue_put(key, v2), Status::kOk);
+
+    // Post-PUT ReconcileDurableWithDisk must have retired v1 so GET returns v2.
+    std::string out;
+    ASSERT_EQ(server->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kRange),
+                                           key, 0, 0, nullptr, 0, &out),
+              Status::kOk);
+    EXPECT_EQ(out, v2);
 
     server.reset();
     fs::remove_all(dir);
