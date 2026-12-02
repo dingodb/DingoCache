@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Retire stale promoted RAM durable copies before direct-disk PUTs (write-around
+  and tenant-quota or capacity bypasses) once their backing `LogStore` record
+  has been evicted, while preserving keep-first RAM hits on live disk records
+  and outstanding SEND pins.
 - Enforce RDMA connection idle deadlines (`DFKV_RDMA_IDLE_MS`) while pending
   receives or reply SENDs require short CQ waits across both `io_uring` and
   synchronous serve loops, preserving disabled idle reclamation (`0`) and

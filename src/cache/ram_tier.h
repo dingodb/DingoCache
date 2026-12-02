@@ -438,7 +438,12 @@ class RamTier {
   // after the disk remove: it takes out a promotion that was installed while
   // the REMOVE was between the tiers. True if a copy was dropped.
   bool DropDurableCopy(const BlockKey& key);
-
+  // Retires a durable RAM copy whose backing disk value is gone before a direct
+  // disk PUT (write-around or quota/capacity bypass). Fast-paths under the
+  // shard lock when no durable copy exists, probes opt_.is_persisted outside
+  // the shard lock to avoid stalling shard hits, and leaves valid persisted
+  // copies intact for keep-first duplicate PUTs.
+  bool RetireStaleDurableBeforeDiskPut(const BlockKey& key);
 
   // Registers the arena's RDMA MR (set once by the RDMA server after reg_mr).
   void SetArenaMr(void* mr);

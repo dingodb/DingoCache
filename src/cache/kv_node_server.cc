@@ -1645,6 +1645,7 @@ Status KvNodeServer::ProcessRequestForKey(
         }
       }
       if (needs_disk) {
+        if (ram_) (void)ram_->RetireStaleDurableBeforeDiskPut(key);
         st = group_.Cache(key, payload, payload_len);
         if (st == Status::kOk) {
           cache_put_.fetch_add(1, std::memory_order_relaxed);
@@ -2183,6 +2184,7 @@ Status KvNodeServer::CacheDirectForKey(
     }
   }
   if (needs_disk) {
+    if (ram_) (void)ram_->RetireStaleDurableBeforeDiskPut(key);
     st = group_.CacheDirect(key, data, len, cap);
     if (st == Status::kOk) {
       cache_put_.fetch_add(1, std::memory_order_relaxed);

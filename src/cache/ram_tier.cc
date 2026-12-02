@@ -1,24 +1,26 @@
-#include "utils/env_parse.h"
 #include "cache/ram_tier.h"
 
-#include <cassert>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cerrno>
-#include <cstdio>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 
-#include "utils/log.h"
 #include "common/config_dump.h"
-#include "utils/thread_name.h"
+#include "utils/env_parse.h"
+#include "utils/log.h"
 #include "utils/numa_util.h"
+#include "utils/thread_name.h"
 
 namespace dfkv {
 
@@ -1630,6 +1632,32 @@ bool RamTier::DropDurableCopy(const BlockKey& key) {
       !it->second.durable)
     return false;
   it->second.remove_pending = true;  // hidden now; gone with its last send
+  DropLocked(s, key);
+  return true;
+}
+
+bool RamTier::RetireStaleDurableBeforeDiskPut(const BlockKey& key) {
+  if (shards_.empty() || !opt_.is_persisted) return false;
+  Shard& s = ShardFor(key);
+  {
+    const std::lock_guard<std::mutex> lk(s.mu);
+    const std::unordered_map<BlockKey, Entry, KeyHash>::const_iterator it =
+        s.index.find(key);
+    if (it == s.index.end() || it->second.remove_pending ||
+        !it->second.durable) {
+      return false;
+    }
+  }
+  if (opt_.is_persisted(key)) return false;
+  const std::lock_guard<std::mutex> lk(s.mu);
+  const std::unordered_map<BlockKey, Entry, KeyHash>::iterator it =
+      s.index.find(key);
+  if (it == s.index.end() || it->second.remove_pending || !it->second.durable) {
+    return false;
+  }
+  if (opt_.disk_generation && opt_.disk_generation(key) != 0) return false;
+  it->second.remove_pending = true;
+  it->second.stale = true;
   DropLocked(s, key);
   return true;
 }
