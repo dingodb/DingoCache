@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.45.4 — 2026-12-03
+
 - HiCache: `pp_share_boundaries` (off by default) lets instances of different
   PP sizes share pages. Given the model's layer edges (`[0, ..., N]`), a page
   is stored as one object per segment between consecutive edges, keyed by
