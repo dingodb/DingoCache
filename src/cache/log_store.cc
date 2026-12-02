@@ -2216,7 +2216,7 @@ bool LogStore::RelocationBudgetLocked(uint64_t bytes) const {
 }
 
 void LogStore::EvictLocked(const BlockKey& key, bool protected_eviction,
-                           bool corrupt_drop) {
+                           bool corrupt_drop, bool inline_reclaim) {
   auto it = index_.find(key);
   if (it == index_.end()) return;
   const Entry e = it->second;
@@ -2227,7 +2227,11 @@ void LogStore::EvictLocked(const BlockKey& key, bool protected_eviction,
   ++stats_.records_evicted;
   stats_.evicted_bytes += e.value_len;
   if (protected_eviction) ++stats_.protected_evictions;
-  if (!corrupt_drop) RecordEvictionGhostLocked(key);
+  if (!corrupt_drop) {
+    if (!e.ever_read) ++stats_.evicted_unread;
+    if (inline_reclaim) ++stats_.inline_evicted_records;
+    RecordEvictionGhostLocked(key);
+  }
 }
 
 void LogStore::FinishReclaimLocked(uint32_t victim, uint64_t old_incarnation) {
@@ -2356,6 +2360,7 @@ bool LogStore::RelocateOne(Lock& lk, const BlockKey& key, const Entry& e) {
     ent.loc = dest;
     ent.write_lsn = lsn;
     ent.inline_at = (h.flags & lse::kRecordFlagInline) ? h.header_len : uint16_t(0);
+    ent.relocated_unread = true;
     const uint64_t new_fp = Footprint(ent);
     used_bytes_ = used_bytes_ - old_fp + new_fp;
     if (ent.retain_until != 0) {
@@ -2547,7 +2552,9 @@ bool LogStore::InlineReclaimLocked(Lock& lk, uint32_t* out) {
         it->second.loc == Location{victim, s.incarnation, r.offset_blocks})
       keys.push_back(r.key);
   }
-  for (const auto& k : keys) EvictLocked(k, false);
+  for (const auto& k : keys) {
+    EvictLocked(k, false, /*corrupt_drop=*/false, /*inline_reclaim=*/true);
+  }
   if (!SyncCopiesLocked(lk, victim)) return false;
   if (failed_.load()) return false;
   const uint64_t old_incarnation = s.incarnation;
@@ -2914,7 +2921,15 @@ void LogStore::EngineMetrics(std::vector<EngineMetric>* out) const {
       st.records_relocated);
   add("dfkv_lse_relocated_bytes_total", "counter", "Footprint bytes relocated",
       st.relocated_bytes);
+  add("dfkv_lse_relocated_reread_total", "counter",
+      "Relocated records subsequently read at least once", st.relocated_reread);
   add("dfkv_lse_records_evicted_total", "counter", "Records evicted", st.records_evicted);
+  add("dfkv_lse_evicted_unread_total", "counter",
+      "Records evicted without having been read since stored",
+      st.evicted_unread);
+  add("dfkv_lse_inline_evicted_records_total", "counter",
+      "Records evicted by foreground inline segment reclaim",
+      st.inline_evicted_records);
   add("dfkv_lse_protected_evictions_total", "counter",
       "Protected records evicted as the cleaner's last resort", st.protected_evictions);
   add("dfkv_lse_relocate_budget_exhausted_total", "counter",
@@ -2994,6 +3009,11 @@ bool LogStore::AcquireLocked(const BlockKey& key, Entry* out) {
   auto it = index_.find(key);
   if (it == index_.end()) return false;
   it->second.referenced = true;  // second chance at the next reclaim (§7.3)
+  it->second.ever_read = true;
+  if (it->second.relocated_unread) {
+    it->second.relocated_unread = false;
+    ++stats_.relocated_reread;
+  }
   *out = it->second;
   ++segments_[out->loc.segment].pins;
   return true;

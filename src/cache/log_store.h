@@ -223,6 +223,9 @@ class LogStore : public StoreEngine {
     uint64_t relocated_bytes = 0;
     uint64_t records_evicted = 0;
     uint64_t evicted_bytes = 0;
+    uint64_t evicted_unread = 0;
+    uint64_t inline_evicted_records = 0;
+    uint64_t relocated_reread = 0;
     uint64_t protected_evictions = 0;
     uint64_t budget_exhausted = 0;
     uint64_t victims_skipped_pins = 0;
@@ -273,6 +276,8 @@ class LogStore : public StoreEngine {
     uint16_t inline_at = 0;
     uint64_t write_lsn = 0;
     bool referenced = false;  // read since written or last relocated (§7.3)
+    bool ever_read = false;   // read at least once since written
+    bool relocated_unread = false;  // relocated since last read
     // Retention (§9.2): deadline (0 = not protected), stored TTL, and the
     // deadline last written to the journal.
     uint32_t retain_until = 0;
@@ -434,7 +439,7 @@ class LogStore : public StoreEngine {
   bool SyncCopiesLocked(Lock& lk, uint32_t victim);
   bool InlineReclaimLocked(Lock& lk, uint32_t* out);
   void EvictLocked(const BlockKey& key, bool protected_eviction,
-                   bool corrupt_drop = false);
+                   bool corrupt_drop = false, bool inline_reclaim = false);
   void FinishReclaimLocked(uint32_t victim, uint64_t old_incarnation);
   bool RelocationBudgetLocked(uint64_t bytes) const;
   void RemoveFromFifoLocked(uint32_t segment);

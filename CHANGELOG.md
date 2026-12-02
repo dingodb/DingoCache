@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Expose per-disk `LogStore` eviction quality counters
+  (`dfkv_lse_evicted_unread_total`, `dfkv_lse_inline_evicted_records_total`,
+  `dfkv_lse_relocated_reread_total`) to distinguish write-once pollution,
+  foreground inline-reclaim drops, and effective second-chance relocations.
 - Add bounded per-disk eviction ghost history (`DiskEvictionGhost`) for
   `LogStore` (`--eviction-ghost-capacity-per-disk` /
   `DFKV_EVICTION_GHOST_CAPACITY_PER_DISK`, default `0` = off) and correlate

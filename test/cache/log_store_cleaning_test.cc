@@ -910,5 +910,96 @@ TEST(LogStoreMetrics, TheEngineReportsTheLseFamily) {
                            "dfkv_lse_journal_compactions_total",
                            "dfkv_lse_journal_integrity_resets_total"})
     EXPECT_TRUE(names.count(want)) << want;
+  EXPECT_TRUE(names.count("dfkv_lse_evicted_unread_total"));
+  EXPECT_TRUE(names.count("dfkv_lse_inline_evicted_records_total"));
+  EXPECT_TRUE(names.count("dfkv_lse_relocated_reread_total"));
   fs::remove_all(dir);
+}
+
+TEST(LogStoreMetrics, UnreadEvictionInlineRecordsAndRelocationRereadCounters) {
+  constexpr size_t kLen = 900000;
+
+  // Phase 1: inline reclaim (cleaner off) distinguishes read vs unread victims
+  // and counts inline-reclaim record drops.
+  {
+    const fs::path dir = TestDir("metrics_inline_quality");
+    LogStore::Options opt = Opts(dir, kSmall);
+    opt.cleaner = false;
+    opt.preopen = false;
+    bool ok = false;
+    LogStore s(opt, &ok);
+    ASSERT_TRUE(ok) << s.StartupError();
+
+    const std::string first_val = Val(0, kLen);
+    ASSERT_EQ(s.Cache(Key(0), first_val.data(), first_val.size()), Status::kOk);
+    std::string read_back;
+    ASSERT_EQ(s.Range(Key(0), 0, 0, &read_back), Status::kOk);
+    ASSERT_EQ(read_back, first_val);
+
+    for (uint64_t id = 1; id < 40; ++id) {
+      const std::string v = Val(id, kLen);
+      ASSERT_EQ(s.Cache(Key(id), v.data(), v.size()), Status::kOk);
+    }
+    const LogStore::Stats st = s.GetStats();
+    ASSERT_GT(st.inline_reclaims, 0u);
+    ASSERT_GT(st.records_evicted, 1u);
+    EXPECT_EQ(st.inline_evicted_records, st.records_evicted);
+    EXPECT_FALSE(s.IsCached(Key(0)));
+    // Key(0) was read once before eviction; all other victims were unread.
+    EXPECT_EQ(st.evicted_unread + 1u, st.records_evicted);
+    EXPECT_EQ(st.relocated_reread, 0u);
+    fs::remove_all(dir);
+  }
+
+  // Phase 2: background cleaner relocates a read key and evicts unread peers;
+  // subsequent reads of that relocated copy count relocated_reread once.
+  {
+    const fs::path dir = TestDir("metrics_reloc_quality");
+    LogStore::Options opt = Opts(dir, kSmall);
+    opt.relocate_pct = 100;
+    bool ok = false;
+    LogStore s(opt, &ok);
+    ASSERT_TRUE(ok) << s.StartupError();
+
+    const std::string hot_val = Val(0, kLen);
+    ASSERT_EQ(s.Cache(Key(0), hot_val.data(), hot_val.size()), Status::kOk);
+    std::string read_back;
+    ASSERT_EQ(s.Range(Key(0), 0, 0, &read_back), Status::kOk);
+    ASSERT_EQ(read_back, hot_val);
+
+    uint64_t next_id = 1;
+    while (s.GetStats().records_relocated == 0 && next_id < 80) {
+      const std::string v = Val(next_id, kLen);
+      ASSERT_EQ(s.Cache(Key(next_id), v.data(), v.size()), Status::kOk);
+      ++next_id;
+    }
+    const LogStore::Stats before_reread = s.GetStats();
+    ASSERT_GE(before_reread.records_relocated, 1u);
+    EXPECT_EQ(before_reread.relocated_reread, 0u);
+    EXPECT_EQ(before_reread.inline_evicted_records, 0u);
+    EXPECT_EQ(before_reread.evicted_unread, before_reread.records_evicted);
+
+    ASSERT_EQ(s.Range(Key(0), 0, 0, &read_back), Status::kOk);
+    ASSERT_EQ(read_back, hot_val);
+    EXPECT_EQ(s.GetStats().relocated_reread, 1u);
+
+    // Reading the same relocated copy again must not double-count.
+    ASSERT_EQ(s.Range(Key(0), 0, 0, &read_back), Status::kOk);
+    EXPECT_EQ(s.GetStats().relocated_reread, 1u);
+
+    std::vector<StoreEngine::EngineMetric> exported;
+    s.EngineMetrics(&exported);
+    std::map<std::string, uint64_t> by_name;
+    for (const StoreEngine::EngineMetric& item : exported) {
+      by_name[item.name] = item.value;
+    }
+    const LogStore::Stats final_st = s.GetStats();
+    EXPECT_EQ(by_name["dfkv_lse_evicted_unread_total"],
+              final_st.evicted_unread);
+    EXPECT_EQ(by_name["dfkv_lse_inline_evicted_records_total"],
+              final_st.inline_evicted_records);
+    EXPECT_EQ(by_name["dfkv_lse_relocated_reread_total"],
+              final_st.relocated_reread);
+    fs::remove_all(dir);
+  }
 }
