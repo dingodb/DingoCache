@@ -1,29 +1,34 @@
 #include "cache/kv_node_server.h"
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <algorithm>
-#include <chrono>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <string>
-
 #include <vector>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
+#include "common/block_key_hash.h"
 #include "common/config_dump.h"
-#include "utils/log.h"
+#include "common/kv_types.h"
+#include "transport/wire.h"
 #include "utils/env_parse.h"
+#include "utils/log.h"
 #include "utils/net_util.h"
+#include "utils/prom_escape.h"
 #include "utils/thread_name.h"
 #include "utils/wire_limits.h"
-#include "utils/prom_escape.h"
-#include "transport/transport.h"
 
 namespace dfkv {
 
@@ -190,6 +195,64 @@ bool KvNodeServer::TryBeginPut() {
 void KvNodeServer::EndPut() {
   if (put_busy_limit_ != 0)
     put_inflight_.fetch_sub(1, std::memory_order_relaxed);
+}
+
+namespace {
+constexpr uint64_t kReadFenceActiveMask = 0xFFFFull;
+constexpr uint64_t kReadFenceSeqStep = 1ull << 16;
+constexpr uint64_t kReadFenceSeqMax = 0xFFFFFFFFFFFF0000ull;
+}  // namespace
+
+uint64_t KvNodeServer::CaptureReadFenceEpoch(
+    const BlockKey& key) const noexcept {
+  const size_t stripe = BlockKeyMixHash{}(key) % kReadFenceStripes;
+  return read_fence_epochs_[stripe].load(std::memory_order_acquire);
+}
+
+bool KvNodeServer::IsReadFenceStable(uint64_t fence_epoch) noexcept {
+  return (fence_epoch & kReadFenceActiveMask) == 0 &&
+         (fence_epoch & kReadFenceSeqMax) != kReadFenceSeqMax;
+}
+
+KvNodeServer::RemoveReadFenceGuard::RemoveReadFenceGuard(
+    KvNodeServer* owner, const BlockKey& key) noexcept
+    : owner_(owner), stripe_(BlockKeyMixHash{}(key) % kReadFenceStripes) {
+  if (owner_ == nullptr) return;
+  std::atomic<uint64_t>& cell = owner_->read_fence_epochs_[stripe_];
+  uint64_t current = cell.load(std::memory_order_relaxed);
+  for (;;) {
+    const uint64_t seq = current & kReadFenceSeqMax;
+    const uint64_t active = current & kReadFenceActiveMask;
+    const uint64_t next_seq =
+        seq == kReadFenceSeqMax ? kReadFenceSeqMax : seq + kReadFenceSeqStep;
+    const bool can_count = active < kReadFenceActiveMask;
+    const uint64_t next_active = can_count ? active + 1 : active;
+    if (cell.compare_exchange_weak(current, next_seq | next_active,
+                                   std::memory_order_acq_rel,
+                                   std::memory_order_relaxed)) {
+      counted_ = can_count;
+      return;
+    }
+  }
+}
+
+KvNodeServer::RemoveReadFenceGuard::~RemoveReadFenceGuard() {
+  if (owner_ == nullptr) return;
+  std::atomic<uint64_t>& cell = owner_->read_fence_epochs_[stripe_];
+  uint64_t current = cell.load(std::memory_order_relaxed);
+  for (;;) {
+    const uint64_t seq = current & kReadFenceSeqMax;
+    const uint64_t active = current & kReadFenceActiveMask;
+    const uint64_t next_seq =
+        seq == kReadFenceSeqMax ? kReadFenceSeqMax : seq + kReadFenceSeqStep;
+    const uint64_t next_active =
+        (counted_ && active != 0) ? active - 1 : active;
+    if (cell.compare_exchange_weak(current, next_seq | next_active,
+                                   std::memory_order_acq_rel,
+                                   std::memory_order_relaxed)) {
+      return;
+    }
+  }
 }
 
 KvNodeServer::PutKeyLock KvNodeServer::LockPutKey(const BlockKey& key) {
@@ -1613,10 +1676,11 @@ Status KvNodeServer::ProcessRequestForKey(
         }
       }
       if (!ram_served) {
+        const uint64_t fence_epoch = CaptureReadFenceEpoch(key);
         // length==0 stays on the plain path: its scratch would have to be
         // sized at the max-value worst case (a 64 MiB zeroed allocation per
         // request), which costs more than the duplicate read it would save.
-        if (coalesce_enabled_ && length > 0) {
+        if (coalesce_enabled_ && IsReadFenceStable(fence_epoch) && length > 0) {
           // TCP convoy collapse: leader reads via group_.Range into a scratch
           // string sized by the store; followers copy the shared bytes.
           //
@@ -1662,7 +1726,8 @@ Status KvNodeServer::ProcessRequestForKey(
                     *on = m;
                   }
                   return s;
-                });
+                },
+                nullptr, fence_epoch);
             out_data->resize(st == Status::kOk ? n : 0);
           }
         } else {
@@ -1726,6 +1791,7 @@ Status KvNodeServer::ProcessRequestForKey(
       // the PUT/REMOVE completion order and the op-26 view agree.
       std::unique_lock<std::mutex> write_key_lock;
       if (write_memory_) write_key_lock = MemoryKey(key);
+      const RemoveReadFenceGuard read_fence(this, key);
       // A parked RETAIN SET goes first: forgotten after the RAM remove, it
       // could be one made for the next value of the key.
       if (ram_) ApplyPendingRetain(key, /*flushed=*/false);
@@ -2042,13 +2108,15 @@ Status KvNodeServer::RangeIntoForKey(const BlockKey& key, uint64_t offset,
     }
   }
   Status st;
-  if (coalesce_enabled_) {
+  const uint64_t fence_epoch = CaptureReadFenceEpoch(key);
+  if (coalesce_enabled_ && IsReadFenceStable(fence_epoch)) {
     st = read_coalescer_.Read(
         key, offset, length, dst, dst_cap, out_len, value_len,
         [&](char* buf, size_t cap, size_t* n, size_t* stored_len) {
           return group_.RangeInto(key, offset, length, buf, cap, n,
                                   stored_len);
-        });
+        },
+        nullptr, fence_epoch);
   } else {
     st = group_.RangeInto(key, offset, length, dst, dst_cap, out_len,
                           value_len);
@@ -2180,6 +2248,7 @@ Status KvNodeServer::RangeDirectForKey(
   // and which disk value it reads, taken before the read.
   size_t stored_len = 0;
   if (value_len == nullptr) value_len = &stored_len;
+  const uint64_t fence_epoch = CaptureReadFenceEpoch(key);
   const uint64_t generation = ram_ ? DiskGeneration(key) : 0;
   Status st;
   // Only bytes this call read itself may be promoted under its generation: a
@@ -2187,7 +2256,7 @@ Status KvNodeServer::RangeDirectForKey(
   // older value than the one the follower's generation names (the key was
   // removed and written again during the leader's read). The leader promotes.
   bool own_read = true;
-  if (coalesce_enabled_) {
+  if (coalesce_enabled_ && IsReadFenceStable(fence_epoch)) {
     // Leader reads into the shared scratch, every rank's convoy copy lands in
     // its own registered io_buf; *out_data must point at io_buf either way.
     ReadCoalescer::Outcome outcome;
@@ -2205,7 +2274,7 @@ Status KvNodeServer::RangeDirectForKey(
             std::memmove(buf, p, *n < cap ? *n : cap);
           return s;
         },
-        &outcome);
+        &outcome, fence_epoch);
     own_read = outcome.leader;
     if (st == Status::kOk && out_data) *out_data = io_buf;
   } else {
@@ -2262,14 +2331,18 @@ PreparedRead KvNodeServer::PrepareReadForKey(
   PreparedRead resident = prepare_ram_hit();
   if (resident.status() == Status::kOk) return resident;
 
+  const uint64_t fence_epoch = CaptureReadFenceEpoch(key);
+  const bool allow_coalesce =
+      coalesce_enabled_ && IsReadFenceStable(fence_epoch);
+
   // A direct-to-RAM leader publishes before waking its no-copy followers.
   // A successful follower acquires its own send pin; timeout, failure, or a
   // same-thread duplicate must issue an independent read instead of waiting a
   // second time in the synchronous coalescer fallback.
   bool force_independent_read = false;
-  if (ram_ && coalesce_enabled_) {
+  if (ram_ && allow_coalesce) {
     const ReadCoalescer::PublishedWait waited =
-        read_coalescer_.WaitForPublished(key, offset, length);
+        read_coalescer_.WaitForPublished(key, offset, length, fence_epoch);
     if (waited != ReadCoalescer::PublishedWait::kNotEligible) {
       if (waited == ReadCoalescer::PublishedWait::kReady) {
         resident = prepare_ram_hit();
@@ -2284,8 +2357,8 @@ PreparedRead KvNodeServer::PrepareReadForKey(
 
   // A normal async leader is joined by the synchronous copy-follower path.
   // Direct-flight timeout/failure/self-recursion bypasses that second wait.
-  if (!force_independent_read && coalesce_enabled_ &&
-      read_coalescer_.InFlight(key, offset, length))
+  if (!force_independent_read && allow_coalesce &&
+      read_coalescer_.InFlight(key, offset, length, fence_epoch))
     return PreparedRead::Result(Status::kInvalid);
 
   // Which disk value is read, taken before the read: a promotion is installed
@@ -2322,12 +2395,12 @@ PreparedRead KvNodeServer::PrepareReadForKey(
   }
 
   uint64_t flight = 0;
-  if (!force_independent_read && coalesce_enabled_ && lease.fd() >= 0 &&
+  if (!force_independent_read && allow_coalesce && lease.fd() >= 0 &&
       lease.payload_len != 0 && lease.aligned_len <= staging_cap &&
       lease.aligned_len <= std::numeric_limits<unsigned>::max()) {
     flight = read_coalescer_.TryRegisterAsync(
         key, offset, length, whole, lease.value_len, direct_reservation,
-        generation);
+        generation, fence_epoch);
     if (flight == 0) {
       // The lease and any hidden reservation release on return.
       return PreparedRead::Result(Status::kInvalid);

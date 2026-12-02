@@ -2483,6 +2483,177 @@ TEST(RamTierWiring, ACoalescedReaderDoesNotPromoteTheLeadersOldValue) {
   fs::remove_all(dir);
 }
 
+// A reader starting strictly after kRemove completes must not join a pre-Remove
+// coalesced flight and observe deleted or superseded bytes.
+TEST(RamTierWiring, PostRemoveReadersDoNotJoinPreRemoveCoalescedFlight) {
+  for (bool rewrite_after_remove : {false, true}) {
+    SCOPED_TRACE(rewrite_after_remove ? "rewrite after remove"
+                                      : "remove without rewrite");
+    const fs::path dir =
+        fs::temp_directory_path() /
+        ("dfkv_post_remove_coalesce_" + std::to_string(rewrite_after_remove));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    HoldingStore* store = nullptr;
+    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+    options.engine_factory =
+        [&](const std::string& path,
+            uint64_t capacity) -> std::unique_ptr<StoreEngine> {
+      std::unique_ptr<HoldingStore> engine =
+          std::make_unique<HoldingStore>(path, capacity);
+      store = engine.get();
+      return engine;
+    };
+    std::unique_ptr<KvNodeServer> server =
+        KvNodeServerWiringTestPeer::Create(std::move(options));
+    KvNodeServerWiringTestPeer::SetCoalescing(*server, true);
+    KvNodeServerWiringTestPeer::SetRam(
+        *server,
+        [](const BlockKey&, char*, size_t, size_t) { return Status::kOk; });
+    const BlockKey key{8304, 0};
+    const std::string v1(4096 + 111, '1');
+    const std::string v2(4096 + 111, '2');
+    ASSERT_EQ(
+        KvNodeServerWiringTestPeer::Persist(*server, key, v1.data(), v1.size()),
+        Status::kOk);
+    alignas(4096) static char leader_buf[16 * 1024];
+    alignas(4096) static char after_buf[16 * 1024];
+    store->hold_read = true;
+    std::thread leader([&] {
+      const char* data = nullptr;
+      size_t bytes = 0;
+      size_t value_len = 0;
+      EXPECT_EQ(server->RangeDirectForKey(key, 0, v1.size(), leader_buf,
+                                          sizeof(leader_buf), &data, &bytes,
+                                          &value_len),
+                Status::kOk);
+    });
+    ASSERT_TRUE(store->read.AwaitEntry());
+
+    std::string out;
+    ASSERT_EQ(
+        server->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kRemove), key,
+                                     0, 0, nullptr, 0, &out),
+        Status::kOk);
+    if (rewrite_after_remove) {
+      ASSERT_EQ(KvNodeServerWiringTestPeer::Persist(*server, key, v2.data(),
+                                                    v2.size()),
+                Status::kOk);
+    }
+
+    // Release the pre-Remove leader 30ms after post-Remove readers start
+    // (well inside the 500ms coalescer wait bound) to catch cross-Remove
+    // payload sharing across direct, into-buffer, and TCP kRange paths.
+    Status direct_status = Status::kInvalid;
+    std::string direct_payload;
+    Status into_status = Status::kInvalid;
+    std::string into_payload;
+    Status tcp_status = Status::kInvalid;
+    std::string tcp_payload;
+    std::thread post_remove_direct([&] {
+      const char* direct_data = nullptr;
+      size_t direct_bytes = 0;
+      size_t direct_value_len = 0;
+      direct_status = server->RangeDirectForKey(
+          key, 0, v1.size(), after_buf, sizeof(after_buf), &direct_data,
+          &direct_bytes, &direct_value_len);
+      if (direct_status == Status::kOk && direct_data != nullptr) {
+        direct_payload.assign(direct_data, direct_bytes);
+      }
+    });
+    std::thread post_remove_into([&] {
+      std::string buffer(v1.size(), '\0');
+      size_t into_bytes = 0;
+      size_t into_value_len = 0;
+      into_status =
+          server->RangeIntoForKey(key, 0, v1.size(), buffer.data(),
+                                  buffer.size(), &into_bytes, &into_value_len);
+      if (into_status == Status::kOk) {
+        into_payload.assign(buffer.data(), into_bytes);
+      }
+    });
+    std::thread post_remove_tcp([&] {
+      tcp_status = server->ProcessRequestForKey(
+          static_cast<uint8_t>(WireOp::kRange), key, 0, v1.size(), nullptr, 0,
+          &tcp_payload);
+    });
+    std::this_thread::sleep_for(30ms);
+    store->read.Open();
+    leader.join();
+    post_remove_direct.join();
+    post_remove_into.join();
+    post_remove_tcp.join();
+
+    if (!rewrite_after_remove) {
+      EXPECT_EQ(direct_status, Status::kNotFound);
+      EXPECT_EQ(into_status, Status::kNotFound);
+      EXPECT_EQ(tcp_status, Status::kNotFound);
+    } else {
+      ASSERT_EQ(direct_status, Status::kOk);
+      EXPECT_EQ(direct_payload, v2);
+      ASSERT_EQ(into_status, Status::kOk);
+      EXPECT_EQ(into_payload, v2);
+      ASSERT_EQ(tcp_status, Status::kOk);
+      EXPECT_EQ(tcp_payload, v2);
+    }
+    server.reset();
+    fs::remove_all(dir);
+  }
+}
+
+// Verify async PrepareReadForKey on LogStore ("log") also isolates post-Remove
+// readers from an in-flight pre-Remove registration.
+TEST(RamTierWiring, PostRemoveAsyncPrepareOnLogStoreIsolatesCoalescedFlight) {
+  const fs::path dir =
+      fs::temp_directory_path() /
+      ("dfkv_post_remove_async_lse_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  DiskCacheGroup::Options options{{dir.string()}, 64ull << 20, "log"};
+  std::unique_ptr<KvNodeServer> server =
+      KvNodeServerWiringTestPeer::Create(std::move(options));
+  ASSERT_TRUE(server->Healthy());
+  KvNodeServerWiringTestPeer::SetCoalescing(*server, true);
+  KvNodeServerWiringTestPeer::SetRam(
+      *server,
+      [](const BlockKey&, char*, size_t, size_t) { return Status::kOk; });
+
+  const BlockKey key{8305, 0};
+  const std::string v1(8192, 'a');
+  const std::string v2(8192, 'b');
+  ASSERT_EQ(
+      KvNodeServerWiringTestPeer::Persist(*server, key, v1.data(), v1.size()),
+      Status::kOk);
+
+  alignas(4096) static char prep_staging[16 * 1024];
+  PreparedRead old_prep;
+  std::thread registrar([&] {
+    old_prep = server->PrepareReadForKey(key, 0, v1.size(), prep_staging,
+                                         sizeof(prep_staging));
+  });
+  registrar.join();
+  ASSERT_EQ(old_prep.status(), Status::kOk);
+  ASSERT_TRUE(old_prep.needs_io());
+
+  std::string out;
+  ASSERT_EQ(server->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kRemove),
+                                         key, 0, 0, nullptr, 0, &out),
+            Status::kOk);
+  ASSERT_EQ(
+      KvNodeServerWiringTestPeer::Persist(*server, key, v2.data(), v2.size()),
+      Status::kOk);
+
+  alignas(4096) static char new_staging[16 * 1024];
+  PreparedRead new_prep = server->PrepareReadForKey(
+      key, 0, v2.size(), new_staging, sizeof(new_staging));
+  EXPECT_EQ(new_prep.status(), Status::kOk)
+      << "post-Remove PrepareReadForKey was blocked by pre-Remove flight";
+  new_prep.Abort();
+  old_prep.Abort();
+  server.reset();
+  fs::remove_all(dir);
+}
+
 // ---- RETAIN for a value that is in RAM but not dirty (REQ-08) ---------------
 // A value that is in RAM as a written (durable) copy while the disk no longer
 // has it: a RETAIN SET can protect nothing. It is a hit, unprotected, and

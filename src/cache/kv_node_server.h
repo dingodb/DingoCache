@@ -6,10 +6,11 @@
 #ifndef DFKV_KV_NODE_SERVER_H_
 #define DFKV_KV_NODE_SERVER_H_
 
-#include <atomic>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -23,12 +24,13 @@
 
 #include "cache/disk_cache_group.h"
 #include "cache/ram_tier.h"
-#include "cache/remove_memory.h"
-#include "cache/write_memory.h"
-#include "common/raw_clock.h"
 #include "cache/read_coalescer.h"
 #include "cache/recent_reads.h"
+#include "cache/remove_memory.h"
+#include "cache/write_memory.h"
 #include "common/block_key_hash.h"
+#include "common/kv_types.h"
+#include "common/raw_clock.h"
 #include "utils/accept_guard.h"
 #include "utils/env_parse.h"
 #include "utils/latency_hist.h"
@@ -412,6 +414,26 @@ class KvNodeServer {
   ReadCoalescer read_coalescer_;
   bool coalesce_enabled_ = envparse::EnvSwitch(
       "DFKV_READ_COALESCE", false, envparse::OffWhen::kStartsWithZero);
+  // Per-stripe fence isolating coalesced read flights across kRemove: upper
+  // 48 bits count monotonic epoch transitions; low 16 bits count active
+  // removes on the stripe. Any non-zero active count or saturated sequence
+  // bypasses coalescing instead of reusing an old flight identity.
+  static constexpr size_t kReadFenceStripes = 1024;
+  std::array<std::atomic<uint64_t>, kReadFenceStripes> read_fence_epochs_{};
+  uint64_t CaptureReadFenceEpoch(const BlockKey& key) const noexcept;
+  static bool IsReadFenceStable(uint64_t fence_epoch) noexcept;
+  class RemoveReadFenceGuard {
+   public:
+    RemoveReadFenceGuard(KvNodeServer* owner, const BlockKey& key) noexcept;
+    RemoveReadFenceGuard(const RemoveReadFenceGuard&) = delete;
+    RemoveReadFenceGuard& operator=(const RemoveReadFenceGuard&) = delete;
+    ~RemoveReadFenceGuard();
+
+   private:
+    KvNodeServer* owner_ = nullptr;
+    size_t stripe_ = 0;
+    bool counted_ = false;
+  };
   // depth metrics: errors by op, live connections, sampled op latency
   std::atomic<size_t> put_io_err_{0}, get_io_err_{0}, invalid_ops_{0};
   // PUT admission gate: reserve before RAM admission or direct disk I/O.

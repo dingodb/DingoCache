@@ -42,6 +42,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -52,10 +53,10 @@
 #include <unordered_map>
 #include <utility>
 
-#include "utils/env_parse.h"
 #include "common/config_dump.h"
 #include "common/kv_types.h"
 #include "common/status.h"
+#include "utils/env_parse.h"
 
 namespace dfkv {
 
@@ -72,10 +73,11 @@ class ReadCoalescer {
     uint64_t tenant_hash;
     uint64_t offset;
     uint64_t length;
+    uint64_t fence_epoch = 0;
     bool operator==(const Key& other) const {
       return digest_hi == other.digest_hi && digest_lo == other.digest_lo &&
              tenant_hash == other.tenant_hash && offset == other.offset &&
-             length == other.length;
+             length == other.length && fence_epoch == other.fence_epoch;
     }
   };
   struct KeyHash {
@@ -88,14 +90,21 @@ class ReadCoalescer {
       combine(std::hash<uint64_t>()(key.tenant_hash));
       combine(std::hash<uint64_t>()(key.offset));
       combine(std::hash<uint64_t>()(key.length));
+      combine(std::hash<uint64_t>()(key.fence_epoch));
       return hash;
     }
   };
 
+  // The caller captures fence_epoch before reading and advances it across
+  // same-key removals. Different epochs never join or share recurrence hints.
+  // Zero preserves existing callers that do not pass an explicit fence epoch.
+
   // True if an identical read is currently in flight (used by the async-prep
   // path as a cheap early decline, before the index lookup + fd open).
-  bool InFlight(const BlockKey& bk, uint64_t offset, uint64_t length) {
-    Key k{bk.digest_hi, bk.digest_lo, bk.tenant_hash, offset, length};
+  bool InFlight(const BlockKey& bk, uint64_t offset, uint64_t length,
+                uint64_t fence_epoch = 0) {
+    const Key k{bk.digest_hi, bk.digest_lo, bk.tenant_hash,
+                offset,       length,       fence_epoch};
     std::lock_guard<std::mutex> lk(mu_);
     return map_.find(k) != map_.end();
   }
@@ -116,10 +125,10 @@ class ReadCoalescer {
   // by CompleteAsync for the RAM promotion.
   uint64_t TryRegisterAsync(const BlockKey& bk, uint64_t offset,
                             uint64_t length, bool whole_value,
-                            size_t value_len = 0,
-                            bool publishes_to_ram = false,
-                            uint64_t generation = 0) {
-    Key k{bk.digest_hi, bk.digest_lo, bk.tenant_hash, offset, length};
+                            size_t value_len = 0, bool publishes_to_ram = false,
+                            uint64_t generation = 0, uint64_t fence_epoch = 0) {
+    const Key k{bk.digest_hi, bk.digest_lo, bk.tenant_hash,
+                offset,       length,       fence_epoch};
     std::lock_guard<std::mutex> lk(mu_);
     if (map_.find(k) != map_.end()) return 0;
     auto f = std::make_shared<Flight>();
@@ -164,8 +173,8 @@ class ReadCoalescer {
   // mechanism.
   bool CompleteAsync(uint64_t token, Status st, const char* data, size_t len,
                      BlockKey* key = nullptr, bool* whole = nullptr,
-                     bool* recurrent = nullptr,
-                     uint64_t* generation = nullptr) {
+                     bool* recurrent = nullptr, uint64_t* generation = nullptr,
+                     uint64_t* fence_epoch = nullptr) {
     std::shared_ptr<Flight> f;
     bool waiters = false;
     {
@@ -218,6 +227,7 @@ class ReadCoalescer {
     if (whole) *whole = f->whole;
     if (recurrent) *recurrent = f->recurrent;
     if (generation) *generation = f->generation;
+    if (fence_epoch != nullptr) *fence_epoch = f->key.fence_epoch;
     return waiters;
   }
 
@@ -226,8 +236,9 @@ class ReadCoalescer {
   // copy-follower path. kFallback tells the caller not to wait a second time:
   // issue an independent disk read after timeout, failure, or self-recursion.
   PublishedWait WaitForPublished(const BlockKey& bk, uint64_t offset,
-                                 uint64_t length) {
-    Key k{bk.digest_hi, bk.digest_lo, bk.tenant_hash, offset, length};
+                                 uint64_t length, uint64_t fence_epoch = 0) {
+    const Key k{bk.digest_hi, bk.digest_lo, bk.tenant_hash,
+                offset,       length,       fence_epoch};
     std::shared_ptr<Flight> f;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -273,8 +284,10 @@ class ReadCoalescer {
   // snapshot as the bytes; followers never perform a racy second lookup.
   Status Read(const BlockKey& bk, uint64_t offset, uint64_t length, char* dst,
               size_t dst_cap, size_t* out_len, size_t* out_value_len,
-              const FillWithMetadata& fill, Outcome* oc = nullptr) {
-    Key k{bk.digest_hi, bk.digest_lo, bk.tenant_hash, offset, length};
+              const FillWithMetadata& fill, Outcome* oc = nullptr,
+              uint64_t fence_epoch = 0) {
+    const Key k{bk.digest_hi, bk.digest_lo, bk.tenant_hash,
+                offset,       length,       fence_epoch};
     std::shared_ptr<Flight> f;
     bool leader = false;
     bool holds_flight = false;
@@ -380,7 +393,6 @@ class ReadCoalescer {
     coalesced_.fetch_add(1, std::memory_order_relaxed);
     return Status::kOk;
   }
-
 
   size_t leaders() const { return leaders_.load(std::memory_order_relaxed); }
   size_t coalesced() const { return coalesced_.load(std::memory_order_relaxed); }

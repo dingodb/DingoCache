@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Isolate `ReadCoalescer` flights and recurrence tombstones across `kRemove`
+  boundaries via per-stripe fence epochs so post-remove readers never join an
+  in-flight pre-remove read or observe deleted/superseded bytes.
+
 ## 2.46.0 — 2026-12-03
 
 - New wire op `kExistBatch` (op 27): existence of up to 1024 keys of one
