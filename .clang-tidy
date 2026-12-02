@@ -1,0 +1,52 @@
+# Explicit defect-oriented whitelist for DingoCache (C++17).
+# Avoids Checks: "*" so LLVM upgrades do not unexpectedly enable noisy checks,
+# and omits WarningsAsErrors so running clang-tidy on legacy files with
+# pre-existing diagnostics does not fail on untouched lines.
+Checks: "-*,
+  bugprone-*,
+  -bugprone-branch-clone,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-exception-escape,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-narrowing-conversions,
+  -bugprone-not-null-terminated-result,
+
+  clang-analyzer-*,
+  -clang-analyzer-optin.performance.Padding,
+  -clang-analyzer-optin.portability.UnixAPI,
+  -clang-analyzer-security.insecureAPI.bzero,
+  -clang-analyzer-security.insecureAPI.strcpy,
+
+  google-build-using-namespace,
+  google-explicit-constructor,
+  google-global-names-in-headers,
+
+  misc-definitions-in-headers,
+  misc-misleading-bidirectional,
+  misc-misleading-identifier,
+  misc-misplaced-const,
+  misc-new-delete-overloads,
+  misc-redundant-expression,
+  misc-static-assert,
+  misc-throw-by-value-catch-by-reference,
+  misc-unconventional-assign-operator,
+  misc-uniqueptr-reset-release,
+  misc-unused-alias-decls,
+  misc-unused-using-decls,
+
+  modernize-use-nullptr,
+  modernize-use-override,
+
+  performance-*,
+  -performance-enum-size,
+  -performance-inefficient-string-concatenation,
+  -performance-no-int-to-ptr,
+  -performance-unnecessary-value-param,
+
+  readability-const-return-type,
+  readability-delete-null-pointer,
+  readability-misleading-indentation,
+  readability-misplaced-array-index,
+  readability-redundant-control-flow,
+  readability-redundant-smartptr-get,
+  readability-uniqueptr-delete-release"

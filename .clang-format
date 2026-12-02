@@ -1,0 +1,5 @@
+# Google C++ style already defaults to ColumnLimit: 80 and PointerAlignment: Left.
+# Disable pointer-alignment derivation so mixed legacy files do not flip to Right.
+BasedOnStyle: Google
+Language: Cpp
+DerivePointerAlignment: false
