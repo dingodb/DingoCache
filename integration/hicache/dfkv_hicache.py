@@ -3918,10 +3918,15 @@ class DfkvHiCache(HiCacheStorage):
                                 dev_side)))
                     except Exception:
                         trace.observation_failed()
-            # Probed without renewing: as in SGLang's reference, the pools
-            # after the one that leaves no usable prefix get no verdict, and
-            # their objects must not be renewed for a prefix nobody can load.
-            found = self._batch_exist_flat(sks, renew=False) if sks else []
+            # One batched REFRESH for every side pool: the existence answer
+            # and the renewal in a single round trip per node. A probe that
+            # does not renew is a per-key kExist on the wire (one message per
+            # key, a credit-bounded window per connection) and cost 25-30x the
+            # batched REFRESH. Pools after the one that leaves no usable
+            # prefix get no verdict (as in SGLang's reference) yet are renewed
+            # too, over the KV-present pages only, until the wire has a
+            # batched probe that does not renew.
+            found = self._batch_exist_flat(sks) if sks else []
             judged = []
             for tr, name, sub, start, end in probes:
                 if not restorable:
@@ -3950,10 +3955,6 @@ class DfkvHiCache(HiCacheStorage):
                 if trace is not None:
                     trace_boundaries[(start, end)] = boundary
                 restorable &= serves
-            if self._has_retain and judged:
-                # The renewal the probe would have made, for the judged pools.
-                self._batch_exist_flat(
-                    [sk for start, end in judged for sk in sks[start:end]])
             final = max(restorable, default=0)
             result = _pool_transfer_result(
                 PoolTransferResult, final, hit, sorted(restorable))
@@ -3972,16 +3973,15 @@ class DfkvHiCache(HiCacheStorage):
                         tr, name, _sub, _start, _end = next(
                             probe for probe in probes
                             if probe[3] == start and probe[4] == end)
-                        refreshed = self._has_retain and (start, end) in judged
                         self._record_prefix_trace(
                             trace, trace_mark, "batch_exists_v2_pool",
                             keys[:kv_pages], native_pages, found[start:end],
-                            "exist",
+                            "retain_refresh" if self._has_retain else "exist",
                             refresh={"mode": "refresh", "ttl_s": 0,
                                      "attempted": end > start,
                                      "native_item_results":
                                          "not_available_at_connector_boundary"}
-                            if refreshed else None,
+                            if self._has_retain else None,
                             result={
                                 "pool": name,
                                 "hit_policy": getattr(tr.hit_policy, "name",

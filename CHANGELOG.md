@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- HiCache `batch_exists_v2` probes every side pool with one batched REFRESH
+  instead of a per-key existence probe plus a REFRESH of the judged pools:
+  two round trips instead of three, and no per-key `kExist` messages (25-30x
+  the cost of the batched form; a 1518-page Kimi-K3.1 probe took up to 3.3 s
+  on bj11). On a ring with retention the pools after the one that leaves no
+  usable prefix are now renewed too, over the KV-present pages only.
+
 ## 2.45.4 — 2026-12-03
 
 - HiCache: `pp_share_boundaries` (off by default) lets instances of different
