@@ -839,7 +839,7 @@ class ConnectorPrefixTest(unittest.TestCase):
         self.assertFalse(event["refresh"]["attempted"])
         self.assertTrue(rt.validate_replay_trace(paths)["complete_for_replay"])
 
-    def test_v2_refresh_is_separate_from_nonpromoting_probe(self):
+    def test_v2_side_probe_is_one_refresh(self):
         writer = self.writer()
         connector = _dummy_connector(writer, self.namespace)
         connector._pool_component_names = {"mamba": ("temporal", "conv")}
@@ -855,14 +855,15 @@ class ConnectorPrefixTest(unittest.TestCase):
                                side_effect=refresh_results) as retain:
             combined = connector.batch_exists_v2(self.keys, [transfer])
         self.assertEqual(combined.kv_hit_pages, 1)
-        self.assertEqual(retain.call_count, 2)  # primary probe + judged side refresh
+        self.assertEqual(retain.call_count, 2)  # primary probe + side-pool probe
         paths = writer.paths
         writer.close()
         events = [record for record in _records(paths)
                   if record["record_type"] == "prefix_exists"]
         self.assertEqual(len(events), 2)
         self.assertEqual(events[0]["probe_operation"], "retain_refresh")
-        self.assertEqual(events[1]["probe_operation"], "exist")
+        self.assertEqual(events[1]["probe_operation"], "retain_refresh")
+        self.assertEqual(connector._lib.calls, [])  # no per-key kExist
         self.assertEqual(events[1]["refresh"]["mode"], "refresh")
         self.assertEqual(events[1]["refresh"]["ttl_s"], 0)
         self.assertTrue(events[1]["refresh"]["attempted"])

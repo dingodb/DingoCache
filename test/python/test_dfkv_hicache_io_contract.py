@@ -553,11 +553,12 @@ class ExistsV2Window(unittest.TestCase):
         self.assertEqual(res.kv_hit_pages, 10)
         self.assertEqual(calls, [10, 20])
 
-    def test_pools_after_an_empty_prefix_get_no_verdict_and_no_renewal(self):
+    def test_pools_after_an_empty_prefix_get_no_verdict(self):
         # dsa leaves no usable prefix (page 1 missing): the reference stops
-        # there. swa must get no verdict, and with retention on the ring its
-        # objects must not be renewed (renewal follows the judged pools only).
-        from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy
+        # there and swa gets no verdict. With retention on the ring every side
+        # pool is probed by one batched REFRESH, so swa is renewed with dsa
+        # over the KV-present pages: a probe that does not renew is a per-key
+        # kExist on the wire, 25-30x the cost.
         present = self._present(dsa_missing={0}, swa_pages=set(range(10)))
         st = self._plugin(present)
         st._has_retain = True
@@ -567,9 +568,25 @@ class ExistsV2Window(unittest.TestCase):
         res = st.batch_exists_v2(self.PAGES, self._transfers())
         self.assertEqual(res.kv_hit_pages, 0)
         self.assertNotIn("swa", res.extra_pool_hit_pages)
-        renewed = [sk for renew, sks in probes if renew for sk in sks]
-        self.assertFalse(any(b"swa" in sk for sk in renewed), "swa renewed")
-        self.assertTrue(any(b"dsa" in sk for sk in renewed), "dsa renewed")
+        self.assertNotIn("dsa", res.extra_pool_hit_pages)
+        # KV prefix, then one call for both side pools; both renew.
+        self.assertEqual([renew for renew, _ in probes], [True, True])
+        side = probes[1][1]
+        self.assertTrue(any(b"dsa" in sk for sk in side), "dsa probed")
+        self.assertTrue(any(b"swa" in sk for sk in side), "swa probed")
+
+    def test_side_probe_is_a_refresh_not_a_per_key_exist(self):
+        # The side-pool probe must not ask for renew=False: that is the
+        # per-key kExist path. Only two native calls, both renewing.
+        st = self._plugin(self._present(dsa_missing=set(), swa_pages={9}))
+        st._has_retain = True
+        renews = []
+        probe = st._batch_exist_flat
+        st._batch_exist_flat = (
+            lambda sks, renew=True: renews.append(renew) or probe(sks))
+        self.assertEqual(
+            st.batch_exists_v2(self.PAGES, self._transfers()).kv_hit_pages, 10)
+        self.assertEqual(renews, [True, True])
 
     def test_restorable_lengths_are_reported_when_sglang_has_the_field(self):
         import dataclasses

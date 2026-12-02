@@ -765,9 +765,9 @@ class TestDeviceDirectEndToEnd(unittest.TestCase):
             f"[measure] batch_exists_v2, 256 pages x 5 side pools: "
             f"{calls:g} native exist calls, {ms:.2f} ms "
             f"(retention {st._has_retain})\n")
-        # KV probe, side-pool probe, and on a ring with retention one REFRESH
-        # of the judged side pools.
-        self.assertEqual(calls, 2 + int(st._has_retain))
+        # KV probe and one side-pool probe (a batched REFRESH on a ring with
+        # retention, which also renews).
+        self.assertEqual(calls, 2)
 
     def test_marker_io_registers_no_memory_per_batch(self):
         """Measured over RDMA: one-shot memory registrations (ibv_reg_mr)
