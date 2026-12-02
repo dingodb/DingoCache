@@ -1,31 +1,38 @@
 #include "cache/disk_cache_group.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
-#include <cstdlib>
-#include <chrono>
+#include <cerrno>
 #include <charconv>
-#include <cstring>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
-#include <cerrno>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <thread>
-
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <vector>
 
 #include "cache/disk_slab_store.h"
 #include "cache/log_store.h"
 #include "cache/store_dir_class.h"
+#include "cache/store_engine.h"
 #include "common/config_dump.h"
+#include "common/kv_types.h"
 #include "utils/log.h"
 #include "utils/parallel_for.h"
 #include "utils/thread_name.h"
@@ -426,6 +433,20 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
                               std::to_string(sync_ms));
   config_dump::RecordResolved("DFKV_SLAB_RECLAIM_MS",
                               std::to_string(reclaim_ms));
+  size_t ghost_capacity_per_disk = opt.eviction_ghost_capacity_per_disk;
+  if (ghost_capacity_per_disk == 0) {
+    if (const char* text =
+            std::getenv("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK")) {
+      uint64_t value = 0;
+      if (!ParseUnsigned(text, std::numeric_limits<size_t>::max(), &value)) {
+        fail("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK must be a size_t integer");
+        return;
+      }
+      ghost_capacity_per_disk = static_cast<size_t>(value);
+    }
+  }
+  config_dump::RecordResolved("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK",
+                              std::to_string(ghost_capacity_per_disk));
 
   const size_t n = opt.cache_dirs.size();
   const uint64_t base_capacity = opt.capacity_bytes / n;
@@ -460,6 +481,7 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
         lo.direct_writes = slab_direct;
         lo.defer_activation = true;
         LogStore::ApplyEnvironment(&lo);
+        lo.eviction_ghost_capacity = ghost_capacity_per_disk;
         opened[i].store = std::make_unique<LogStore>(lo);
       } else if (disk_engine[i] == "slab") {
         DiskSlabStore::Options so;
@@ -569,6 +591,7 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
     by_id_[canonical_dirs[i]] = i;
     ids_.push_back(dir);
     canonical_ids_.push_back(canonical_dirs[i]);
+    if (store->TracksEvictionGhost()) tracks_eviction_ghost_ = true;
     disks_.push_back(std::move(store));
     ring_.AddNode(canonical_ids_.back(), disk_weight_);
   }
@@ -1776,6 +1799,28 @@ std::vector<SlabAllocator::ClassStat> DiskCacheGroup::SlabClasses() const {
 bool DiskCacheGroup::IsCached(const BlockKey& key) const {
   StoreEngine* d = Route(key);
   return d != nullptr && d->IsCached(key);
+}
+
+StoreEngine::EvictionGhostReadWitness DiskCacheGroup::CaptureEvictionGhostRead(
+    const BlockKey& key) const {
+  if (!tracks_eviction_ghost_) return {};
+  const size_t idx = RouteIndex(key);
+  if (idx == kInvalidDisk || idx >= disks_.size()) return {};
+  StoreEngine::EvictionGhostReadWitness witness =
+      disks_[idx]->CaptureEvictionGhostRead(key);
+  witness.disk_index = idx;
+  return witness;
+}
+
+void DiskCacheGroup::RecordEvictionGhostMiss(
+    const StoreEngine::EvictionGhostReadWitness& witness) {
+  if (!tracks_eviction_ghost_ ||
+      witness.result ==
+          StoreEngine::EvictionGhostReadWitness::Result::kDisabled ||
+      witness.disk_index >= disks_.size()) {
+    return;
+  }
+  disks_[witness.disk_index]->RecordEvictionGhostMiss(witness);
 }
 
 uint64_t DiskCacheGroup::UsedBytes() const {

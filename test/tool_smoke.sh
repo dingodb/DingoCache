@@ -148,6 +148,18 @@ rc=0; "$BUILD/dfkv_server" --dir "$D" --port 0 --cap 5 \
   echo "dfkv_server out-of-range MDS registration timeout: expected exit 2, got $rc"
   exit 1
 }
+rc=0; "$BUILD/dfkv_server" --dir "$D" --port 0 --cap 5 \
+  --eviction-ghost-capacity-per-disk "" >/dev/null 2>&1 || rc=$?
+[ "$rc" = 2 ] || {
+  echo "dfkv_server empty eviction ghost capacity: expected exit 2, got $rc"
+  exit 1
+}
+rc=0; DFKV_EVICTION_GHOST_CAPACITY_PER_DISK=-1 "$BUILD/dfkv_server" \
+  --dir "$D" --port 0 --cap 5 >/dev/null 2>&1 || rc=$?
+[ "$rc" = 2 ] || {
+  echo "dfkv_server negative eviction ghost capacity env: expected exit 2, got $rc"
+  exit 1
+}
 # A port outside 0..65535 was truncated to 16 bits, a negative capacity
 # wrapped to 2^64-1.
 rc=0; "$BUILD/dfkv_server" --dir "$D" --cap 5 --port 70000 >/dev/null 2>&1 || rc=$?

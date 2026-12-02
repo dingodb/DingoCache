@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "cache/store_engine.h"
 #include "common/block_key_hash.h"
 #include "common/config_dump.h"
 #include "common/kv_types.h"
@@ -1585,10 +1586,13 @@ Status KvNodeServer::LookupForKey(const BlockKey& key,
 
 
 Status KvNodeServer::LookupForGet(const BlockKey& key) {
+  const StoreEngine::EvictionGhostReadWitness ghost_read =
+      group_.CaptureEvictionGhostRead(key);
   ValueMetadata metadata;
   const Status st = LookupForKey(key, &metadata);
   if (st == Status::kNotFound) {
     cache_miss_.fetch_add(1, std::memory_order_relaxed);
+    group_.RecordEvictionGhostMiss(ghost_read);
     if (ram_) ram_->NoteMiss();
   }
   return st;
@@ -1664,6 +1668,8 @@ Status KvNodeServer::ProcessRequestForKey(
     case WireOp::kRange: {
       bool samp = lat_sampler_.ShouldSample();
       double t0 = samp ? NowSec() : 0.0;
+      const StoreEngine::EvictionGhostReadWitness ghost_read =
+          group_.CaptureEvictionGhostRead(key);
       bool ram_served = false;
       if (ram_) {  // RAM hot tier: serve straight from the arena (copy out), no disk
         RamTier::Hit h;
@@ -1739,6 +1745,7 @@ Status KvNodeServer::ProcessRequestForKey(
           bytes_read_.fetch_add(out_data->size(), std::memory_order_relaxed);
         } else if (st == Status::kNotFound) {
           cache_miss_.fetch_add(1, std::memory_order_relaxed);
+          group_.RecordEvictionGhostMiss(ghost_read);
         } else if (st == Status::kIOError) {
           get_io_err_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -2096,6 +2103,8 @@ Status KvNodeServer::RangeIntoForKey(const BlockKey& key, uint64_t offset,
                                      size_t* value_len) {
   bool samp = lat_sampler_.ShouldSample();
   double t0 = samp ? NowSec() : 0.0;
+  const StoreEngine::EvictionGhostReadWitness ghost_read =
+      group_.CaptureEvictionGhostRead(key);
   if (ram_) {
     RamTier::Hit h;
     if (ram_->GetPrep(key, offset, length, &h)) {  // RAM hit: copy out, no disk
@@ -2128,6 +2137,7 @@ Status KvNodeServer::RangeIntoForKey(const BlockKey& key, uint64_t offset,
     bytes_read_.fetch_add(*out_len, std::memory_order_relaxed);
   } else if (st == Status::kNotFound) {
     cache_miss_.fetch_add(1, std::memory_order_relaxed);
+    group_.RecordEvictionGhostMiss(ghost_read);
   } else if (st == Status::kIOError) {
     get_io_err_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -2230,6 +2240,8 @@ Status KvNodeServer::RangeDirectForKey(
     size_t io_cap, const char** out_data, size_t* out_len, size_t* value_len) {
   bool samp = lat_sampler_.ShouldSample();
   double t0 = samp ? NowSec() : 0.0;
+  const StoreEngine::EvictionGhostReadWitness ghost_read =
+      group_.CaptureEvictionGhostRead(key);
   if (ram_) {
     RamTier::Hit h;
     if (ram_->GetPrep(key, offset, length, &h)) {
@@ -2295,6 +2307,7 @@ Status KvNodeServer::RangeDirectForKey(
       ram_->PutDurable(key, *out_data, *out_len, generation);
   } else if (st == Status::kNotFound) {
     cache_miss_.fetch_add(1, std::memory_order_relaxed);
+    group_.RecordEvictionGhostMiss(ghost_read);
   } else if (st == Status::kIOError) {
     get_io_err_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -2305,6 +2318,8 @@ PreparedRead KvNodeServer::PrepareReadForKey(
     const BlockKey& key, uint64_t offset, uint64_t length, char* staging,
     size_t staging_cap) {
   if (staging == nullptr) return PreparedRead::Result(Status::kInvalid);
+  const StoreEngine::EvictionGhostReadWitness ghost_read =
+      group_.CaptureEvictionGhostRead(key);
 
   // RAM preparation is part of the same owner as disk preparation. Arena hits
   // keep their send pin until SEND completion; dedicated allocations copy into
@@ -2372,6 +2387,7 @@ PreparedRead KvNodeServer::PrepareReadForKey(
       group_.RangeDirectPrep(key, offset, length, staging_cap, &lease);
   if (st == Status::kNotFound) {
     cache_miss_.fetch_add(1, std::memory_order_relaxed);
+    group_.RecordEvictionGhostMiss(ghost_read);
   } else if (st == Status::kIOError) {
     get_io_err_.fetch_add(1, std::memory_order_relaxed);
   }

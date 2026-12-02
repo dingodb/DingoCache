@@ -172,6 +172,10 @@ dfkvctl stat <ip:port>                        # 单节点原始 /metrics 文本�
 | `dfkv_lse_cache_full_total` / `dfkv_lse_read_crc_failures_total` | counter | 仅 `log` 引擎盘：回答 `kCacheFull` 的 PUT / 载荷校验失败的读与搬迁读 |
 | `dfkv_lse_journal_compactions_total` / `dfkv_lse_journal_integrity_resets_total` / `dfkv_lse_journal_bytes` | counter / counter / gauge | 仅 `log` 引擎盘：元数据日志压缩次数 / 因日志损坏清空存储的次数 / 日志大小 |
 | `dfkv_lse_recovery_segments_walked` / `dfkv_lse_recovery_records_rejected` | gauge | 仅 `log` 引擎盘：上次打开时逐块扫描的段 / 因头或载荷校验失败丢弃的记录 |
+| `dfkv_lse_eviction_ghost_capacity` / `dfkv_lse_eviction_ghost_retained` / `dfkv_lse_eviction_ghost_capacity_limited` | gauge | 仅 `log` 引擎盘：每盘淘汰历史 Ghost 容量（`DFKV_EVICTION_GHOST_CAPACITY_PER_DISK` / `--eviction-ghost-capacity-per-disk`，默认 0 关闭）/ 当前保留的唯一被淘汰 Key 数 / 是否因达容量上限挤出过旧记录（粘性 0/1） |
+| `dfkv_lse_eviction_ghost_recorded_total` / `dfkv_lse_eviction_ghost_dropped_total` | counter | 仅 `log` 引擎盘：写入 Ghost 的成功容量淘汰事件数（含重复 Key 刷新）/ 因时钟回退或内存分配失败丢弃的淘汰证据数 |
+| `dfkv_lse_eviction_ghost_read_misses_total` / `dfkv_lse_eviction_ghost_read_lookup_unavailable_total` / `dfkv_lse_eviction_ghost_read_history_matches_total` / `dfkv_lse_eviction_ghost_read_entry_snapshot_age_seconds_total` | counter | 仅 `log` 引擎盘（启用 Ghost 时）：最终返回 `kNotFound` 的读请求总数 / 读前快照不可用数 / 读前快照命中淘汰历史 Ghost 的 Miss 数（淘汰后重访关联观测，不等同于因果损失证明）/ 命中项读前快照距淘汰结算的单调秒龄累加值 |
+| `dfkv_lse_eviction_ghost_window_available` / `dfkv_lse_eviction_ghost_window_after_sec` / `dfkv_lse_eviction_ghost_window_through_sec` / `dfkv_lse_eviction_ghost_oldest_settled_at_sec` / `dfkv_lse_eviction_ghost_newest_settled_at_sec` | gauge | 仅 `log` 引擎盘：是否存在无缺口的已结算淘汰集合观测窗口 `(window_after_sec, window_through_sec]`（不可用时仅上报 `window_available=0` 并省略窗口边界；空 Ghost 时省略 `oldest/newest_settled_at_sec`） |
 | `dfkv_tenant_default_quota_bytes` | gauge | 本节点未显式列出 tenant 的 quota；0=无限 |
 | `dfkv_tenant_quota_rejections_total` | counter | 本节点所有 tenant 的 `kQuotaExceeded` item 总数 |
 | `dfkv_tenant_quota_limit_bytes{tenant_hash}` | gauge | 配置文件中该 16 位小写 hex tenant hash 的 per-node limit；0=无限 |

@@ -5,32 +5,35 @@
  * Prints "PORT <port>" on stdout once listening, then runs until SIGTERM/SIGINT. */
 #include <unistd.h>
 
-#include <csignal>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <string>
-
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
-#include <algorithm>
+#include <limits>
 #include <memory>
+#include <string>
+#include <system_error>
 #include <vector>
 
-#include "utils/env_parse.h"
-#include "utils/args.h"
 #include "cache/disk_slab_store.h"
 #include "cache/kv_node_server.h"
 #include "cache/node_member_report.h"
-#include "utils/wire_limits.h"
-#include "utils/log.h"
 #include "common/config_dump.h"
+#include "common/version.h"
 #include "mds/mds_registrar.h"
 #include "mds/mds_server.h"
+#include "utils/args.h"
+#include "utils/env_parse.h"
+#include "utils/log.h"
 #include "utils/metrics_http.h"
-#include "common/version.h"
+#include "utils/wire_limits.h"
 #ifdef DFKV_WITH_RDMA
 #include "cache/store_engine.h"
 #include "cache/rdma_server.h"
@@ -193,24 +196,58 @@ int main(int argc, char** argv) {
       "METRICS.md for the current server matrix. A flag overrides a pre-set env.\n"
       "--rdma-dev is passed directly to the RDMA server (param wins over env).\n",
       dfkv::Version());
+    if (std::fprintf(
+            out,
+            "  --eviction-ghost-capacity-per-disk <n>  per-disk LogStore "
+            "eviction ghost entries (default 0 = off; env "
+            "DFKV_EVICTION_GHOST_CAPACITY_PER_DISK)\n") < 0 ||
+        std::fflush(out) != 0) {
+      return 1;
+    }
     return help ? 0 : 1;
   }
   dfkv::Args args(argc, argv,
-                  {"--dir", "--port", "--cap", "--rdma-port", "--rdma-dev",
-                   "--mds", "--group",
-                   "--id", "--advertise", "--weight",
-                   "--metrics-port", "--metrics-bind", "--store-engine",
-                   "--slab-write", "--ram-tier", "--ram-tier-bytes", "--ram-write-mode",
-                   "--slab-granularity", "--put-inflight-limit",
-                   "--tcp-max-conns", "--tcp-io-timeout-s",
-                   "--rdma-depth", "--rdma-numa", "--rdma-idle-ms",
-                   "--rdma-op-timeout-ms", "--server-uring",
-                   "--server-uring-depth", "--ram-flush-threads",
-                   "--ram-tier-numa", "--ram-tier-shards", "--slab-table-sync-ms",
-                   "--slab-reclaim-ms", "--ram-reclaim-ms", "--log",
-                   "--mds-registration-timeout-ms", "--max-msg",
-                   "--rdma-recv-segment-size", "--rdma-recv-chunk-bytes",
-                   "--disk-hash-weight", "--read-coalesce"});
+                  {"--dir",
+                   "--port",
+                   "--cap",
+                   "--rdma-port",
+                   "--rdma-dev",
+                   "--mds",
+                   "--group",
+                   "--id",
+                   "--advertise",
+                   "--weight",
+                   "--metrics-port",
+                   "--metrics-bind",
+                   "--store-engine",
+                   "--slab-write",
+                   "--ram-tier",
+                   "--ram-tier-bytes",
+                   "--ram-write-mode",
+                   "--slab-granularity",
+                   "--put-inflight-limit",
+                   "--tcp-max-conns",
+                   "--tcp-io-timeout-s",
+                   "--rdma-depth",
+                   "--rdma-numa",
+                   "--rdma-idle-ms",
+                   "--rdma-op-timeout-ms",
+                   "--server-uring",
+                   "--server-uring-depth",
+                   "--ram-flush-threads",
+                   "--ram-tier-numa",
+                   "--ram-tier-shards",
+                   "--slab-table-sync-ms",
+                   "--slab-reclaim-ms",
+                   "--ram-reclaim-ms",
+                   "--log",
+                   "--mds-registration-timeout-ms",
+                   "--max-msg",
+                   "--rdma-recv-segment-size",
+                   "--rdma-recv-chunk-bytes",
+                   "--disk-hash-weight",
+                   "--read-coalesce",
+                   "--eviction-ghost-capacity-per-disk"});
   std::string dir = args.Get("--dir", "/tmp/dfkv_node");
   std::string rdma_dev = args.Get("--rdma-dev", "");
   std::string mds = args.Get("--mds", "");
@@ -392,6 +429,45 @@ int main(int argc, char** argv) {
                  args.error().c_str());
     return 2;
   }
+  uint64_t ghost_capacity = 0;
+  dfkv::config_dump::Source ghost_source = dfkv::config_dump::Source::kDefault;
+  auto parse_ghost_capacity = [](const char* param, const std::string& text,
+                                 uint64_t* out) {
+    if (text.empty()) {
+      DFKV_LOG_ERROR(std::string(param) + " must be a size_t integer, got ''");
+      return false;
+    }
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto parsed = std::from_chars(begin, end, *out);
+    if (parsed.ec != std::errc{} || parsed.ptr != end ||
+        *out > std::numeric_limits<size_t>::max()) {
+      DFKV_LOG_ERROR(std::string(param) + " must be a size_t integer, got '" +
+                     text + "'");
+      return false;
+    }
+    return true;
+  };
+  if (args.Has("--eviction-ghost-capacity-per-disk")) {
+    const std::string text = args.Get("--eviction-ghost-capacity-per-disk", "");
+    if (!parse_ghost_capacity("--eviction-ghost-capacity-per-disk", text,
+                              &ghost_capacity)) {
+      return 2;
+    }
+    if (::setenv("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK",
+                 std::to_string(ghost_capacity).c_str(), 1) != 0) {
+      DFKV_LOG_ERROR("cannot set DFKV_EVICTION_GHOST_CAPACITY_PER_DISK");
+      return 1;
+    }
+    ghost_source = dfkv::config_dump::Source::kFlag;
+  } else if (const char* env_text =
+                 std::getenv("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK")) {
+    if (!parse_ghost_capacity("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK",
+                              std::string(env_text), &ghost_capacity)) {
+      return 2;
+    }
+    ghost_source = dfkv::config_dump::Source::kEnv;
+  }
   // A mistyped --advertise (no ':') used to wrap rfind(':')+1 into a garbage
   // port; reject it up front rather than register an unreachable address.
   if (!advertise.empty() && !dfkv::IsValidHostPort(advertise)) {
@@ -440,6 +516,8 @@ int main(int argc, char** argv) {
     cd::Record("DFKV_MDS_REGISTRATION_TIMEOUT_MS",
                std::to_string(mds_registration_timeout_ms),
                mds_registration_timeout_source);
+    cd::Record("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK",
+               std::to_string(ghost_capacity), ghost_source);
   }
   std::signal(SIGINT, OnSig);
   std::signal(SIGTERM, OnSig);

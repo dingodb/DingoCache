@@ -14,12 +14,13 @@
 #ifndef DFKV_LOG_STORE_H_
 #define DFKV_LOG_STORE_H_
 
+#include <sys/uio.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
-#include <sys/uio.h>
 #include <functional>
 #include <map>
 #include <memory>
@@ -30,6 +31,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "cache/disk_eviction_ghost.h"
 #include "cache/lse_format.h"
 #include "cache/lse_io.h"
 #include "cache/store_engine.h"
@@ -100,6 +102,8 @@ class LogStore : public StoreEngine {
     uint32_t retain_max_ttl_s = 3600;
     uint32_t retain_max_pct = 60;  // of the usable capacity, as footprint
     uint32_t retain_persist_min_delta_s = 60;
+    // Bounded per-disk eviction ghost history (0 = disabled).
+    size_t eviction_ghost_capacity = 0;
   };
   // Reads the DFKV_LSE_* and DFKV_RETAIN_* settings into `o` (a malformed
   // value keeps the default, with a warning, as every setting does).
@@ -166,6 +170,22 @@ class LogStore : public StoreEngine {
   }
   RetentionStats GetRetentionStats() const override;
   void EngineMetrics(std::vector<EngineMetric>* out) const override;
+  bool TracksEvictionGhost() const override;
+  EvictionGhostReadWitness CaptureEvictionGhostRead(
+      const BlockKey& key) const override;
+  void RecordEvictionGhostMiss(
+      const EvictionGhostReadWitness& witness) override;
+
+  struct EvictionGhostObservation {
+    DiskEvictionGhost::Snapshot history;
+    uint64_t recorded = 0;
+    uint64_t dropped = 0;
+    uint64_t read_misses = 0;
+    uint64_t read_lookup_unavailable = 0;
+    uint64_t read_history_matches = 0;
+    uint64_t read_entry_snapshot_age_sec = 0;
+  };
+  EvictionGhostObservation ObserveEvictionGhost() const;
   // Releases protections whose 10 s expiry bucket has fully passed (as
   // slab); the cleaner thread calls it about once a second. Returns how many.
   size_t ExpireRetention(uint32_t now_s, size_t max_entries = SIZE_MAX);
@@ -356,6 +376,8 @@ class LogStore : public StoreEngine {
     if (opt_.crash_hook) opt_.crash_hook(point);
   }
   uint32_t Now() const;
+  uint64_t GhostNowSec() const;
+  void RecordEvictionGhostLocked(const BlockKey& key);
 
   // ---- write path ----
   // A PUT between its reservation and its commit.
@@ -411,7 +433,8 @@ class LogStore : public StoreEngine {
   bool RelocateOne(Lock& lk, const BlockKey& key, const Entry& e);
   bool SyncCopiesLocked(Lock& lk, uint32_t victim);
   bool InlineReclaimLocked(Lock& lk, uint32_t* out);
-  void EvictLocked(const BlockKey& key, bool protected_eviction);
+  void EvictLocked(const BlockKey& key, bool protected_eviction,
+                   bool corrupt_drop = false);
   void FinishReclaimLocked(uint32_t victim, uint64_t old_incarnation);
   bool RelocationBudgetLocked(uint64_t bytes) const;
   void RemoveFromFifoLocked(uint32_t segment);
@@ -518,6 +541,13 @@ class LogStore : public StoreEngine {
   bool needs_reset_ = false;
   RecoveryStats recovery_;
   Stats stats_;
+  std::unique_ptr<DiskEvictionGhost> eviction_ghost_;
+  uint64_t ghost_recorded_ = 0;
+  uint64_t ghost_dropped_ = 0;
+  uint64_t ghost_read_misses_ = 0;
+  uint64_t ghost_read_lookup_unavailable_ = 0;
+  uint64_t ghost_read_history_matches_ = 0;
+  uint64_t ghost_read_entry_snapshot_age_sec_ = 0;
 
   std::unique_ptr<Journal> journal_;
   bool stop_threads_ = false;

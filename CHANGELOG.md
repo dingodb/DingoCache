@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add bounded per-disk eviction ghost history (`DiskEvictionGhost`) for
+  `LogStore` (`--eviction-ghost-capacity-per-disk` /
+  `DFKV_EVICTION_GHOST_CAPACITY_PER_DISK`, default `0` = off) and correlate
+  pre-read snapshots with final `kNotFound` GET misses via per-disk
+  `dfkv_lse_eviction_ghost_*` Prometheus metrics.
 - Serialize same-key foreground `PUT` and `kRemove` across RAM and backing disk
   via `LockPutKey` even when `write_memory_` is disabled, preventing a `PUT`
   admitted during a cross-tier `kRemove` from surviving in RAM after its disk
