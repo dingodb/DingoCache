@@ -53,7 +53,10 @@ enum class WireOp : uint8_t {
   // Node (DFKV_REMOVE_MEMORY_MS, and DFKV_WRITE_MEMORY_ENTRIES for the
   // write ages): the same question answered with ages, plus the age of each
   // key's latest PUT (CLI-35). See kRemovedWithinAges below.
-  kRemovedWithinAges = 26
+  kRemovedWithinAges = 26,
+  // Node: existence of many keys in one request, no retention side effect.
+  // See kExistBatch below.
+  kExistBatch = 27
 };
 
 constexpr uint8_t kNativeProtoTcp = 6;
@@ -207,6 +210,32 @@ inline std::string EncodeRemovedWithinPayload(uint32_t age_ms,
 constexpr uint32_t kRemovedAgeNone = 0xFFFFFFFFu;
 constexpr uint32_t kRemovedAgeUnknown = 0xFFFFFFFEu;
 constexpr size_t kRemovedWithinAgesKeyBytes = 8;
+
+// ---- kExistBatch (op 27) ----
+// A control op on the TCP lane and the RDMA control lane: kExist for many
+// keys of one tenant, answered as one message. It only looks keys up (no
+// retention refresh). The prefix key carries only the tenant hash (digests 0)
+// and `length` = key count. A node without the op answers kInvalid, like any
+// unknown op, and keeps the connection.
+//   payload : u32 count | u32 reserved (0) | count x {u64 digest_hi, u64 digest_lo}
+//   reply   : count x u8 Status (kOk present, kNotFound absent, else the
+//             lookup's error for that key)
+constexpr size_t kExistBatchHeaderBytes = 8;
+constexpr size_t kExistBatchKeyBytes = 16;
+// Fits one RDMA control frame (32 KiB).
+constexpr size_t kExistBatchMaxKeys = 1024;
+
+inline std::string EncodeExistBatchPayload(const BlockKey* keys,
+                                           size_t count) {
+  std::string p(kExistBatchHeaderBytes + count * kExistBatchKeyBytes, '\0');
+  net::PutU32(&p[0], static_cast<uint32_t>(count));
+  for (size_t i = 0; i < count; ++i) {
+    char* k = &p[kExistBatchHeaderBytes + i * kExistBatchKeyBytes];
+    net::PutU64(k, keys[i].digest_hi);
+    net::PutU64(k + 8, keys[i].digest_lo);
+  }
+  return p;
+}
 
 // ---- kRetain (op 19) ----
 // A control op on the TCP lane and the RDMA control lane; the data path is

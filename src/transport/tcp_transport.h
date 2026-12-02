@@ -42,6 +42,9 @@ class TcpTransport : public Transport {
   Status Remove(const std::string& node, const BlockKey& key) override;
   Status Retain(const std::string& node, uint64_t tenant_hash, uint64_t count,
                 const std::string& payload, std::string* out) override;
+  Status ExistBatch(const std::string& node, uint64_t tenant_hash,
+                    uint64_t count, const std::string& payload,
+                    std::string* out) override;
   Status RemovedWithin(const std::string& node, uint64_t tenant_hash,
                        uint64_t count, const std::string& payload,
                        std::string* out) override;

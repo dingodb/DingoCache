@@ -2227,6 +2227,38 @@ TEST(RdmaLoopback, RemovedWithinOfANodeWithoutTheMemoryIsUnknown) {
             std::string::npos);
 }
 
+// kExistBatch (op 27) over the RDMA control lane: BatchExist sends one
+// request per kExistBatchMaxKeys keys of a node's shard, not one per key.
+TEST(RdmaLoopback, BatchExistIsBatchedOverRdma) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device (load rdma_rxe for Soft-RoCE)";
+  RdmaNode node("exist-batch");
+  RdmaTransport rt(kMaxMsg);
+  KVClient c({{"n", node.addr}}, SelfHdr(), &rt);
+  const std::string v(64, 'v');
+  std::vector<std::string> keys;
+  for (int i = 0; i < 1500; ++i) {
+    keys.push_back("eb-" + std::to_string(i));
+    if (i % 4 == 0) {
+      ASSERT_TRUE(c.Put(keys.back(), v.data(), v.size())) << i;
+    }
+  }
+  const std::vector<bool> hit = c.BatchExist(keys);
+  ASSERT_EQ(hit.size(), keys.size());
+  for (size_t i = 0; i < keys.size(); ++i) EXPECT_EQ(hit[i], i % 4 == 0) << i;
+  const std::string m = node.srv->MetricsText();
+  const auto counter = [&](const std::string& series) {
+    const size_t at = m.find("\n" + series + " ");
+    return at == std::string::npos
+               ? uint64_t{0}
+               : std::stoull(m.substr(at + series.size() + 2));
+  };
+  const uint64_t requests = counter("dfkv_exist_batch_requests_total");
+  EXPECT_GE(requests, 2u);
+  EXPECT_LE(requests, 16u) << "one request per shard and 1024 keys";
+  EXPECT_EQ(counter("dfkv_exist_hit_total"), 375u);
+  EXPECT_EQ(counter("dfkv_exist_miss_total"), 1125u);
+}
+
 TEST(RdmaLoopback, ExistManyWindowedMixedHitMiss) {
   if (!HaveRdma()) GTEST_SKIP() << "no RDMA device (load rdma_rxe for Soft-RoCE)";
   RdmaNode node("exm");

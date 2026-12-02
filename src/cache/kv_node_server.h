@@ -335,6 +335,10 @@ class KvNodeServer {
   // kRetain: per-key outcomes by mode (0 SET, 1 REFRESH) and RetainCode.
   std::atomic<size_t> retain_keys_[2][8] = {};
   std::atomic<size_t> retain_requests_{0};
+  std::atomic<size_t> exist_batch_requests_{0};  // kExistBatch answered
+  Status ProcessExistBatch(const BlockKey& prefix_key, uint64_t count,
+                           const char* payload, uint64_t payload_len,
+                           std::string* out_data);
   Status ProcessRemovedWithin(const BlockKey& prefix_key, uint64_t count,
                               const char* payload, uint64_t payload_len,
                               std::string* out_data);

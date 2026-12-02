@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- New wire op `kExistBatch` (op 27): existence of up to 1024 keys of one
+  tenant in one request, lookups only (no retention refresh), on the TCP
+  lane and the RDMA control lane. `BatchExist` sends one request per node
+  and 1024 keys (per shard connection on RDMA) instead of one per key, and so
+  does a REFRESH on a node without retention. A node older than 2.46 answers
+  kInvalid: its keys are probed key by key as before and it is asked again
+  after 60 s, without being marked bad. Server metric
+  `dfkv_exist_batch_requests_total`. On 0099, 6072 keys on one node: TCP
+  450 ms to 17 ms, RDMA 49 ms to 12 ms.
+- HiCache `batch_exists_v2`: one lookup of the KV and every side pool's keys
+  (one round trip per node), then one REFRESH of the keys found, over the KV
+  of every queried page and the judged pools within the KV prefix. The
+  renewal is again exactly that of 2.45.3: pools without a verdict are not
+  renewed, and a full miss renews nothing (no second round trip).
+
 ## 2.45.5 — 2026-12-03
 
 - HiCache `batch_exists_v2` probes every side pool with one batched REFRESH

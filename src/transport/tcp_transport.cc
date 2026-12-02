@@ -433,6 +433,15 @@ Status TcpTransport::Retain(const std::string& node, uint64_t tenant_hash,
                    count + kRetainTrailerBytes);
 }
 
+Status TcpTransport::ExistBatch(const std::string& node, uint64_t tenant_hash,
+                                uint64_t count, const std::string& payload,
+                                std::string* out) {
+  if (out == nullptr || count == 0 || count > kExistBatchMaxKeys)
+    return Status::kInvalid;
+  return RoundTrip(node, WireOp::kExistBatch, BlockKey{0, 0, tenant_hash}, 0,
+                   count, payload.data(), payload.size(), out, count);
+}
+
 Status TcpTransport::RemovedWithin(const std::string& node,
                                    uint64_t tenant_hash, uint64_t count,
                                    const std::string& payload,

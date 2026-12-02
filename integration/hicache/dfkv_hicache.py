@@ -3248,22 +3248,37 @@ class DfkvHiCache(HiCacheStorage):
             refresh=refresh, result=result)
 
     def batch_exists(self, keys, extra_info=None) -> int:
+        return self._kv_prefix(keys)
+
+    def _kv_probe_keys(self, keys) -> List[bytes]:
+        # Device-direct writes use explicit binary SG coordinates: every
+        # known SG group of a page is probed, the same keys as the presence
+        # anchor in batch_get_v1 and retention. The bare object key cannot
+        # match a chunked store; a different negotiated width is a cold miss
+        # rather than a corrupt read.
+        return [sk for k in keys for sk in self._stored_keys("kv", k)]
+
+    def _kv_prefix(self, keys, probed=None, t0=None, trace_mark=None) -> int:
+        """The longest contiguous prefix of pages whose every sub-object
+        exists. Probed here with a REFRESH (one round trip that also renews
+        every hit), unless ``probed`` = (keys, results) of a probe the caller
+        made: batch_exists_v2's, which does not renew; it renews afterwards."""
         total = len(keys)
         trace = self._replay_trace
-        trace_mark = trace.mark() if trace is not None else None
-        t0 = time.perf_counter()
+        if trace is not None and trace_mark is None:
+            trace_mark = trace.mark()
+        if t0 is None:
+            t0 = time.perf_counter()
         with _tracing.span("batch_exists", total) as _sp, \
                 access_log("batch_exists", lambda: f"{self._alog_tag} {total} keys") as r:
-            # longest contiguous prefix of pages whose every sub-object exists.
-            # Device-direct writes use explicit binary SG coordinates: every
-            # known SG group of a page is probed, the same keys as the
-            # presence anchor in batch_get_v1 and retention. The bare object
-            # key cannot match a chunked store; a different negotiated width
-            # is a cold miss rather than a corrupt read.
             trace_device = self._device_direct_active() if trace is not None else False
-            sks = [sk for k in keys for sk in self._stored_keys("kv", k)]
+            if probed is None:
+                sks = self._kv_probe_keys(keys)
+                flat_found = self._batch_exist_flat(sks)
+            else:
+                sks, flat_found = probed
+            renewed = probed is None and self._has_retain
             per_page = len(sks) // total if total else 0
-            flat_found = self._batch_exist_flat(sks)
             page_ok = self._fold(flat_found, total, per_page)
             n = 0
             for ok in page_ok:
@@ -3287,9 +3302,11 @@ class DfkvHiCache(HiCacheStorage):
                     self._record_prefix_trace(
                         trace, trace_mark, "batch_exists", keys, native_pages,
                         flat_found,
-                        "retain_refresh" if self._has_retain else "exist",
+                        "retain_refresh" if renewed else "exist",
                         refresh={"mode": "refresh", "ttl_s": 0,
-                                 "attempted": bool(sks),
+                                 # batch_exists_v2 renews the keys it found.
+                                 "attempted": bool(sks) if probed is None
+                                 else any(flat_found),
                                  "native_item_results":
                                      "not_available_at_connector_boundary"}
                         if self._has_retain else None,
@@ -3881,23 +3898,17 @@ class DfkvHiCache(HiCacheStorage):
                         lambda: f"{self._alog_tag} {total} keys, "
                                 f"{_fmt_pools(pool_transfers)}") as r:
             from sglang.srt.mem_cache.hicache_storage import PoolTransferResult, PoolHitPolicy
-            # primary KV prefix
-            kv_pages = self.batch_exists(keys)
-            hit = {"kv": kv_pages} if kv_pages else {}
-            # Prefix lengths every pool can serve. An ALL_PAGES pool serves a
-            # prefix when all its pages are present; a TRAILING_PAGES pool
-            # (SWA window, Mamba state) when the window ending at the prefix
-            # is. Each pool's own boundary taken separately and their minimum
-            # is not enough: the minimum can be a length at which a trailing
-            # window is incomplete, so the load of that length would miss.
-            restorable = set(range(1, kv_pages + 1))
-            # One existence round trip for every side pool, not one per pool:
-            # the keys are all known once the KV prefix is.
+            # One probe for the KV keys and every side pool's keys of every
+            # queried page: one round trip per node, lookups only (a batched
+            # kExistBatch per node; key by key on a node older than 2.46).
+            # The side pools are asked about every page, since the KV prefix
+            # that bounds them is not known yet; only the pages within it are
+            # used.
+            t0 = time.perf_counter()
+            kv_sks = self._kv_probe_keys(keys)
+            sks = list(kv_sks)
             probes = []
-            sks = []
-            trace_native = [] if trace is not None else None
-            trace_boundaries = {} if trace is not None else None
-            for tr in (pool_transfers or []) if kv_pages else ():
+            for tr in pool_transfers or []:
                 name = str(tr.name)
                 sub = self._pool_sub(name)
                 # Device-direct sidecars store explicit scatter-group keys, so
@@ -3906,31 +3917,28 @@ class DfkvHiCache(HiCacheStorage):
                 dev_side = name in getattr(self, "_sidecar_device_pools", {})
                 start = len(sks)
                 sks.extend(self._sg_group_key(sk, 0) if dev_side else sk
-                           for k in keys[:kv_pages]
+                           for k in keys
                            for sk in self._pool_keys(name, k, dev_side))
-                probes.append((tr, name, sub, start, len(sks)))
-                if trace is not None:
-                    try:
-                        components = self._pool_components(name)
-                        trace_native.append((start, len(sks),
-                            self._trace_native_pages(
-                                keys[:kv_pages], sks[start:], sub, components, 1,
-                                dev_side)))
-                    except Exception:
-                        trace.observation_failed()
-            # One batched REFRESH for every side pool: the existence answer
-            # and the renewal in a single round trip per node. A probe that
-            # does not renew is a per-key kExist on the wire (one message per
-            # key, a credit-bounded window per connection) and cost 25-30x the
-            # batched REFRESH. Pools after the one that leaves no usable
-            # prefix get no verdict (as in SGLang's reference) yet are renewed
-            # too, over the KV-present pages only, until the wire has a
-            # batched probe that does not renew.
-            found = self._batch_exist_flat(sks) if sks else []
+                probes.append((tr, name, sub, dev_side, start))
+            found = self._batch_exist_flat(sks, renew=False) if sks else []
+            kv_pages = self._kv_prefix(
+                keys, (kv_sks, found[:len(kv_sks)]), t0, trace_mark)
+            hit = {"kv": kv_pages} if kv_pages else {}
+            # Prefix lengths every pool can serve. An ALL_PAGES pool serves a
+            # prefix when all its pages are present; a TRAILING_PAGES pool
+            # (SWA window, Mamba state) when the window ending at the prefix
+            # is. Each pool's own boundary taken separately and their minimum
+            # is not enough: the minimum can be a length at which a trailing
+            # window is incomplete, so the load of that length would miss.
+            restorable = set(range(1, kv_pages + 1))
             judged = []
-            for tr, name, sub, start, end in probes:
+            trace_boundaries = {} if trace is not None else None
+            for tr, name, sub, _dev_side, start in probes:
+                # Pools after the one that leaves no usable prefix get no
+                # verdict, as in SGLang's reference.
                 if not restorable:
                     break
+                end = start + kv_pages * sub
                 judged.append((start, end))
                 present = self._fold(found[start:end], kv_pages, sub)
                 if tr.hit_policy == PoolHitPolicy.TRAILING_PAGES:
@@ -3953,8 +3961,18 @@ class DfkvHiCache(HiCacheStorage):
                 if boundary:
                     hit[name] = boundary
                 if trace is not None:
-                    trace_boundaries[(start, end)] = boundary
+                    trace_boundaries[start] = boundary
                 restorable &= serves
+            # Renew what the answer rests on, in one batched REFRESH: the KV
+            # of every queried page, as batch_exists does, and each judged
+            # pool over the KV prefix; not the pools without a verdict. Only
+            # the keys found: a REFRESH of an absent one does nothing.
+            if self._has_retain:
+                spans = [(0, len(kv_sks))] + judged
+                renew = [sks[i] for start, end in spans
+                         for i in range(start, end) if found[i]]
+                if renew:
+                    self._batch_exist_flat(renew)
             final = max(restorable, default=0)
             result = _pool_transfer_result(
                 PoolTransferResult, final, hit, sorted(restorable))
@@ -3969,16 +3987,21 @@ class DfkvHiCache(HiCacheStorage):
                                            hit_pages=result.kv_hit_pages)
             if trace is not None:
                 try:
-                    for start, end, native_pages in trace_native:
-                        tr, name, _sub, _start, _end = next(
-                            probe for probe in probes
-                            if probe[3] == start and probe[4] == end)
+                    judged_starts = {start for start, _end in judged}
+                    for tr, name, sub, dev_side, start in (
+                            probes if kv_pages else ()):
+                        end = start + kv_pages * sub
+                        renewed = self._has_retain and start in judged_starts
+                        native_pages = self._trace_native_pages(
+                            keys[:kv_pages], sks[start:end], sub,
+                            self._pool_components(name), 1, dev_side)
                         self._record_prefix_trace(
                             trace, trace_mark, "batch_exists_v2_pool",
                             keys[:kv_pages], native_pages, found[start:end],
-                            "retain_refresh" if self._has_retain else "exist",
+                            "exist",
                             refresh={"mode": "refresh", "ttl_s": 0,
-                                     "attempted": end > start,
+                                     "attempted": renewed and any(
+                                         found[start:end]),
                                      "native_item_results":
                                          "not_available_at_connector_boundary"}
                             if self._has_retain else None,
@@ -3986,9 +4009,9 @@ class DfkvHiCache(HiCacheStorage):
                                 "pool": name,
                                 "hit_policy": getattr(tr.hit_policy, "name",
                                                       str(tr.hit_policy)),
-                                "judged": (start, end) in judged,
+                                "judged": start in judged_starts,
                                 "pool_prefix_boundary": trace_boundaries.get(
-                                    (start, end)),
+                                    start),
                                 "final_usable_prefix": final,
                             })
                 except Exception:

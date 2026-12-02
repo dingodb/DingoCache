@@ -486,6 +486,13 @@ class KVClient {
   std::vector<bool> BatchExistDirectRouted(
       const std::vector<std::string>& keys, std::vector<Status>* statuses,
       const KvRouteKeys* route_keys = nullptr);
+  // Existence of `keys` (one tenant) on `node` with kExistBatch, one request
+  // per kExistBatchMaxKeys keys; `exists` and the returned statuses are per
+  // key, as from Transport::ExistMany. Empty when the node lacks the op: it is
+  // then not asked again for a while and the caller probes key by key.
+  std::vector<Status> ExistBatchOnNode(const std::string& node,
+                                       const std::vector<BlockKey>& keys,
+                                       std::vector<char>* exists);
   // The RDMA (pipelined) BatchRemove body for the nodes Route() names.
   std::vector<char> BatchRemoveRouted(
       const std::vector<std::string>& keys,
@@ -530,6 +537,8 @@ class KVClient {
   std::mutex no_memory_mu_;
   std::map<std::string, uint64_t> no_memory_until_;  // node -> NowMs() bound
   std::map<std::string, uint64_t> no_ages_until_;    // nodes without op 26
+  std::mutex no_exist_batch_mu_;
+  std::map<std::string, uint64_t> no_exist_batch_until_;  // without op 27
   mutable std::mutex retain_mu_;
   std::map<std::string, RetainNodeState> retain_nodes_;
   // A key the node answered as protected: when, by which node (a hash of its
