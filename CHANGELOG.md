@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.45.5 — 2026-12-03
+
 - HiCache `batch_exists_v2` probes every side pool with one batched REFRESH
   instead of a per-key existence probe plus a REFRESH of the judged pools:
   two round trips instead of three, and no per-key `kExist` messages (25-30x
