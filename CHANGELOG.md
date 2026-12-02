@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Serialize same-key foreground `PUT` and `kRemove` across RAM and backing disk
+  via `LockPutKey` even when `write_memory_` is disabled, preventing a `PUT`
+  admitted during a cross-tier `kRemove` from surviving in RAM after its disk
+  record is deleted.
 - Retire stale promoted RAM durable copies before direct-disk PUTs (write-around
   and tenant-quota or capacity bypasses) once their backing `LogStore` record
   has been evicted, while preserving keep-first RAM hits on live disk records

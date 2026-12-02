@@ -3441,4 +3441,183 @@ TEST(RamTierWiring, DirectDiskPutOnLogStoreRetiresEvictedRamDurableCopy) {
   }
 }
 
+// Without write_memory_ (the default), an in-progress kRemove paused between
+// ram_->Remove and group_.Remove must serialize same-key PUTs so a concurrent
+// PUT cannot flush to disk, get erased by Remove's disk step, and survive only
+// in RAM as a split-brain resident.
+TEST(RamTierWiring, SameKeyPutAndRemoveDoNotSplitAcrossRamAndDisk) {
+  for (bool direct_put : {false, true}) {
+    SCOPED_TRACE(direct_put ? "direct-put" : "tcp-put");
+    const fs::path dir =
+        fs::temp_directory_path() /
+        ("dfkv_put_remove_split_" + std::to_string(direct_put) + "_" +
+         std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    HoldingStore* store = nullptr;
+    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+    options.engine_factory =
+        [&](const std::string& path,
+            uint64_t capacity) -> std::unique_ptr<StoreEngine> {
+      std::unique_ptr<HoldingStore> engine =
+          std::make_unique<HoldingStore>(path, capacity);
+      store = engine.get();
+      return engine;
+    };
+    std::unique_ptr<KvNodeServer> server =
+        KvNodeServerWiringTestPeer::Create(std::move(options));
+    ASSERT_FALSE(KvNodeServerWiringTestPeer::HasWriteMemory(*server));
+
+    FlushBarrier after_persist;
+    std::atomic<bool> hold_after_persist{true};
+    std::atomic<bool> reached_persist{false};
+    KvNodeServer* node = server.get();
+    KvNodeServerWiringTestPeer::SetRam(
+        *server,
+        [&, node](const BlockKey& k, char* d, size_t n, size_t) {
+          const Status st = KvNodeServerWiringTestPeer::Persist(*node, k, d, n);
+          if (hold_after_persist.exchange(false)) {
+            reached_persist.store(true, std::memory_order_release);
+            after_persist.Block();
+          }
+          return st;
+        },
+        /*ram_ack=*/true);
+
+    const BlockKey key{9201, 0};
+    const std::string value(4096, 'v');
+    alignas(4096) static char io_buf[8192];
+
+    store->hold_remove = true;
+    Status remove_status = Status::kInvalid;
+    std::thread remover([&] {
+      std::string out;
+      remove_status = server->ProcessRequestForKey(
+          static_cast<uint8_t>(WireOp::kRemove), key, 0, 0, nullptr, 0, &out);
+    });
+    ASSERT_TRUE(store->remove.AwaitEntry());
+
+    Status put_status = Status::kInvalid;
+    std::thread putter([&] {
+      if (direct_put) {
+        std::memcpy(io_buf, value.data(), value.size());
+        put_status = server->CacheDirectForKey(key, io_buf, value.size(),
+                                               sizeof(io_buf));
+      } else {
+        std::string out;
+        put_status = server->ProcessRequestForKey(
+            static_cast<uint8_t>(WireOp::kCache), key, 0, 0, value.data(),
+            value.size(), &out);
+      }
+    });
+
+    // Give an unserialized PUT a chance to slip into RAM and reach disk before
+    // the paused Remove finishes its disk phase.
+    const std::chrono::steady_clock::time_point wait_until =
+        std::chrono::steady_clock::now() + 100ms;
+    while (!reached_persist.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < wait_until) {
+      std::this_thread::sleep_for(2ms);
+    }
+    if (reached_persist.load(std::memory_order_acquire)) {
+      store->remove.Open();
+      remover.join();
+      after_persist.Open();
+    } else {
+      hold_after_persist.store(false, std::memory_order_release);
+      after_persist.Open();
+      store->remove.Open();
+      remover.join();
+    }
+    putter.join();
+
+    ASSERT_TRUE(KvNodeServerWiringTestPeer::Drain(*server));
+    EXPECT_EQ(put_status, Status::kOk);
+    EXPECT_EQ(KvNodeServerWiringTestPeer::Resident(*server, key),
+              KvNodeServerWiringTestPeer::DiskCached(*server, key))
+        << "split-brain visibility between RAM and disk after PUT/Remove race";
+
+    server.reset();
+    fs::remove_all(dir);
+  }
+}
+
+// Concurrent same-key PUTs, Removes, and GETs on LogStore ("log") across both
+// write-back and write-around modes must leave RAM and disk consistent once
+// flushed.
+TEST(RamTierWiring, ConcurrentLogStoreSameKeyPutsAndRemovesNeverSplitTiers) {
+  for (bool write_back : {true, false}) {
+    SCOPED_TRACE(write_back ? "write-back" : "write-around");
+    const fs::path dir =
+        fs::temp_directory_path() /
+        ("dfkv_lse_put_remove_conc_" + std::to_string(write_back) + "_" +
+         std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    DiskCacheGroup::Options options{{dir.string()}, 32ull << 20, "log"};
+    std::unique_ptr<KvNodeServer> server =
+        KvNodeServerWiringTestPeer::Create(std::move(options));
+    ASSERT_TRUE(server->Healthy());
+    ASSERT_FALSE(KvNodeServerWiringTestPeer::HasWriteMemory(*server));
+    KvNodeServer* node = server.get();
+    KvNodeServerWiringTestPeer::SetRam(
+        *server,
+        [node](const BlockKey& k, char* d, size_t n, size_t) {
+          return KvNodeServerWiringTestPeer::Persist(*node, k, d, n);
+        },
+        /*ram_ack=*/true);
+    KvNodeServerWiringTestPeer::SetWriteBack(*server, write_back);
+
+    const BlockKey key{9202, 0};
+    const std::string payload(4096, 'c');
+    std::atomic<bool> start{false};
+
+    std::vector<std::thread> workers;
+    for (int tid = 0; tid < 4; ++tid) {
+      workers.emplace_back([&, tid] {
+        alignas(4096) char direct_buf[8192];
+        while (!start.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        for (int iter = 0; iter < 40; ++iter) {
+          if (tid % 2 == 0) {
+            std::memcpy(direct_buf, payload.data(), payload.size());
+            const Status st = server->CacheDirectForKey(
+                key, direct_buf, payload.size(), sizeof(direct_buf));
+            EXPECT_TRUE(st == Status::kOk || st == Status::kIOError ||
+                        st == Status::kCacheFull);
+          } else {
+            std::string out;
+            const Status st = server->ProcessRequestForKey(
+                static_cast<uint8_t>(WireOp::kRemove), key, 0, 0, nullptr, 0,
+                &out);
+            EXPECT_TRUE(st == Status::kOk || st == Status::kNotFound);
+          }
+          if (iter % 4 == 0) {
+            const char* read_ptr = nullptr;
+            size_t read_len = 0;
+            size_t stored_len = 0;
+            (void)server->RangeDirectForKey(key, 0, payload.size(), direct_buf,
+                                            sizeof(direct_buf), &read_ptr,
+                                            &read_len, &stored_len);
+          }
+        }
+      });
+    }
+    start.store(true, std::memory_order_release);
+    for (std::thread& worker : workers) worker.join();
+
+    ASSERT_TRUE(KvNodeServerWiringTestPeer::Drain(*server));
+    if (KvNodeServerWiringTestPeer::Resident(*server, key)) {
+      EXPECT_TRUE(KvNodeServerWiringTestPeer::DiskCached(*server, key))
+          << "RAM retained a value absent from LogStore after settled drain";
+    }
+
+    server.reset();
+    fs::remove_all(dir);
+  }
+}
+
 }  // namespace

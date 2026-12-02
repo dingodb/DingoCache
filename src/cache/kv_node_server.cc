@@ -256,7 +256,7 @@ KvNodeServer::RemoveReadFenceGuard::~RemoveReadFenceGuard() {
 }
 
 KvNodeServer::PutKeyLock KvNodeServer::LockPutKey(const BlockKey& key) {
-  if (!ram_write_back_ || !ram_) return {};
+  if (!ram_) return {};
   PutKeyStripe& stripe = put_keys_[BlockKeyMixHash{}(key) % kPutKeyStripes];
   PutKeySlot* slot = nullptr;
   {
@@ -1792,6 +1792,7 @@ Status KvNodeServer::ProcessRequestForKey(
       // the PUT/REMOVE completion order and the op-26 view agree.
       std::unique_lock<std::mutex> write_key_lock;
       if (write_memory_) write_key_lock = MemoryKey(key);
+      const PutKeyLock key_lock = LockPutKey(key);
       const RemoveReadFenceGuard read_fence(this, key);
       // A parked RETAIN SET goes first: forgotten after the RAM remove, it
       // could be one made for the next value of the key.

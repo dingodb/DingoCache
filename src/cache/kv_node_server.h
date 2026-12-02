@@ -298,10 +298,10 @@ class KvNodeServer {
   void InitAdmission();   // read DFKV_PUT_INFLIGHT_LIMIT (0 = gate off)
   bool TryBeginPut();
   void EndPut();
-  // Serializes the PUTs of one key, and of that key only: a PUT of another
-  // key never waits for it. `lock` may be handed to the RAM tier, which
-  // releases it before waiting for a flush; the key's entry goes with the
-  // last holder.
+  // Serializes foreground PUTs and Removes of one key across RAM and disk: an
+  // operation on another key never waits for it. `lock` may be handed to the
+  // RAM tier, which releases it only after RAM admission and before waiting for
+  // a flush; the key's entry goes with the last holder.
   struct PutKeySlot {
     std::mutex mu;
     size_t users = 0;
@@ -443,10 +443,10 @@ class KvNodeServer {
   bool ram_write_back_ = true;  // default write-back; DFKV_RAM_WRITE_MODE=writearound switches
   std::atomic<size_t> put_inflight_{0};
   std::atomic<size_t> put_busy_{0};
-  // Cover the gap between RAM capacity bypass and the backing-store commit.
-  // Flush workers and Remove never acquire these foreground-only locks.
-  // Keys with a PUT in progress, in stripes; a stripe's mutex is held only
-  // to find or drop a key's slot.
+  // Serialize same-key foreground PUT and Remove across RAM and backing disk
+  // in every write mode. Flush workers never acquire these foreground-only
+  // locks. Keys with an active mutation are tracked in stripes; a stripe's
+  // mutex is held only to find or drop a key's slot.
   struct PutKeyStripe {
     std::mutex mu;
     std::unordered_map<BlockKey, std::unique_ptr<PutKeySlot>, BlockKeyMixHash> keys;
