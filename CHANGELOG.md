@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Enforce RDMA connection idle deadlines (`DFKV_RDMA_IDLE_MS`) while pending
+  receives or reply SENDs require short CQ waits across both `io_uring` and
+  synchronous serve loops, preserving disabled idle reclamation (`0`) and
+  in-flight disk-read drain ownership.
 - Isolate `ReadCoalescer` flights and recurrence tombstones across `kRemove`
   boundaries via per-stripe fence epochs so post-remove readers never join an
   in-flight pre-remove read or observe deleted/superseded bytes.
