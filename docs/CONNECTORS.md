@@ -610,6 +610,27 @@ PCP1/DPA8 互相读写，P 与 D 也一样；writer 选举不变（每个 attent
 共享 host 形态对象的实例 `--hicache-mem-layout` 相同（布局 tag 不同即 miss；L2-bypass
 的 device 形态对象不看 host 布局），草稿结构（类名、层数）不同的实例只是草稿 miss。
 
+**跨 PP 规模共享（`pp_share_boundaries`，默认关）。** 默认情况下，PP stage 的对象按
+stage 层区间存放，PP 规模不同（PP1/PP2/PP4）的实例层区间不同，互相 miss。配置
+`"pp_share_boundaries":[0,19,38,39,58,78]`（模型的层边界：首项 0，末项为模型目标层数）
+后，每页按相邻边界切成几个对象，在页内原地切分、不拷贝；key 带该段的绝对层区间
+（一段即整模型时不带，与未配置的 PP1 相同）。一页的各段都在才算命中。
+
+- 本进程的层区间（PP stage，没有 PP 时为整模型）两端都必须是边界，否则启动报错；
+  没有 PP 时，主池目标层数必须等于末项。
+- 恰好是一段的 stage，key 与未配置的同一 stage 逐字节相同。SGLang 默认切分把余数
+  层给最后几个 stage：78 层 PP2 为 0/39/78，PP4 为 0/19/38/58/78。所以 PP1 配
+  `[0,39,78]` 即与未配置的 PP2 实例共享；要让 PP1、PP2、PP4 三者共享，取并集
+  `[0,19,38,39,58,78]`，PP2/PP4 实例也配同一列表。`SGLANG_PP_LAYER_PARTITION`
+  自定义切分时按实际边界写。
+- 同一 `model_revision` 的实例用同一列表；列表不同只会 miss，不会读错。
+- 限制，不满足即启动报错：`--hicache-mem-layout page_first_direct`（`page_first`
+  一页内按 token 交错，切不出整层）；只支持每页一个对象的池（MLA 主 KV、DSA
+  indexer 等副本池；MHA K/V、Mamba/KDA 状态池不支持）；不支持 L2-bypass；不支持逐页
+  拷贝的 `set`/`get`。融合在主池末尾的 MTP 草稿层归模型最后一段；DSA indexer 只含
+  full 层，每段至少要有一层。
+- 代价：每页对象数等于本进程的段数，存在性探测与读写的对象数相应增加，单个对象更小。
+
 #### 多模型/多租户配置（对应 §5 四维度）
 
 分组按最关心配置写：

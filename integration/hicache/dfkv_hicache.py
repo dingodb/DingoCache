@@ -120,11 +120,41 @@ def _truthy(v) -> bool:
         return v.strip().lower() not in ("", "0", "false", "no", "off")
     return bool(v)
 
+
+def _pp_share_edges(value) -> Optional[tuple]:
+    """``pp_share_boundaries``: the model's layer edges ``[0, ..., N]``.
+
+    Every instance of one ``model_revision`` that shares pages across PP
+    sizes stores each page as one object per segment between consecutive
+    edges, keyed by the segment's absolute layer range, so a stage of any
+    PP size whose layer range falls on edges reads and writes the same
+    objects. Absent means off: objects follow the stage (stock keys).
+    """
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        raise ValueError(
+            f"pp_share_boundaries must be a list of layer edges [0, ..., N], "
+            f"got {value!r}")
+    edges = []
+    for edge in value:
+        if isinstance(edge, bool) or not isinstance(edge, int):
+            raise ValueError(
+                f"pp_share_boundaries holds integer layer numbers, got {value!r}")
+        edges.append(edge)
+    if edges[0] != 0 or any(b >= e for b, e in zip(edges, edges[1:])):
+        raise ValueError(
+            f"pp_share_boundaries must start at 0 and strictly increase, "
+            f"got {value!r}")
+    return tuple(edges)
+
+
 # extra_config keys that select the stored bytes' identity. A misspelt one is
 # not read, its default applies, and instances that should be told apart
 # share keys; so a key that is not one of them but nearly is fails startup.
 _IDENTITY_KEYS = ("model_revision", "tenant_id", "kv_cache_dtype",
-                  "prefill_cp_storage_layout", "bind_runtime_layout")
+                  "prefill_cp_storage_layout", "bind_runtime_layout",
+                  "pp_share_boundaries")
 # extra_config keys read as integers.
 _INTEGER_KEYS = ("page_size", "layer_num", "dtype_tag", "head_num", "head_dim",
                  "dp_size", "mds_poll_ms", "batch_concurrency", "rdma_depth")
@@ -948,6 +978,12 @@ class DfkvHiCache(HiCacheStorage):
         self.pp_rank = int(getattr(storage_config, "pp_rank", 0))
         self.pp_size = int(getattr(storage_config, "pp_size", 1))
         self.enable_pp = self.pp_size > 1
+        self._pp_share = _pp_share_edges(cfg.get("pp_share_boundaries"))
+        if self._pp_share and self._device_direct_requested:
+            raise RuntimeError(
+                "pp_share_boundaries splits host pages by layer; the "
+                "device-direct path (SGLANG_HICACHE_L2_BYPASS) is not "
+                "supported with it")
         # One-shot guard for the logical-anchor notice (V4/DSA models whose
         # primary "kv" pool holds no host buffer — see _note_logical_anchor_once).
         self._anchor_notice_printed = False
@@ -1485,6 +1521,11 @@ class DfkvHiCache(HiCacheStorage):
         self._check_pool_page_size(mem_pool_host)
         self._note_stage_layers(mem_pool_host)
         self._note_pool_layout("kv", mem_pool_host)
+        if getattr(self, "_pp_share", None):
+            if not self.is_mla:
+                raise RuntimeError(
+                    "pp_share_boundaries needs a one-object MLA primary pool")
+            self._note_pp_share_pool("kv", mem_pool_host)
         if self.transport_mode == "rdma":
             import torch
             indices = torch.arange(
@@ -1558,6 +1599,10 @@ class DfkvHiCache(HiCacheStorage):
                 indices = list(range(span))
             meta = host_pool.get_page_buffer_meta(indices)
             if _meta_has_no_layout(meta):
+                if getattr(self, "_pp_share", None):
+                    raise RuntimeError(
+                        "pp_share_boundaries needs pools that hold a host "
+                        "layout; a logical anchor pool has none")
                 # The DSV4/DSA hybrid stack (SGLang v0.5.17+) registers the
                 # *logical anchor* "kv" pool through this v2 entry too. It holds
                 # no host buffer, so there is no layout to discover and nothing
@@ -1621,11 +1666,20 @@ class DfkvHiCache(HiCacheStorage):
             if len(names) != count:
                 raise RuntimeError(
                     f"pool component metadata mismatch: {len(names)} != {count}")
+            if getattr(self, "_pp_share", None):
+                if names != ["all"]:
+                    raise RuntimeError(
+                        f"pp_share_boundaries needs one-object pools; pool "
+                        f"{name!r} has components {names}")
+                self._note_pp_share_pool(
+                    "kv" if name in ("kv", "__default__") else name, host_pool)
         except Exception as exc:
             self.registered_pools.pop(name, None)
             self._pool_component_names.pop(name, None)
             self._pool_replicated.pop(name, None)
             getattr(self, "_pool_logical", {}).pop(name, None)
+            getattr(self, "_pp_share_units", {}).pop(
+                "kv" if name in ("kv", "__default__") else name, None)
             raise RuntimeError(
                 f"cannot discover physical layout for pool {name!r}") from exc
 
@@ -1656,6 +1710,8 @@ class DfkvHiCache(HiCacheStorage):
     def supports_device_transfer(self) -> bool:
         """Return whether required device-direct transfer remains safe to use."""
         if getattr(self, "_device_registration_failed", False):
+            return False
+        if getattr(self, "_pp_share", None):
             return False
         if self.transport_mode != "rdma":
             return False
@@ -1991,6 +2047,10 @@ class DfkvHiCache(HiCacheStorage):
         addressing just the first would store or serve one layer of ten and
         report success. The zero-copy v2 path carries every component.
         """
+        if getattr(self, "_pp_share", None):
+            raise RuntimeError(
+                f"{api} cannot address a page stored as pp_share_boundaries "
+                "segments; this layout requires the zero-copy v2 path")
         if getattr(self, "_kv_layer_components", None):
             raise RuntimeError(
                 f"{api} cannot address a layer-split page "
@@ -2005,7 +2065,7 @@ class DfkvHiCache(HiCacheStorage):
             tuple(components), self.is_mla)
         return _keys_from_frames(frames, page_hash)
 
-    def _shard(self, replicated: bool) -> tuple:
+    def _shard(self, replicated: bool, layers=None) -> tuple:
         """Which share of a page this rank's objects of one pool hold.
 
         Empty for a full replica (every rank of every shape holds the same
@@ -2024,7 +2084,9 @@ class DfkvHiCache(HiCacheStorage):
             shard.append(("pcp", self.pcp_size, self.pcp_rank))
         if self.dcp_size > 1:
             shard.append(("dcp", self.dcp_size, self.dcp_rank))
-        if self.enable_pp:
+        if layers is not None:
+            shard.append(("layers",) + tuple(layers))
+        elif self.enable_pp:
             shard.append(("layers",) + self._stage_layers())
         return tuple(shard)
 
@@ -2058,20 +2120,169 @@ class DfkvHiCache(HiCacheStorage):
         self._pp_layers = (int(begin), int(begin) + int(count))
 
     def _key_frames(self, pool, components, replicated: bool):
-        """v3 key affixes of one pool's components (validated once)."""
-        return _key_frames(pool, components, self._shard(replicated))
+        """v3 key affixes of one pool's components (validated once).
+
+        With pp_share_boundaries a page is one object per segment this
+        process holds, in segment order."""
+        segments = self._pp_share_segments()
+        if segments is None:
+            return _key_frames(pool, components, self._shard(replicated))
+        return tuple(
+            frame for layers in segments
+            for frame in _key_frames(pool, components,
+                                     self._shard(replicated, layers)))
+
+    def _pp_share_segments(self):
+        """The layer ranges of this process's objects under
+        pp_share_boundaries, or None when it is off.
+
+        The process holds layers [begin, end): its PP stage, or the whole
+        model without PP. Both ends must be edges. A segment that is the
+        whole model names no layers, so it is the stock PP1 key."""
+        edges = getattr(self, "_pp_share", None)
+        if not edges:
+            return None
+        # Built for every key: cached per layer range, which is fixed once
+        # the primary pool has registered.
+        held = self._pp_share_range()
+        cached = getattr(self, "_pp_share_cache", None)
+        if cached is None or cached[0] != held:
+            cached = (held, tuple(
+                None if (b, e) == (0, edges[-1]) else (b, e)
+                for b, e in self._pp_share_layer_segments()))
+            self._pp_share_cache = cached
+        return cached[1]
+
+    def _pp_share_layer_segments(self) -> list:
+        """The segments between consecutive edges that fall in this
+        process's layers [begin, end): its PP stage, or the whole model
+        without PP. Both ends must be edges."""
+        edges = self._pp_share
+        begin, end = self._pp_share_range()
+        if begin not in edges or end not in edges:
+            raise RuntimeError(
+                f"pp_share_boundaries {list(edges)}: this process holds "
+                f"layers [{begin}, {end}), whose ends are not both edges")
+        own = [e for e in edges if begin <= e <= end]
+        return list(zip(own, own[1:]))
+
+    def _note_pp_share_pool(self, name: str, pool) -> None:
+        """Map each segment of a page of ``pool`` to its layers in the page.
+
+        Kept as (first, count) in layer units of the page, ``units`` layers
+        a page; the byte stride is the page size over ``units``, checked on
+        every transfer. Only ``page_first_direct`` keeps a page's layers
+        contiguous: ``page_first`` interleaves them by token, and a cut
+        there would store bytes that a stock stage of the same layers reads
+        as its own. A pool with an MTP draft fused in holds the draft
+        after the target layers; it belongs to the model's last segment.
+        A sparse pool (the DSA indexer holds only the full-attention layers)
+        maps its stage-local device layers to compact host layers."""
+        if getattr(pool, "layout", None) != "page_first_direct":
+            raise RuntimeError(
+                f"pp_share_boundaries needs --hicache-mem-layout "
+                f"page_first_direct; pool {name!r} is "
+                f"{getattr(pool, 'layout', None)!r}")
+        edges = self._pp_share
+        segments = self._pp_share_layer_segments()
+        begin, end = self._pp_share_range()
+        last = end == edges[-1]
+        units = int(getattr(pool, "layer_num", 0) or 0)
+        if units <= 0:
+            raise RuntimeError(
+                f"pp_share_boundaries: pool {name!r} states no layer_num")
+        mapping = getattr(pool, "_device_to_host_layer", None)
+        live = getattr(pool, "_live_target_layers", None)
+        if mapping is not None and live is not None:
+            drafts = list(getattr(pool, "_draft_device_layer_ids", []) or [])
+            if drafts and not last:
+                raise RuntimeError(
+                    f"pp_share_boundaries: pool {name!r} holds draft layers "
+                    f"but layers [{begin}, {end}) are not the model's last")
+            slices = []
+            for index, (b, e) in enumerate(segments):
+                hosts = sorted(
+                    [mapping[l] for l in live if b <= begin + l < e]
+                    + ([mapping[l] for l in drafts]
+                       if index == len(segments) - 1 else []))
+                if not hosts or hosts != list(
+                        range(hosts[0], hosts[0] + len(hosts))):
+                    raise RuntimeError(
+                        f"pp_share_boundaries: pool {name!r} segment "
+                        f"[{b}, {e}) holds host layers {hosts}; a segment "
+                        "needs one or more contiguous layers")
+                slices.append((hosts[0], len(hosts)))
+        else:
+            target = int(getattr(pool, "target_layer_num", None) or units)
+            if target != end - begin:
+                raise RuntimeError(
+                    f"pp_share_boundaries: pool {name!r} holds {target} "
+                    f"target layers, this process layers [{begin}, {end})")
+            drafts = units - target
+            if drafts < 0 or (drafts and not last):
+                raise RuntimeError(
+                    f"pp_share_boundaries: pool {name!r} holds {drafts} draft "
+                    f"layers in layers [{begin}, {end}) of {edges[-1]}")
+            slices = [
+                (b - begin,
+                 e - b + (drafts if index == len(segments) - 1 else 0))
+                for index, (b, e) in enumerate(segments)]
+        ends = [0] + [first + count for first, count in slices]
+        if [first for first, _ in slices] != ends[:-1] or ends[-1] != units:
+            raise RuntimeError(
+                f"pp_share_boundaries: pool {name!r} segments {slices} do "
+                f"not tile its {units} layers")
+        if not hasattr(self, "_pp_share_units"):
+            self._pp_share_units = {}
+        self._pp_share_units[name] = (units, tuple(slices))
+        _log.info("dfkv: pp_share_boundaries pool=%s layers=[%d,%d) "
+                  "segments=%s layer_slices=%s of %d", name, begin, end,
+                  segments, slices, units)
+
+    def _pp_share_range(self) -> tuple[int, int]:
+        if self.enable_pp:
+            return self._stage_layers()
+        return 0, self._pp_share[-1]
 
     def _sub(self) -> int:
-        return len(self._kv_components())
+        segments = self._pp_share_segments()
+        return len(self._kv_components()) * (len(segments) if segments else 1)
+
+    def _page_objects(self, pool, keys, ptrs, sizes, keys_fn, sub):
+        """Flat (keys, ptrs, sizes) of these pages' objects: one buffer per
+        object, or with pp_share_boundaries one page buffer cut into its
+        segments' layer ranges."""
+        sks, sp, ss = [], [], []
+        units = getattr(self, "_pp_share_units", {}).get(pool)
+        if getattr(self, "_pp_share", None) and units is None:
+            raise RuntimeError(
+                f"pp_share_boundaries: pool {pool!r} has no segment layout")
+        if units is None:
+            assert len(ptrs) == len(keys) * sub, (len(ptrs), len(keys), sub)
+            for i, k in enumerate(keys):
+                for j, sk in enumerate(keys_fn(k)):
+                    sks.append(sk); sp.append(int(ptrs[i * sub + j])); ss.append(int(sizes[i * sub + j]))
+            return sks, sp, ss
+        layers, slices = units
+        if len(ptrs) != len(keys):
+            raise RuntimeError(
+                f"pp_share_boundaries: pool {pool!r} gave {len(ptrs)} buffers "
+                f"for {len(keys)} pages")
+        for i, k in enumerate(keys):
+            size = int(sizes[i])
+            if size % layers:
+                raise RuntimeError(
+                    f"pp_share_boundaries: pool {pool!r} page of {size} bytes "
+                    f"is not {layers} equal layers")
+            stride = size // layers
+            for sk, (first, count) in zip(keys_fn(k), slices):
+                sks.append(sk); sp.append(int(ptrs[i]) + first * stride); ss.append(count * stride)
+        return sks, sp, ss
 
     def _flatten(self, keys, ptrs, sizes):
         """Expand per-page keys into per-object (sub) flat arrays."""
         sub = self._sub()
-        assert len(ptrs) == len(keys) * sub, (len(ptrs), len(keys), sub)
-        sks, sp, ss = [], [], []
-        for i, k in enumerate(keys):
-            for j, sk in enumerate(self._keys(k)):
-                sks.append(sk); sp.append(int(ptrs[i * sub + j])); ss.append(int(sizes[i * sub + j]))
+        sks, sp, ss = self._page_objects("kv", keys, ptrs, sizes, self._keys, sub)
         return sub, sks, sp, ss
 
     def _fold(self, flat_results, npages, sub):
@@ -2614,6 +2825,9 @@ class DfkvHiCache(HiCacheStorage):
         the draft, which retention does not cover).
         """
         keys_fn = keys_fn or (lambda h: self._keys(h, device=True))
+        if getattr(self, "_pp_share", None):
+            raise RuntimeError(
+                "pp_share_boundaries does not support device-direct transfer")
         sub = self._sub() if sub is None else sub
         assert len(seg_ptrs) == len(keys) * sub, (len(seg_ptrs), len(keys), sub)
         w = self._sg_width()
@@ -3115,7 +3329,9 @@ class DfkvHiCache(HiCacheStorage):
     def _pool_sub(self, pool_name: str) -> int:
         if pool_name in ("kv", "__default__"):
             return self._sub()
-        return len(self._pool_components(pool_name))
+        segments = self._pp_share_segments()
+        return len(self._pool_components(pool_name)) * (
+            len(segments) if segments else 1)
 
     def _put_flat(self, sks, sp, ss):
         """(stored per sub-key, objects recovered by the retry).
@@ -3226,9 +3442,10 @@ class DfkvHiCache(HiCacheStorage):
             ptrs, sizes = meta
             sub = self._pool_sub(name)
             start = len(sks)
-            for i, k in enumerate(keys):
-                for j, sk in enumerate(self._pool_keys(name, k)):
-                    sks.append(sk); sp.append(int(ptrs[i * sub + j])); ss.append(int(sizes[i * sub + j]))
+            page_keys, page_ptrs, page_sizes = self._page_objects(
+                "kv" if name in ("kv", "__default__") else name, keys, ptrs,
+                sizes, lambda k, name=name: self._pool_keys(name, k), sub)
+            sks.extend(page_keys); sp.extend(page_ptrs); ss.extend(page_sizes)
             segments.append((name, len(keys), sub, start, len(sks)))
         t0 = time.perf_counter()
         recovered = 0
