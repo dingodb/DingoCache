@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- HiCache: `pp_share_boundaries` (off by default) lets instances of different
+  PP sizes share pages. Given the model's layer edges (`[0, ..., N]`), a page
+  is stored as one object per segment between consecutive edges, keyed by
+  the segment's absolute layer range, and cut out of the page in place (no
+  copy). A PP stage whose layer range is one segment keeps its stock keys, so
+  a PP1 instance with `[0, 39, 78]` reads and writes what stock PP2 stages of
+  a 78-layer model store; the union of two PP sizes' edges shares among all
+  three. A fused MTP draft goes with the model's last segment; the DSA
+  indexer's segments take their full-attention layers. Needs
+  `page_first_direct` and one-object pools, and fails startup otherwise
+  (`page_first` interleaves a page's layers by token), as it does for
+  L2-bypass and for a process whose layer range does not end on edges.
+
 ## 2.45.3 — 2026-12-02
 
 - Key schema v3 (HiCache and vLLM connectors; one cold start on upgrade, no

@@ -306,6 +306,7 @@ if(DFKV_BUILD_TESTS)
   if(PYTHON3)
     add_test(NAME python_plugin
       COMMAND ${PYTHON3} -m unittest test_dfkv_identity test_dfkv_hicache
+              test_dfkv_hicache_pp_share
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test/python)
     set_tests_properties(python_plugin PROPERTIES
       ENVIRONMENT "DFKV_BUILD=${CMAKE_BINARY_DIR};DFKV_LIB=${CMAKE_BINARY_DIR}/libdfkv.so;DFKV_STORE_ENGINE=file;DFKV_SLAB_WRITE=buffered;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/integration/common/src")
