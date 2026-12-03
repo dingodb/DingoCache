@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- HiCache: the PP stages of a hybrid linear-attention model (KDA/Mamba, e.g.
+  Kimi-K3.1) no longer share object keys. SGLang's primary KV pool there is
+  the dense full-attention child of the hybrid pool, with `start_layer` 0 on
+  every stage, so the stage's "absolute" layer range was the same on stages
+  with equal full-attention counts (Kimi-K3.1 PP4: 6 each): the stages wrote
+  and read one another's KV and state objects. When a state pool is
+  registered, a PP stage is now named by `pp(pp_size, pp_rank)`, a new key
+  schema v3 shard axis; other models keep the layer range. Upgrading is a
+  cold start for such deployments only; their old objects are never read.
+
 ## 2.46.0 — 2026-12-03
 
 - New wire op `kExistBatch` (op 27): existence of up to 1024 keys of one

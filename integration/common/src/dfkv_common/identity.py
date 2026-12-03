@@ -452,10 +452,11 @@ def pool_key(
 
 
 _SHARD_POOL_MAGIC = b"DFKVPOOL\x03"
-# Canonical order of shard axes inside one key. "tp"/"pcp"/"dcp" carry
+# Canonical order of shard axes inside one key. "tp"/"pcp"/"dcp"/"pp" carry
 # (size, index) of a rank-split share; "layers" carries an absolute
-# [begin, end) layer range.
-_SHARD_AXES = ("tp", "pcp", "dcp", "layers")
+# [begin, end) layer range. A PP stage is named by "layers" when its pools
+# state absolute layer numbers, else by "pp".
+_SHARD_AXES = ("tp", "pcp", "dcp", "pp", "layers")
 SGLANG_HICACHE_V3 = "sglang-hicache/v3"
 VLLM_V3 = "vllm/v3"
 KEY_SCHEMA_V3 = 3

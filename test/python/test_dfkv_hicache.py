@@ -1133,6 +1133,23 @@ class DingoFSHiCacheTest(unittest.TestCase):
                 component="all")])
         self.assertEqual(pp0._pool_keys("kv", "p"), pp0._keys("p"))
 
+    def test_hybrid_pp_keys_name_the_stage(self):
+        # A hybrid linear-attention model's pools number layers from 0 on
+        # every stage: the stage is named by PP, not by a layer range.
+        stages = []
+        for r in range(4):
+            st = self._keyonly(is_mla=True, pp_rank=r, pp_size=4,
+                               pp_layers=(0, 6))
+            st._stage_local_layers = True
+            stages.append(st)
+            self.assertEqual(st._keys("h"), [shard_key(
+                "h", shard=(("pp", 4, r),), component="all")])
+        self.assertEqual(len({tuple(st._keys("h")) for st in stages}), 4)
+        # Without the state pool, the same pools would collide.
+        plain = [self._keyonly(is_mla=True, pp_rank=r, pp_size=4,
+                               pp_layers=(0, 6)) for r in range(4)]
+        self.assertEqual(len({tuple(st._keys("h")) for st in plain}), 1)
+
     def test_pp_keys_need_the_stage_layer_range(self):
         st = self._keyonly(is_mla=True, pp_rank=0, pp_size=2)
         del st._pp_layers
@@ -1225,6 +1242,50 @@ class DingoFSHiCacheTest(unittest.TestCase):
                          [True])
         self.assertTrue((pool0_r.buf[0:self.PAGE_BYTES] == 0xAA).all(),
                         "pp_rank=0 payload clobbered by pp_rank=1")
+
+    def test_hybrid_pp_stages_isolate_on_same_page_hash(self):
+        # Kimi-K3.1 PP4: SGLang's primary pool of a hybrid linear-attention
+        # model is the dense full-attention child, start_layer=0 on every
+        # stage, and every stage holds 6 full-attention layers. The stages
+        # must still address different objects, in the KV and the state pool.
+        from sglang.srt.mem_cache.hicache_storage import PoolTransfer
+        T, C = 4096, 512
+        members, _, _ = self._node("hybridpp")
+        hi = list(range(self.PAGE_SIZE))
+
+        def stage(pp_rank, fill):
+            kv = FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE)
+            kv.start_layer, kv.layer_num = 0, 6
+            st = self._plugin(self._cfg(members, model="kimi-k31",
+                                        pp_rank=pp_rank, pp_size=4), kv)
+            st.register_mem_host_pool_v2(kv, "kv")
+            mamba = FakeHybridStatePool(1, T, C, self.PAGE_SIZE)
+            st.register_mem_host_pool_v2(mamba, "mamba")
+            if fill is not None:
+                kv.fill_page(0, fill)
+                mamba.fill_page(0, fill)
+            return st, kv, mamba
+
+        writers = [stage(r, 0x10 + r) for r in range(4)]
+        for st, _, _ in writers:
+            self.assertEqual(
+                st.batch_set_v2([PoolTransfer(name="kv", host_indices=hi,
+                                              keys=["shared"]),
+                                 PoolTransfer(name="mamba", host_indices=hi,
+                                              keys=["shared"])]),
+                {"kv": [True], "mamba": [True]})
+        self.assertEqual(len({tuple(st._keys("shared"))
+                              for st, _, _ in writers}), 4)
+        for r in range(4):
+            st, kv, mamba = stage(r, None)
+            got = st.batch_get_v2([
+                PoolTransfer(name="kv", host_indices=hi, keys=["shared"]),
+                PoolTransfer(name="mamba", host_indices=hi, keys=["shared"])])
+            self.assertEqual(got, {"kv": [True], "mamba": [True]})
+            self.assertTrue((kv.buf[0:self.PAGE_BYTES] == 0x10 + r).all(),
+                            f"stage {r} read another stage's KV")
+            self.assertEqual(mamba.page_state_at(0),
+                             writers[r][2].page_state_at(0))
 
     def test_batch_v2_multi_pool_roundtrip(self):
         from sglang.srt.mem_cache.hicache_storage import PoolTransfer

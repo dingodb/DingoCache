@@ -1629,6 +1629,13 @@ class DfkvHiCache(HiCacheStorage):
             if count == 0 or len(sizes) != count:
                 raise RuntimeError("pool component probe returned empty/mismatched layout")
             if hasattr(host_pool, "conv_state_elem_sizes"):
+                # A KDA/Mamba state pool: the model is hybrid linear-attention.
+                # SGLang's primary KV pool is then the dense full-attention
+                # child of the hybrid pool, whose start_layer is 0 on every PP
+                # stage, and no pool states the stage's absolute layers. Equal
+                # full-attention counts per stage (Kimi-K3.1 PP4: 6 each) would
+                # give every stage the same keys, so stages are named by PP.
+                self._stage_local_layers = True
                 names = [f"conv{i}" for i in range(
                     len(getattr(host_pool, "conv_state_elem_sizes") or []))]
                 if int(getattr(host_pool, "temporal_state_elem_size", 0)) > 0:
@@ -2073,7 +2080,10 @@ class DfkvHiCache(HiCacheStorage):
         same object. Otherwise each axis that splits the page names this
         rank's share, with the split size: a head split by TP, a CP split that
         is not replicated (layer-split DSA), a DCP token split, and the
-        absolute layer range of a PP stage.
+        absolute layer range of a PP stage -- or, for a hybrid linear-attention
+        model, the PP stage itself: its pools number layers from 0 on every
+        stage (see register_mem_host_pool_v2), so a range would name the same
+        layers on all stages.
         """
         shard = []
         if not replicated and self.tp_size > 1:
@@ -2087,7 +2097,10 @@ class DfkvHiCache(HiCacheStorage):
         if layers is not None:
             shard.append(("layers",) + tuple(layers))
         elif self.enable_pp:
-            shard.append(("layers",) + self._stage_layers())
+            if getattr(self, "_stage_local_layers", False):
+                shard.append(("pp", self.pp_size, self.pp_rank))
+            else:
+                shard.append(("layers",) + self._stage_layers())
         return tuple(shard)
 
     def _stage_layers(self) -> tuple[int, int]:
