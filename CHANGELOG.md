@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.47.0 — 2026-12-03
+
 - HiCache: the PP stages of a hybrid linear-attention model (KDA/Mamba, e.g.
   Kimi-K3.1) no longer share object keys. SGLang's primary KV pool there is
   the dense full-attention child of the hybrid pool, with `start_layer` 0 on
