@@ -177,6 +177,9 @@ class KvNodeServerWiringTestPeer {
                          std::string* out) {
     return server.group_.Range(key, 0, 0, out);
   }
+  static bool DiskCached(KvNodeServer& server, const BlockKey& key) {
+    return server.group_.IsCached(key);
+  }
   static bool Drain(KvNodeServer& server) {
     return server.ram_->WaitForDrain(2s);
   }
@@ -3343,3 +3346,103 @@ TEST(RamTierWiring, PublicationDiskBarrierWaitBenchmark) {
 }
 
 }  // namespace
+
+// A Remove paused in its disk phase must not let a same-key RAM-ACK PUT
+// publish to RAM and reach disk in between: afterwards RAM and disk agree.
+TEST(RamTierWiring, SameKeyPutAndRemoveDoNotSplitAcrossRamAndDisk) {
+  for (bool direct_put : {false, true}) {
+    SCOPED_TRACE(direct_put ? "direct-put" : "tcp-put");
+    const fs::path dir =
+        fs::temp_directory_path() /
+        ("dfkv_put_remove_split_" + std::to_string(direct_put) + "_" +
+         std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    HoldingStore* store = nullptr;
+    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+    options.engine_factory =
+        [&](const std::string& path,
+            uint64_t capacity) -> std::unique_ptr<StoreEngine> {
+      std::unique_ptr<HoldingStore> engine =
+          std::make_unique<HoldingStore>(path, capacity);
+      store = engine.get();
+      return engine;
+    };
+    std::unique_ptr<KvNodeServer> server =
+        KvNodeServerWiringTestPeer::Create(std::move(options));
+    ASSERT_FALSE(KvNodeServerWiringTestPeer::HasWriteMemory(*server));
+
+    FlushBarrier after_persist;
+    std::atomic<bool> hold_after_persist{true};
+    std::atomic<bool> reached_persist{false};
+    KvNodeServer* node = server.get();
+    KvNodeServerWiringTestPeer::SetRam(
+        *server,
+        [&, node](const BlockKey& k, char* d, size_t n, size_t) {
+          const Status st = KvNodeServerWiringTestPeer::Persist(*node, k, d, n);
+          if (hold_after_persist.exchange(false)) {
+            reached_persist.store(true, std::memory_order_release);
+            after_persist.Block();
+          }
+          return st;
+        },
+        /*ram_ack=*/true);
+
+    const BlockKey key{9201, 0};
+    const std::string value(4096, 'v');
+    alignas(4096) static char io_buf[8192];
+
+    store->hold_remove = true;
+    Status remove_status = Status::kInvalid;
+    std::thread remover([&] {
+      std::string out;
+      remove_status = server->ProcessRequestForKey(
+          static_cast<uint8_t>(WireOp::kRemove), key, 0, 0, nullptr, 0, &out);
+    });
+    ASSERT_TRUE(store->remove.AwaitEntry());
+
+    Status put_status = Status::kInvalid;
+    std::thread putter([&] {
+      if (direct_put) {
+        std::memcpy(io_buf, value.data(), value.size());
+        put_status = server->CacheDirectForKey(key, io_buf, value.size(),
+                                               sizeof(io_buf));
+      } else {
+        std::string out;
+        put_status = server->ProcessRequestForKey(
+            static_cast<uint8_t>(WireOp::kCache), key, 0, 0, value.data(),
+            value.size(), &out);
+      }
+    });
+
+    // Give an unserialized PUT a chance to slip into RAM and reach disk before
+    // the paused Remove finishes its disk phase.
+    const std::chrono::steady_clock::time_point wait_until =
+        std::chrono::steady_clock::now() + 100ms;
+    while (!reached_persist.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < wait_until) {
+      std::this_thread::sleep_for(2ms);
+    }
+    if (reached_persist.load(std::memory_order_acquire)) {
+      store->remove.Open();
+      remover.join();
+      after_persist.Open();
+    } else {
+      hold_after_persist.store(false, std::memory_order_release);
+      after_persist.Open();
+      store->remove.Open();
+      remover.join();
+    }
+    putter.join();
+
+    ASSERT_TRUE(KvNodeServerWiringTestPeer::Drain(*server));
+    EXPECT_EQ(put_status, Status::kOk);
+    EXPECT_EQ(KvNodeServerWiringTestPeer::Resident(*server, key),
+              KvNodeServerWiringTestPeer::DiskCached(*server, key))
+        << "split-brain visibility between RAM and disk after PUT/Remove race";
+
+    server.reset();
+    fs::remove_all(dir);
+  }
+}

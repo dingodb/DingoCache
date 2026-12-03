@@ -9,6 +9,10 @@
   slots, forever. The deadline now runs from the connection's last activity
   in both the `io_uring` and synchronous serve loops; `0` still disables idle
   reclaim, and a connection waiting on a disk read or a grant is not reclaimed.
+- Server RAM tier (write-back): a `kRemove` now serializes with same-key
+  PUTs. A PUT that published to RAM while a remove of its key was between
+  its RAM and disk steps had its flushed copy deleted by the remove, so the
+  key stayed readable from RAM but was gone from disk.
 
 ## 2.47.0 — 2026-12-03
 
