@@ -2251,6 +2251,7 @@ std::vector<Status> DiskSlabStore::CacheDirectBatch(
           break;
         }
         if (payload_len_.count(it.key) != 0) {
+          if (it.out_generation != nullptr) *it.out_generation = 1;
           out[i] = Status::kOk;
           break;
         }
@@ -2456,11 +2457,15 @@ std::vector<Status> DiskSlabStore::CacheDirectBatch(
           ReleaseInflightLocked(items[i].key, st[i].fn);
       if (!st[i].io_ok || !release_ok || !Serving()) {
         if (!removed) alloc_->Remove(items[i].key);
+        if (items[i].out_generation != nullptr) *items[i].out_generation = 0;
         out[i] = Status::kIOError;
       } else {
         if (!removed) {
           CommitPayloadLocked(items[i].key, info);
           new_put_bytes_since_tick_ += st[i].ref.slot_size;
+          if (items[i].out_generation != nullptr) *items[i].out_generation = 1;
+        } else if (items[i].out_generation != nullptr) {
+          *items[i].out_generation = 0;
         }
         out[i] = Status::kOk;
       }
@@ -2469,8 +2474,11 @@ std::vector<Status> DiskSlabStore::CacheDirectBatch(
     }
   }
   for (size_t i = 0; i < N; ++i) {
-    if (!st[i].active && st[i].flight)
+    if (!st[i].active && st[i].flight) {
       out[i] = WaitPut(st[i].flight);
+      if (items[i].out_generation != nullptr)
+        *items[i].out_generation = (out[i] == Status::kOk) ? 1 : 0;
+    }
   }
   return out;
 }

@@ -535,7 +535,8 @@ void KvNodeServer::AdoptRamTier(std::unique_ptr<RamTier> tier) {
     std::vector<StoreEngine::CacheBatchItem> b;
     b.reserve(items.size());
     for (const auto& it : items)
-      b.push_back(StoreEngine::CacheBatchItem{it.key, it.data, it.len, it.cap});
+      b.push_back(StoreEngine::CacheBatchItem{it.key, it.data, it.len, it.cap,
+                                              it.out_generation});
     std::vector<Status> sts = group_.CacheDirectBatch(
         b, [this](size_t disk, size_t objects, uint64_t bytes,
                   size_t failures, double seconds) {
@@ -1640,8 +1641,10 @@ Status KvNodeServer::ProcessRequestForKey(
         }
       }
       if (needs_disk) {
+        if (ram_) (void)ram_->RetireStaleDurableBeforeDiskPut(key);
         st = group_.Cache(key, payload, payload_len);
         if (st == Status::kOk) {
+          if (ram_) (void)ram_->ReconcileDurableWithDisk(key);
           cache_put_.fetch_add(1, std::memory_order_relaxed);
           bytes_written_.fetch_add(payload_len, std::memory_order_relaxed);
         } else if (st == Status::kIOError) {
@@ -2183,8 +2186,10 @@ Status KvNodeServer::CacheDirectForKey(
     }
   }
   if (needs_disk) {
+    if (ram_) (void)ram_->RetireStaleDurableBeforeDiskPut(key);
     st = group_.CacheDirect(key, data, len, cap);
     if (st == Status::kOk) {
+      if (ram_) (void)ram_->ReconcileDurableWithDisk(key);
       cache_put_.fetch_add(1, std::memory_order_relaxed);
       bytes_written_.fetch_add(len, std::memory_order_relaxed);
     } else if (st == Status::kIOError) {

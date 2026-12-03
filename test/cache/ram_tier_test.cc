@@ -3249,3 +3249,158 @@ TEST(RamTier, CountsUnreadEvictionsAndDeclinedPromotions) {
   }  // dropped without a commit: the read it was for did not complete
   EXPECT_EQ(rt.ReservationsAborted(), 1u);
 }
+
+TEST(RamTier, RetireStaleDurableBeforeDiskPutFastPathsAndDefersPinnedDrop) {
+  FlushSink sink;
+  std::atomic<size_t> persisted_probes{0};
+  std::atomic<bool> persisted{true};
+  RamTier::Options o = Opts(64 * 4096);
+  o.large_reserve_bytes = 0;
+  o.reclaim_interval_ms = 0;
+  o.is_persisted = [&](const BlockKey&) {
+    persisted_probes.fetch_add(1, std::memory_order_relaxed);
+    return persisted.load(std::memory_order_relaxed);
+  };
+  RamTier rt(o, sink.fn());
+  ASSERT_TRUE(rt.ok());
+
+  // Absent key fast-paths under the shard lock without probing disk residency.
+  EXPECT_FALSE(rt.RetireStaleDurableBeforeDiskPut(K(101)));
+  EXPECT_EQ(persisted_probes.load(), 0u);
+
+  // Dirty (unflushed) key also fast-paths without probing disk residency.
+  std::mutex block_flush_mu;
+  std::condition_variable block_flush_cv;
+  bool allow_flush = false;
+  RamTier rt_dirty(o, [&](const BlockKey&, char*, size_t, size_t) {
+    std::unique_lock<std::mutex> lk(block_flush_mu);
+    block_flush_cv.wait(lk, [&] { return allow_flush; });
+    return Status::kOk;
+  });
+  const std::string dirty_val(4096, 'w');
+  persisted.store(false, std::memory_order_relaxed);
+  ASSERT_EQ(
+      rt_dirty.PutWriteBack(K(102), dirty_val.data(), dirty_val.size()).status,
+      Status::kOk);
+  ASSERT_TRUE(rt_dirty.Contains(K(102)));
+  persisted_probes.store(0, std::memory_order_relaxed);
+  EXPECT_FALSE(rt_dirty.RetireStaleDurableBeforeDiskPut(K(102)));
+  EXPECT_EQ(persisted_probes.load(), 0u);
+  EXPECT_TRUE(rt_dirty.Contains(K(102)));
+  {
+    const std::lock_guard<std::mutex> lk(block_flush_mu);
+    allow_flush = true;
+  }
+  block_flush_cv.notify_all();
+  ASSERT_TRUE(WaitFor([&] { return rt_dirty.FlushBacklog() == 0; }));
+
+  // Valid persisted copy stays resident for keep-first duplicate PUTs.
+  const std::string v1(4096, '1');
+  const std::string v2(4096, '2');
+  persisted.store(true, std::memory_order_relaxed);
+  ASSERT_TRUE(rt.PutDurable(K(103), v1.data(), v1.size()));
+  EXPECT_FALSE(rt.RetireStaleDurableBeforeDiskPut(K(103)));
+  EXPECT_EQ(persisted_probes.load(), 1u);
+  EXPECT_TRUE(rt.Contains(K(103)));
+
+  // Evicted backing copy hides immediately while keeping an active reader pin
+  // alive until the reader releases its token.
+  persisted.store(false, std::memory_order_relaxed);
+  {
+    RamTier::Hit reader;
+    ASSERT_TRUE(rt.GetPrep(K(103), 0, v1.size(), &reader));
+    EXPECT_TRUE(rt.RetireStaleDurableBeforeDiskPut(K(103)));
+    EXPECT_EQ(persisted_probes.load(), 2u);
+    EXPECT_FALSE(rt.Contains(K(103)));
+    EXPECT_GT(rt.UsedBytes(), 0u);
+    EXPECT_EQ(std::string(reader.ptr, reader.len), v1);
+  }
+  EXPECT_EQ(rt.UsedBytes(), 0u);
+  persisted.store(true, std::memory_order_relaxed);
+  EXPECT_TRUE(rt.PutDurable(K(103), v2.data(), v2.size()));
+  RamTier::Hit check;
+  ASSERT_TRUE(rt.GetPrep(K(103), 0, v2.size(), &check));
+  EXPECT_EQ(std::string(check.ptr, check.len), v2);
+}
+
+TEST(RamTier, ReconcileDurableWithDiskRetiresGenerationMismatchAndKeepsMatch) {
+  FlushSink sink;
+  std::atomic<uint64_t> disk_gen{7};
+  std::atomic<size_t> gen_probes{0};
+  RamTier::Options o = Opts(64 * 4096);
+  o.large_reserve_bytes = 0;
+  o.reclaim_interval_ms = 0;
+  o.disk_generation = [&](const BlockKey&) {
+    gen_probes.fetch_add(1, std::memory_order_relaxed);
+    return disk_gen.load(std::memory_order_relaxed);
+  };
+  RamTier rt(o, sink.fn());
+  ASSERT_TRUE(rt.ok());
+
+  // Absent key fast-paths without probing disk generation.
+  EXPECT_FALSE(rt.ReconcileDurableWithDisk(K(201)));
+  EXPECT_EQ(gen_probes.load(), 0u);
+
+  const std::string v1(4096, '1');
+  const std::string v2(4096, '2');
+  ASSERT_TRUE(rt.PutDurable(K(202), v1.data(), v1.size(), /*generation=*/7));
+  gen_probes.store(0, std::memory_order_relaxed);
+
+  // Matching generation keeps the promoted copy resident with a single probe.
+  EXPECT_FALSE(rt.ReconcileDurableWithDisk(K(202)));
+  EXPECT_EQ(gen_probes.load(), 1u);
+  EXPECT_TRUE(rt.Contains(K(202)));
+
+  // Superseded disk generation retires the stale RAM copy while keeping any
+  // active reader pin alive until release.
+  disk_gen.store(8, std::memory_order_relaxed);
+  {
+    RamTier::Hit reader;
+    ASSERT_TRUE(rt.GetPrep(K(202), 0, v1.size(), &reader));
+    EXPECT_TRUE(rt.ReconcileDurableWithDisk(K(202)));
+    EXPECT_EQ(gen_probes.load(), 2u);
+    EXPECT_FALSE(rt.Contains(K(202)));
+    EXPECT_EQ(std::string(reader.ptr, reader.len), v1);
+  }
+  EXPECT_EQ(rt.UsedBytes(), 0u);
+  EXPECT_TRUE(rt.PutDurable(K(202), v2.data(), v2.size(), /*generation=*/8));
+  EXPECT_FALSE(rt.ReconcileDurableWithDisk(K(202)));
+  EXPECT_TRUE(rt.Contains(K(202)));
+}
+
+TEST(RamTier, BatchedFlushUsesReturnedGenerationWithoutDiskProbe) {
+  std::atomic<size_t> gen_probes{0};
+  std::atomic<uint64_t> disk_gen{0};
+  RamTier::Options o = Opts(64 * 4096);
+  o.large_reserve_bytes = 0;
+  o.reclaim_interval_ms = 0;
+  o.disk_generation = [&](const BlockKey&) {
+    gen_probes.fetch_add(1, std::memory_order_relaxed);
+    return disk_gen.load(std::memory_order_relaxed);
+  };
+  RamTier rt(o, [](const BlockKey&, char*, size_t, size_t) {
+    return Status::kOk;
+  });
+  ASSERT_TRUE(rt.ok());
+  rt.set_flush_batch([&](const std::vector<RamTier::FlushItem>& items) {
+    std::vector<Status> out(items.size(), Status::kOk);
+    for (const RamTier::FlushItem& it : items) {
+      if (it.out_generation != nullptr) *it.out_generation = 42;
+    }
+    return out;
+  });
+
+  const std::string v(4096, 'g');
+  ASSERT_EQ(rt.PutWriteBack(K(301), v.data(), v.size()).status, Status::kOk);
+  ASSERT_TRUE(WaitFor([&] { return rt.FlushBacklog() == 0; }));
+  EXPECT_EQ(gen_probes.load(), 0u)
+      << "batched flush should not call disk_generation when out_generation is "
+         "provided";
+
+  disk_gen.store(42, std::memory_order_relaxed);
+  EXPECT_FALSE(rt.ReconcileDurableWithDisk(K(301)));
+  EXPECT_TRUE(rt.Contains(K(301)));
+  disk_gen.store(43, std::memory_order_relaxed);
+  EXPECT_TRUE(rt.ReconcileDurableWithDisk(K(301)));
+  EXPECT_FALSE(rt.Contains(K(301)));
+}

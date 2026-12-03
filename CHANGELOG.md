@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Server RAM tier: direct-disk PUTs (write-around and tenant-quota or capacity
+  bypasses) now retire stale promoted RAM durable copies once their backing
+  `LogStore` record has been evicted or superseded, and `CacheDirectBatch`
+  propagates committed flush generations directly into `RamTier` without an
+  extra per-object disk lookup.
+
 ## 2.48.0 — 2026-12-04
 
 - RDMA server: `DFKV_RDMA_IDLE_MS` is now enforced while a connection has

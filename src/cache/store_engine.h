@@ -390,11 +390,25 @@ class StoreEngine {
   // together (the RAM-tier flusher's small-object drain is IOPS-bound at one
   // synchronous write per key). Default: per-item loop -- engines without a
   // batch win (file engine) inherit correct behavior.
-  struct CacheBatchItem { BlockKey key; char* data; size_t len; size_t cap; };
+  struct CacheBatchItem {
+    BlockKey key;
+    char* data;
+    size_t len;
+    size_t cap;
+    // Optional output filled on kOk with the engine's committed generation (1
+    // for engines without monotonic generations, 0 when cancelled by Remove).
+    uint64_t* out_generation = nullptr;
+  };
   virtual std::vector<Status> CacheDirectBatch(const std::vector<CacheBatchItem>& items) {
     std::vector<Status> out;
     out.reserve(items.size());
-    for (const auto& it : items) out.push_back(CacheDirect(it.key, it.data, it.len, it.cap));
+    for (const auto& it : items) {
+      const Status st = CacheDirect(it.key, it.data, it.len, it.cap);
+      if (it.out_generation != nullptr) {
+        *it.out_generation = (st == Status::kOk) ? 1 : 0;
+      }
+      out.push_back(st);
+    }
     return out;
   }
   virtual Status Range(const BlockKey& key, uint64_t offset, uint64_t length,

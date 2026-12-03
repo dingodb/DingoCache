@@ -1754,10 +1754,15 @@ void LogStore::RecordWrittenLocked(uint32_t segment, const BlockKey& key,
 // with a PUT in flight is then left to the single-item path (*defer).
 bool LogStore::BeginPutLocked(Lock& lk, const BlockKey& key, size_t len,
                               PutState* ps, Status* st, uint32_t only_segment,
-                              bool* defer, bool* no_room) {
+                              bool* defer, bool* no_room,
+                              uint64_t* out_generation) {
+  if (out_generation != nullptr) *out_generation = 0;
   if (only_segment == UINT32_MAX) {
     for (;;) {
-      if (index_.count(key) != 0) {  // keep-first
+      const auto existing = index_.find(key);
+      if (existing != index_.end()) {  // keep-first
+        if (out_generation != nullptr)
+          *out_generation = existing->second.generation;
         *st = Status::kOk;
         return false;
       }
@@ -1766,6 +1771,10 @@ bool LogStore::BeginPutLocked(Lock& lk, const BlockKey& key, size_t len,
       std::shared_ptr<Flight> flight = f->second;
       if (!flight->cancelled) {  // join the PUT in flight
         flight->cv.wait(lk, [&] { return flight->done; });
+        if (out_generation != nullptr && flight->result == Status::kOk &&
+            !flight->cancelled) {
+          *out_generation = flight->generation;
+        }
         *st = flight->result;
         return false;
       }
@@ -1775,7 +1784,10 @@ bool LogStore::BeginPutLocked(Lock& lk, const BlockKey& key, size_t len,
       flight->cv.wait(lk, [&] { return flight->done; });
     }
   } else {
-    if (index_.count(key) != 0) {
+    const auto existing = index_.find(key);
+    if (existing != index_.end()) {
+      if (out_generation != nullptr)
+        *out_generation = existing->second.generation;
       *st = Status::kOk;
       return false;
     }
@@ -1850,7 +1862,9 @@ Status LogStore::FinishFlightLocked(PutState* ps, Status result) {
 }
 
 // The second half, under the mutex again once the record is written.
-Status LogStore::FinishPutLocked(Lock& lk, PutState* ps, bool written, int err) {
+Status LogStore::FinishPutLocked(Lock& lk, PutState* ps, bool written, int err,
+                                 uint64_t* out_generation) {
+  if (out_generation != nullptr) *out_generation = 0;
   const BlockKey& key = ps->key;
   const uint32_t segment = ps->segment;
   --segments_[segment].pins;
@@ -1915,6 +1929,7 @@ Status LogStore::FinishPutLocked(Lock& lk, PutState* ps, bool written, int err) 
       ++segments_[segment].live;
       used_bytes_ += ps->footprint;
       tenant_bytes_[key.tenant_hash] += ps->len;
+      if (out_generation != nullptr) *out_generation = ps->h.generation;
       if (opt_.on_commit) opt_.on_commit(key, ps->h.generation);
     }
   }
@@ -1925,20 +1940,24 @@ Status LogStore::FinishPutLocked(Lock& lk, PutState* ps, bool written, int err) 
 }
 
 template <typename WriteFn>
-Status LogStore::Put(const BlockKey& key, size_t len, const WriteFn& write) {
+Status LogStore::Put(const BlockKey& key, size_t len, const WriteFn& write,
+                     uint64_t* out_generation) {
+  if (out_generation != nullptr) *out_generation = 0;
   if (!Serving()) return Status::kIOError;
   if (len == 0 || len > MaxValueBytes()) return Status::kInvalid;
   Lock lk(mu_);
   PutState ps;
   Status st = Status::kOk;
-  if (!BeginPutLocked(lk, key, len, &ps, &st)) return st;
+  if (!BeginPutLocked(lk, key, len, &ps, &st, UINT32_MAX, nullptr, nullptr,
+                      out_generation))
+    return st;
   lk.unlock();
   Hook("put.after_reserve");
   const bool written = write(&ps.h, ps.segment, ps.offset);
   const int err = errno;
   Hook("put.after_write");
   lk.lock();
-  return FinishPutLocked(lk, &ps, written, err);
+  return FinishPutLocked(lk, &ps, written, err, out_generation);
 }
 
 Status LogStore::Cache(const BlockKey& key, const void* data, size_t len) {
@@ -1970,6 +1989,8 @@ std::vector<Status> LogStore::CacheDirectBatch(
   constexpr size_t kBatchRecords = 256;  // iovecs stay far below IOV_MAX
   std::vector<Status> out(items.size(), Status::kOk);
   if (!Serving()) {
+    for (const auto& it : items)
+      if (it.out_generation != nullptr) *it.out_generation = 0;
     std::fill(out.begin(), out.end(), Status::kIOError);
     return out;
   }
@@ -1978,6 +1999,7 @@ std::vector<Status> LogStore::CacheDirectBatch(
   std::unordered_set<BlockKey, KeyHash> seen;
   for (size_t i = 0; i < items.size(); ++i) {
     const auto& it = items[i];
+    if (it.out_generation != nullptr) *it.out_generation = 0;
     if (it.data == nullptr || it.len == 0 || it.len > MaxValueBytes()) {
       out[i] = Status::kInvalid;
       settled[i] = true;
@@ -1997,7 +2019,8 @@ std::vector<Status> LogStore::CacheDirectBatch(
       Status st = Status::kOk;
       settled[next] = true;
       const auto& it = items[next];
-      if (!BeginPutLocked(lk, it.key, it.len, &ps, &st)) {
+      if (!BeginPutLocked(lk, it.key, it.len, &ps, &st, UINT32_MAX, nullptr,
+                          nullptr, it.out_generation)) {
         out[next] = st;
         continue;
       }
@@ -2012,7 +2035,7 @@ std::vector<Status> LogStore::CacheDirectBatch(
       bool defer = false, no_room = false;
       const auto& it = items[j];
       if (!BeginPutLocked(lk, it.key, it.len, &ps, &st, segment, &defer,
-                          &no_room)) {
+                          &no_room, it.out_generation)) {
         if (no_room) break;  // the rest go to the next chunk
         settled[j] = true;
         if (defer) single.push_back(j);
@@ -2045,13 +2068,23 @@ std::vector<Status> LogStore::CacheDirectBatch(
     Hook("batch.after_write");
     lk.lock();
     for (auto& c : chunk)
-      out[c.first] = FinishPutLocked(lk, &c.second, written, err);
+      out[c.first] = FinishPutLocked(lk, &c.second, written, err,
+                                     items[c.first].out_generation);
   }
   for (size_t i = 0; i < items.size(); ++i)
     if (!settled[i]) out[i] = Status::kIOError;  // the store failed meanwhile
   lk.unlock();
-  for (size_t i : single)
-    out[i] = CacheDirect(items[i].key, items[i].data, items[i].len, items[i].cap);
+  for (size_t i : single) {
+    const auto& it = items[i];
+    out[i] = Put(
+        it.key, it.len,
+        [&](lse::RecordHeader* h, uint32_t segment, uint64_t offset) {
+          h->payload_crc = Crc32c(it.data, it.len);
+          return WriteRecord(segment, offset, *h, it.data, it.len, it.data,
+                             it.cap);
+        },
+        it.out_generation);
+  }
   return out;
 }
 
