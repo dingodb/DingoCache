@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.48.0 — 2026-12-04
+
 - RDMA server: `DFKV_RDMA_IDLE_MS` is now enforced while a connection has
   reply SENDs in flight or receives queued. Such a connection was polled with
   short CQ waits that never counted toward the idle deadline, so a client that
