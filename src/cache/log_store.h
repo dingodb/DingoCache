@@ -369,11 +369,14 @@ class LogStore : public StoreEngine {
     std::shared_ptr<Flight> flight;
   };
   template <typename WriteFn>
-  Status Put(const BlockKey& key, size_t len, const WriteFn& write);
+  Status Put(const BlockKey& key, size_t len, const WriteFn& write,
+             uint64_t* out_generation = nullptr);
   bool BeginPutLocked(Lock& lk, const BlockKey& key, size_t len, PutState* ps,
                       Status* st, uint32_t only_segment = UINT32_MAX,
-                      bool* defer = nullptr, bool* no_room = nullptr);
-  Status FinishPutLocked(Lock& lk, PutState* ps, bool written, int err);
+                      bool* defer = nullptr, bool* no_room = nullptr,
+                      uint64_t* out_generation = nullptr);
+  Status FinishPutLocked(Lock& lk, PutState* ps, bool written, int err,
+                         uint64_t* out_generation = nullptr);
   Status FinishFlightLocked(PutState* ps, Status result);
   bool AppendRecordIov(const lse::RecordHeader& h, const char* payload,
                        size_t len, char* direct_buf, size_t direct_cap,

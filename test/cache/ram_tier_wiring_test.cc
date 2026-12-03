@@ -4,6 +4,7 @@
 #include "cache/kv_node_server.h"
 #include "cache/disk_slab_store.h"
 #include "cache/kv_store.h"
+#include "cache/log_store.h"
 #include "client/key_map.h"
 #include "transport/tcp_transport.h"
 #include "transport/transport.h"
@@ -3343,6 +3344,316 @@ TEST(RamTierWiring, PublicationDiskBarrierWaitBenchmark) {
           static_cast<long long>(failed));
     }
   }
+}
+
+// Direct-disk PUTs (write-around and tenant-quota bypass) on LogStore ("log")
+// must preserve valid keep-first RAM copies while retiring promoted RAM copies
+// whose backing LogStore record was evicted.
+TEST(RamTierWiring, DirectDiskPutOnLogStoreRetiresEvictedRamDurableCopy) {
+  for (bool quota_bypass : {false, true}) {
+    for (bool direct_put : {false, true}) {
+      SCOPED_TRACE(std::string(quota_bypass ? "quota-bypass" : "write-around") +
+                   (direct_put ? "/direct" : "/tcp"));
+      const fs::path dir =
+          fs::temp_directory_path() /
+          ("dfkv_lse_stale_ram_put_" + std::to_string(quota_bypass) + "_" +
+           std::to_string(direct_put) + "_" + std::to_string(::getpid()));
+      fs::remove_all(dir);
+      fs::create_directories(dir);
+
+      ScopedBenchEnv no_reloc("DFKV_LSE_RELOCATE_PCT", "0");
+      ScopedBenchEnv no_quota_file("DFKV_TENANT_QUOTAS_FILE", nullptr);
+      ScopedBenchEnv default_quota("DFKV_TENANT_DEFAULT_QUOTA_BYTES",
+                                   quota_bypass ? "67108864" : nullptr);
+
+      DiskCacheGroup::Options options{{dir.string()}, 32ull << 20, "log"};
+      std::unique_ptr<KvNodeServer> server =
+          KvNodeServerWiringTestPeer::Create(std::move(options));
+      ASSERT_TRUE(server->Healthy());
+      KvNodeServer* node = server.get();
+      KvNodeServerWiringTestPeer::SetRam(
+          *server, [node](const BlockKey& k, char* d, size_t n, size_t) {
+            return KvNodeServerWiringTestPeer::Persist(*node, k, d, n);
+          });
+      KvNodeServerWiringTestPeer::SetWriteBack(*server, quota_bypass);
+
+      const uint64_t target_tenant = quota_bypass ? 77u : 0u;
+      const BlockKey key{9101, 0, target_tenant};
+      const std::string v1(8192, '1');
+      const std::string v_dup(8192, 'd');
+      const std::string v2(8192, '2');
+      alignas(4096) static char io_buf[16 * 1024];
+
+      auto issue_put = [&](const BlockKey& k, const std::string& val) {
+        if (direct_put) {
+          std::memcpy(io_buf, val.data(), val.size());
+          return server->CacheDirectForKey(k, io_buf, val.size(),
+                                           sizeof(io_buf));
+        }
+        std::string ignored;
+        return server->ProcessRequestForKey(
+            static_cast<uint8_t>(WireOp::kCache), k, 0, 0, val.data(),
+            val.size(), &ignored);
+      };
+
+      ASSERT_EQ(issue_put(key, v1), Status::kOk);
+      EXPECT_FALSE(KvNodeServerWiringTestPeer::Resident(*server, key));
+
+      // Cold whole-value read promotes v1 into RAM as a durable copy.
+      const char* read_ptr = nullptr;
+      size_t read_len = 0;
+      size_t stored_len = 0;
+      ASSERT_EQ(
+          server->RangeDirectForKey(key, 0, v1.size(), io_buf, sizeof(io_buf),
+                                    &read_ptr, &read_len, &stored_len),
+          Status::kOk);
+      ASSERT_TRUE(KvNodeServerWiringTestPeer::Resident(*server, key));
+      ASSERT_TRUE(KvNodeServerWiringTestPeer::DiskCached(*server, key));
+
+      // Keep-first: while LogStore still holds v1, a conflicting duplicate PUT
+      // must keep serving v1 from RAM.
+      ASSERT_EQ(issue_put(key, v_dup), Status::kOk);
+      EXPECT_TRUE(KvNodeServerWiringTestPeer::Resident(*server, key));
+      std::string out;
+      ASSERT_EQ(
+          server->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kRange),
+                                       key, 0, 0, nullptr, 0, &out),
+          Status::kOk);
+      EXPECT_EQ(out, v1);
+
+      // Fill LogStore with unrelated tenant-99 keys until v1 is evicted on disk
+      // while its promoted copy remains in RAM.
+      const std::string filler(512 * 1024, 'f');
+      for (uint64_t idx = 0;
+           idx < 96 && KvNodeServerWiringTestPeer::DiskCached(*server, key);
+           ++idx) {
+        const BlockKey filler_key{50000 + idx, 0, 99u};
+        ASSERT_EQ(KvNodeServerWiringTestPeer::Persist(
+                      *server, filler_key, filler.data(), filler.size()),
+                  Status::kOk);
+      }
+      ASSERT_FALSE(KvNodeServerWiringTestPeer::DiskCached(*server, key))
+          << "LogStore did not evict v1";
+      ASSERT_TRUE(KvNodeServerWiringTestPeer::Resident(*server, key))
+          << "RAM lost v1 before the replacement direct-disk PUT";
+
+      // Replacement PUT must retire the stale RAM durable copy and expose v2.
+      ASSERT_EQ(issue_put(key, v2), Status::kOk);
+      out.clear();
+      ASSERT_EQ(
+          server->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kRange),
+                                       key, 0, 0, nullptr, 0, &out),
+          Status::kOk);
+      EXPECT_EQ(out, v2);
+
+      server.reset();
+      fs::remove_all(dir);
+    }
+  }
+}
+
+// LogStore decorator that simulates Cleaner evicting V1 (generation=1) in the
+// exact TOCTOU window AFTER RetireStaleDurableBeforeDiskPut observed
+// IsCached(key) == true and BEFORE the direct-disk PUT acquires LogStore::mu_
+// to commit V2 (generation=2). ReconcileDurableWithDisk must detect the
+// generation mismatch and retire V1 from RamTier so subsequent reads serve V2.
+class EvictBeforeTargetPutLogStore : public LogStore {
+ public:
+  using LogStore::LogStore;
+
+  void ArmEvictBeforePut(const BlockKey& target) {
+    target_ = target;
+    armed_.store(true, std::memory_order_release);
+  }
+
+  Status Cache(const BlockKey& key, const void* data, size_t len) override {
+    MaybeEvictTargetBeforeCommit(key);
+    return LogStore::Cache(key, data, len);
+  }
+
+  Status CacheDirect(const BlockKey& key, char* data, size_t len,
+                     size_t cap) override {
+    MaybeEvictTargetBeforeCommit(key);
+    return LogStore::CacheDirect(key, data, len, cap);
+  }
+
+  Status Lookup(const BlockKey& key, ValueMetadata* out) const override {
+    lookup_calls_.fetch_add(1, std::memory_order_relaxed);
+    return LogStore::Lookup(key, out);
+  }
+
+  size_t ResetLookupCalls() {
+    return lookup_calls_.exchange(0, std::memory_order_relaxed);
+  }
+
+  size_t lookup_calls() const {
+    return lookup_calls_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  void MaybeEvictTargetBeforeCommit(const BlockKey& key) {
+    if (key == target_ && armed_.exchange(false, std::memory_order_acq_rel)) {
+      const std::string filler(512 * 1024, 'x');
+      for (uint64_t idx = 0; idx < 96 && LogStore::IsCached(target_); ++idx) {
+        const BlockKey filler_key{880000 + idx, 0, 99u};
+        (void)LogStore::Cache(filler_key, filler.data(), filler.size());
+      }
+    }
+  }
+
+  BlockKey target_{};
+  std::atomic<bool> armed_{false};
+  mutable std::atomic<size_t> lookup_calls_{0};
+};
+
+TEST(RamTierWiring,
+     DirectDiskPutReconcilesEvictionBetweenPrecheckAndLogStoreCommit) {
+  for (bool direct_put : {false, true}) {
+    SCOPED_TRACE(direct_put ? "direct" : "tcp");
+    const fs::path dir =
+        fs::temp_directory_path() /
+        ("dfkv_lse_reconcile_gen_" + std::to_string(direct_put) + "_" +
+         std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    EvictBeforeTargetPutLogStore* raw_store = nullptr;
+    DiskCacheGroup::Options options{{dir.string()}, 32ull << 20, "log"};
+    options.engine_factory =
+        [&](const std::string& path,
+            uint64_t capacity) -> std::unique_ptr<StoreEngine> {
+      LogStore::Options opt;
+      opt.dir = path;
+      opt.capacity_bytes = capacity;
+      opt.segment_bytes = 4ull << 20;
+      opt.relocate_pct = 0;
+      bool ok = false;
+      std::unique_ptr<EvictBeforeTargetPutLogStore> store =
+          std::make_unique<EvictBeforeTargetPutLogStore>(opt, &ok);
+      raw_store = store.get();
+      return store;
+    };
+
+    std::unique_ptr<KvNodeServer> server =
+        KvNodeServerWiringTestPeer::Create(std::move(options));
+    ASSERT_TRUE(server->Healthy());
+    ASSERT_NE(raw_store, nullptr);
+    KvNodeServer* node = server.get();
+    KvNodeServerWiringTestPeer::SetRam(
+        *server, [node](const BlockKey& k, char* d, size_t n, size_t) {
+          return KvNodeServerWiringTestPeer::Persist(*node, k, d, n);
+        });
+    KvNodeServerWiringTestPeer::SetWriteBack(*server, false);
+
+    const BlockKey key{9301, 0};
+    const std::string v1(8192, '1');
+    const std::string v2(8192, '2');
+    alignas(4096) static char io_buf[16 * 1024];
+
+    auto issue_put = [&](const BlockKey& k, const std::string& val) {
+      if (direct_put) {
+        std::memcpy(io_buf, val.data(), val.size());
+        return server->CacheDirectForKey(k, io_buf, val.size(), sizeof(io_buf));
+      }
+      std::string ignored;
+      return server->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kCache),
+                                          k, 0, 0, val.data(), val.size(),
+                                          &ignored);
+    };
+
+    ASSERT_EQ(issue_put(key, v1), Status::kOk);
+    const char* read_ptr = nullptr;
+    size_t read_len = 0;
+    size_t stored_len = 0;
+    ASSERT_EQ(
+        server->RangeDirectForKey(key, 0, v1.size(), io_buf, sizeof(io_buf),
+                                  &read_ptr, &read_len, &stored_len),
+        Status::kOk);
+    ASSERT_TRUE(KvNodeServerWiringTestPeer::Resident(*server, key));
+    ASSERT_TRUE(KvNodeServerWiringTestPeer::DiskCached(*server, key));
+
+    raw_store->ArmEvictBeforePut(key);
+    ASSERT_EQ(issue_put(key, v2), Status::kOk);
+
+    std::string out;
+    ASSERT_EQ(server->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kRange),
+                                           key, 0, 0, nullptr, 0, &out),
+              Status::kOk);
+    EXPECT_EQ(out, v2);
+
+    server.reset();
+    fs::remove_all(dir);
+  }
+}
+
+TEST(RamTierWiring,
+     WriteBackFlushPropagatesLogStoreGenerationWithoutExtraLookup) {
+  const fs::path dir =
+      fs::temp_directory_path() /
+      ("dfkv_lse_wb_flush_gen_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  ScopedBenchEnv ram_on("DFKV_RAM_TIER", "on");
+  ScopedBenchEnv ram_bytes("DFKV_RAM_TIER_BYTES", "16777216");
+  ScopedBenchEnv ram_mode("DFKV_RAM_WRITE_MODE", "writeback");
+  ScopedBenchEnv ack_mode("DFKV_PUT_ACK_MODE", "ram");
+
+  EvictBeforeTargetPutLogStore* raw_store = nullptr;
+  DiskCacheGroup::Options options{{dir.string()}, 32ull << 20, "log"};
+  options.engine_factory =
+      [&](const std::string& path,
+          uint64_t capacity) -> std::unique_ptr<StoreEngine> {
+    LogStore::Options opt;
+    opt.dir = path;
+    opt.capacity_bytes = capacity;
+    opt.segment_bytes = 4ull << 20;
+    opt.relocate_pct = 0;
+    bool ok = false;
+    std::unique_ptr<EvictBeforeTargetPutLogStore> store =
+        std::make_unique<EvictBeforeTargetPutLogStore>(opt, &ok);
+    raw_store = store.get();
+    return store;
+  };
+
+  std::unique_ptr<KvNodeServer> server =
+      KvNodeServerWiringTestPeer::Create(std::move(options));
+  ASSERT_TRUE(server->Healthy());
+  ASSERT_NE(raw_store, nullptr);
+  (void)raw_store->ResetLookupCalls();
+
+  const std::string v1(8192, 'a');
+  const std::string v2(8192, 'b');
+  for (uint64_t idx = 0; idx < 16; ++idx) {
+    std::string ignored;
+    ASSERT_EQ(server->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kCache),
+                                           BlockKey{9400 + idx, 0}, 0, 0,
+                                           v1.data(), v1.size(), &ignored),
+              Status::kOk);
+  }
+  ASSERT_TRUE(KvNodeServerWiringTestPeer::Drain(*server));
+  EXPECT_EQ(raw_store->lookup_calls(), 0u)
+      << "production write-back CacheDirectBatch flush must not perform "
+         "extra per-object LogStore::Lookup calls";
+
+  // Verify the generation returned by CacheDirectBatch is active on the
+  // resident RAM entry if a subsequent direct-disk PUT hits the TOCTOU window.
+  KvNodeServerWiringTestPeer::SetWriteBack(*server, false);
+  const BlockKey target{9400, 0};
+  raw_store->ArmEvictBeforePut(target);
+  std::string ignored;
+  ASSERT_EQ(server->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kCache),
+                                         target, 0, 0, v2.data(), v2.size(),
+                                         &ignored),
+            Status::kOk);
+  std::string out;
+  ASSERT_EQ(server->ProcessRequestForKey(static_cast<uint8_t>(WireOp::kRange),
+                                         target, 0, 0, nullptr, 0, &out),
+            Status::kOk);
+  EXPECT_EQ(out, v2);
+
+  server.reset();
+  fs::remove_all(dir);
 }
 
 }  // namespace

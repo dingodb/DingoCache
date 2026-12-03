@@ -244,7 +244,13 @@ class RamTier {
   // worker's whole dequeue rides one lock-amortized (and, with uring, one-
   // submit) store visit -- small-object flushing is IOPS-bound at one
   // synchronous DIO write per key otherwise. Unset = per-item FlushFn.
-  struct FlushItem { BlockKey key; char* data; size_t len; size_t cap; };
+  struct FlushItem {
+    BlockKey key;
+    char* data;
+    size_t len;
+    size_t cap;
+    uint64_t* out_generation = nullptr;
+  };
   using FlushBatchFn =
       std::function<std::vector<Status>(const std::vector<FlushItem>&)>;
   void set_flush_batch(FlushBatchFn fn) { flush_batch_ = std::move(fn); }
@@ -438,6 +444,17 @@ class RamTier {
   // after the disk remove: it takes out a promotion that was installed while
   // the REMOVE was between the tiers. True if a copy was dropped.
   bool DropDurableCopy(const BlockKey& key);
+  // Retires a promoted durable RAM copy whose backing disk record has already
+  // been evicted, before a direct-disk PUT writes a replacement. Probes outside
+  // the shard lock to avoid stalling shard hits, and leaves valid persisted
+  // copies intact for keep-first duplicate PUTs.
+  bool RetireStaleDurableBeforeDiskPut(const BlockKey& key);
+  // Post-PUT reconciliation for direct-disk PUTs: if the backing disk evicted
+  // the prior record in the window between RetireStaleDurableBeforeDiskPut and
+  // the disk PUT commit, the disk now holds a newer generation than the
+  // resident durable RAM copy. Retires any mismatched durable copy; O(1)
+  // shard-locked no-op when no durable copy exists.
+  bool ReconcileDurableWithDisk(const BlockKey& key);
 
 
   // Registers the arena's RDMA MR (set once by the RDMA server after reg_mr).
@@ -606,6 +623,7 @@ class RamTier {
     uint64_t offset = 0;   // global arena offset; ignored for dedicated values
     uint64_t len = 0;      // exact payload length
     uint64_t cap = 0;      // charged/aligned allocation size
+    uint64_t disk_generation = 0;  // backing disk generation when durable
     SlabAllocator::SlotHandle slot_handle;
     AlignedBuffer large;   // non-null iff this entry is outside the arena
     std::shared_ptr<PutCompletion> completion;
