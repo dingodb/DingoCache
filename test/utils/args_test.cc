@@ -118,6 +118,12 @@ TEST(Args, ServerFlagFacadesAllAccepted) {
     EXPECT_TRUE(args.ok()) << "flag " << f << ": " << args.error();
     EXPECT_EQ(args.Get(f, ""), "1") << "flag " << f << " lost its value";
   }
+  const std::set<std::string> ghost_valued = {
+      "--eviction-ghost-capacity-per-disk"};
+  Argv ghost_argv({"prog", "--eviction-ghost-capacity-per-disk", "64"});
+  Args ghost_args(ghost_argv.argc(), ghost_argv.argv(), ghost_valued);
+  EXPECT_TRUE(ghost_args.ok()) << ghost_args.error();
+  EXPECT_EQ(ghost_args.Get("--eviction-ghost-capacity-per-disk", ""), "64");
 }
 
 TEST(Args, MdsFlagFacadesAllAccepted) {

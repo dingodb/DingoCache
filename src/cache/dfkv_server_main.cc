@@ -186,6 +186,7 @@ int main(int argc, char** argv) {
       "  --rdma-recv-chunk-bytes <n>  lazy receive-pool chunk bytes (default 256 MiB; env DFKV_RDMA_RECV_CHUNK_BYTES)\n"
       "  --disk-hash-weight <n>  per-disk vnode multiplier (default 10; env DFKV_DISK_HASH_WEIGHT)\n"
       "  --read-coalesce <0|1>  read-side convoy merge + RAM promotion (default off; env DFKV_READ_COALESCE)\n"
+      "  --eviction-ghost-capacity-per-disk <n>  per-disk LogStore eviction ghost entries (default 0 = off; env DFKV_EVICTION_GHOST_CAPACITY_PER_DISK)\n"
       "  --log <level>        log level: INFO|DEBUG|WARN|ERROR (env DFKV_LOG)\n"
       "  --version, -V        print version and exit\n"
       "  --help, -h           print this help and exit\n"
@@ -210,7 +211,8 @@ int main(int argc, char** argv) {
                    "--slab-reclaim-ms", "--ram-reclaim-ms", "--log",
                    "--mds-registration-timeout-ms", "--max-msg",
                    "--rdma-recv-segment-size", "--rdma-recv-chunk-bytes",
-                   "--disk-hash-weight", "--read-coalesce"});
+                   "--disk-hash-weight", "--read-coalesce",
+                   "--eviction-ghost-capacity-per-disk"});
   std::string dir = args.Get("--dir", "/tmp/dfkv_node");
   std::string rdma_dev = args.Get("--rdma-dev", "");
   std::string mds = args.Get("--mds", "");
@@ -322,6 +324,11 @@ int main(int argc, char** argv) {
   std::string read_coalesce = args.Get("--read-coalesce", "");
   if (!read_coalesce.empty())
     ::setenv("DFKV_READ_COALESCE", read_coalesce.c_str(), 1);
+  if (args.Has("--eviction-ghost-capacity-per-disk")) {
+    const std::string ghost_cap =
+        args.Get("--eviction-ghost-capacity-per-disk", "");
+    ::setenv("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK", ghost_cap.c_str(), 1);
+  }
   // Slab table sync cadence (ms).
   std::string slab_table_sync_ms = args.Get("--slab-table-sync-ms", "");
   if (!slab_table_sync_ms.empty())

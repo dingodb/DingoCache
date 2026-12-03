@@ -874,6 +874,7 @@ WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 �
 | `DFKV_SLAB_WARM_RESTART` | `off`（`auto` / `boot`） | 非干净退出后保留还是清零 slab 缓存 |
 | `--slab-reclaim-ms` / `DFKV_SLAB_RECLAIM_MS` | `50 ms`, `0`=关 | slab 后台回收 tick |
 | `--ram-reclaim-ms` / `DFKV_RAM_RECLAIM_MS` | `10 ms`, `0`=关 | RAM tier 后台回收 tick |
+| `--eviction-ghost-capacity-per-disk` / `DFKV_EVICTION_GHOST_CAPACITY_PER_DISK` | `0`=关 | LogStore 单盘最近自然淘汰 key 诊断窗口条目上限（仅内存环形 LRU，不落盘；见 `docs/METRICS.md`） |
 | `--log` / `DFKV_LOG` | `INFO` | INFO/DEBUG/WARN/ERROR，大小写均可；不认识的词按 INFO 并在 stderr 提示 |
 | `--max-msg`（或 `DFKV_RDMA_MAX_PAYLOAD_BYTES`） | `32 MiB` | 单笔 payload 硬上限（RDMA 与 TCP 数据路径同受此限） |
 | `--version, -V` / `--help` | — | 打印版本/帮助并退出 |

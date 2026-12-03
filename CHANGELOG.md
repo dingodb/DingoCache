@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- LogStore (`--eviction-ghost-capacity-per-disk` /
+  `DFKV_EVICTION_GHOST_CAPACITY_PER_DISK`, default `0` = off): bounded per-disk
+  eviction ghost history (`DiskEvictionGhost`) for miss-vs-eviction
+  correlation, per-disk `dfkv_lse_evicted_unread_total` (admissions of the
+  current run), `dfkv_lse_inline_evicted_records_total`, and
+  `dfkv_lse_relocated_reread_total` counters, plus `dfkv_disk_route_probe` and
+  `deploy/validation/lse_prefix_replay_smoke.py`.
 - Server RAM tier: direct-disk PUTs (write-around and tenant-quota or capacity
   bypasses) now retire stale promoted RAM durable copies once their backing
   `LogStore` record has been evicted or superseded, and `CacheDirectBatch`

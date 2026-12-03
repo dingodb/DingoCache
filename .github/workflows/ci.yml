@@ -193,7 +193,7 @@ jobs:
             -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread
           cmake --build build-tsan -j
       - name: Run C++ suites under TSan (python excluded — ctypes dlopen)
-        run: TSAN_OPTIONS=halt_on_error=1:allocator_may_return_null=1 ctest --test-dir build-tsan -E 'python_plugin|python_hicache_device_direct' --output-on-failure --timeout 300
+        run: TSAN_OPTIONS=halt_on_error=1:allocator_may_return_null=1 ctest --test-dir build-tsan -E 'python_plugin|python_hicache_device_direct|python_lse_prefix_replay' --output-on-failure --timeout 300
 
   etcd-mds:
     name: MDS and membership against a real etcd
@@ -294,7 +294,7 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-asan -j
-      # Excluded as under TSan: the two tests that load libdfkv.so into Python
+      # Excluded as under TSan: the three tests that load libdfkv.so into Python
       # through ctypes, without the sanitizer runtime. Leak checking is off:
       # the gate is memory errors and undefined behaviour. The three
       # descriptor-exhaustion tests run the process out of file descriptors;
@@ -307,7 +307,7 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0:allocator_may_return_null=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: ctest --test-dir build-asan -E '^(python_plugin|python_hicache_device_direct|.*\.DescriptorExhaustionBacksOffAndRecovers)$' --output-on-failure --timeout 300 -j
+        run: ctest --test-dir build-asan -E '^(python_plugin|python_hicache_device_direct|python_lse_prefix_replay|.*\.DescriptorExhaustionBacksOffAndRecovers)$' --output-on-failure --timeout 300 -j
 
   rdma-compile:
     name: RDMA build (compile-check)

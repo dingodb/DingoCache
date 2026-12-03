@@ -492,6 +492,32 @@ class StoreEngine {
   virtual void EngineMetrics(std::vector<EngineMetric>* out) const {
     (void)out;
   }
+
+  // Pre-read snapshot captured on the routed disk before evaluating RAM,
+  // coalescing, or disk state, and committed only when a read finishes as
+  // Status::kNotFound. Engines without eviction ghost tracking keep the
+  // zero-cost disabled defaults.
+  struct EvictionGhostReadWitness {
+    enum class Result : unsigned char {
+      kDisabled = 0,
+      kUnavailable = 1,
+      kNoHistory = 2,
+      kHistory = 3,
+    };
+    size_t disk_index = 0;
+    Result result = Result::kDisabled;
+    uint64_t age_sec = 0;
+  };
+  virtual bool TracksEvictionGhost() const { return false; }
+  virtual EvictionGhostReadWitness CaptureEvictionGhostRead(
+      const BlockKey& key) const {
+    (void)key;
+    return {};
+  }
+  virtual void RecordEvictionGhostMiss(
+      const EvictionGhostReadWitness& witness) {
+    (void)witness;
+  }
 };
 
 }  // namespace dfkv
