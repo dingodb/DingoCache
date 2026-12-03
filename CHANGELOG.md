@@ -12,10 +12,12 @@
   schema v3 shard axis; other models keep the layer range. Upgrading is a
   cold start for such deployments only; their old objects are never read.
   A later PP stage whose primary pool states `start_layer` 0 without a
-  state pool (e.g. a hybrid SWA model) now fails at startup instead of
-  colliding, and `pp_share_boundaries` refuses a hybrid linear-attention
+  state pool (e.g. a hybrid SWA model) now refuses to build keys instead of
+  colliding: at startup where SGLang calls `on_host_pools_registered()`, else
+  at the first key. `pp_share_boundaries` refuses a hybrid linear-attention
   model. The init log names the PP rank; the stage key and
-  `SGLANG_PP_LAYER_PARTITION` are logged once the pools are registered.
+  `SGLANG_PP_LAYER_PARTITION` are logged once, when the stage key is first
+  settled.
 
 ## 2.46.0 — 2026-12-03
 

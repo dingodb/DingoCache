@@ -330,7 +330,7 @@ MHA 草稿）写 `tp(份数, 序号)`：份数必须写，否则 TP4 与 TP8 的
 `start_layer` 都是 0，没有池给出 stage 的绝对层号，所以 PP 写 `pp(pp_size, pp_rank)`；
 共享 tenant 的这类部署须用相同的 PP 层划分（`SGLANG_PP_LAYER_PARTITION`）。
 其他模型若在 `pp_rank > 0` 的 stage 上主池报 `start_layer=0`（层号同样是 stage 内的，
-如 SWA 混合模型的子池），插件启动即报错，不生成会跨 stage 碰撞的 key；
+如 SWA 混合模型的子池），插件拒绝生成会跨 stage 碰撞的 key：SGLang 调用 `on_host_pools_registered()` 时启动即报错，没有这个 hook 的 SGLang 在首次建 key 时报错；
 `pp_share_boundaries` 遇到混合线性注意力模型同样拒绝启动。DP 不进任何 key。LMCache 仍用下述 v2
 对象 key：
 
