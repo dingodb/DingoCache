@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- RDMA server: `DFKV_RDMA_IDLE_MS` is now enforced while a connection has
+  reply SENDs in flight or receives queued. Such a connection was polled with
+  short CQ waits that never counted toward the idle deadline, so a client that
+  stopped posting receives (its QP still up) held the connection, and its
+  slots, forever. The deadline now runs from the connection's last activity
+  in both the `io_uring` and synchronous serve loops; `0` still disables idle
+  reclaim, and a connection waiting on a disk read or a grant is not reclaimed.
+
 ## 2.47.0 — 2026-12-03
 
 - HiCache: the PP stages of a hybrid linear-attention model (KDA/Mamba, e.g.
