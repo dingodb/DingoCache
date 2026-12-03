@@ -1786,6 +1786,11 @@ Status KvNodeServer::ProcessRequestForKey(
       // the PUT/REMOVE completion order and the op-26 view agree.
       std::unique_lock<std::mutex> write_key_lock;
       if (write_memory_) write_key_lock = MemoryKey(key);
+      // Same-key PUTs hold this lock: without it a PUT could publish to RAM
+      // between the RAM remove and the disk remove below, and the disk
+      // remove would then delete that PUT's flushed copy, leaving RAM and
+      // disk split.
+      const PutKeyLock put_key_lock = LockPutKey(key);
       const RemoveReadFenceGuard read_fence(this, key);
       // A parked RETAIN SET goes first: forgotten after the RAM remove, it
       // could be one made for the next value of the key.
