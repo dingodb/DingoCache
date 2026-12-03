@@ -44,7 +44,7 @@ sanitize-test:
 	# ctypes cannot safely dlopen an ASan-instrumented libdfkv into stock Python.
 	ASAN_OPTIONS=detect_leaks=1:allocator_may_return_null=1 UBSAN_OPTIONS=halt_on_error=1 \
 		$(CTEST) --test-dir $(BUILD_DIR)-sanitize --output-on-failure -j$(JOBS) \
-		-E '^python_plugin$$'
+		-E '^(python_plugin|python_hicache_device_direct|python_lse_prefix_replay)$$'
 
 ci: build test
 

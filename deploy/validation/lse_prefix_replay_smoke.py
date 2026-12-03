@@ -745,6 +745,8 @@ def run_smoke(
 
         proc.terminate()
         exit_rc = proc.wait(timeout=15)
+        if proc.stdout is not None:
+            proc.stdout.close()
         proc = None
         if exit_rc != 0:
             raise RuntimeError(f"dfkv_server exited non-zero on stop: {exit_rc}")
@@ -883,13 +885,16 @@ def run_smoke(
             poller.stop()
         if client is not None:
             client.close()
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
         for child in log_dir.glob("*"):
             child.unlink(missing_ok=True)
         log_dir.rmdir()

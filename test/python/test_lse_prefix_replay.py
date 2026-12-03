@@ -181,39 +181,68 @@ class DiskRouteProbeAndLseReplayTest(unittest.TestCase):
             if not (build_dir / name).exists():
                 self.skipTest(f"{name} not built in {build_dir}")
 
+        # Probe ctypes dlopen in a child process first: an ASan-instrumented
+        # libdfkv.so aborts the host Python interpreter inside dlopen() when
+        # libasan is not initial-exec preloaded, and a TSan-instrumented
+        # libdfkv.so fails dlopen() with static TLS exhaustion.
+        lib_path = build_dir / "libdfkv.so"
+        dlopen_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import ctypes, sys; ctypes.CDLL(sys.argv[1])",
+                str(lib_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if dlopen_probe.returncode != 0:
+            diag = f"{dlopen_probe.stdout}\n{dlopen_probe.stderr}".lower()
+            if any(
+                marker in diag
+                for marker in (
+                    "asan",
+                    "tsan",
+                    "sanitizer",
+                    "static tls block",
+                )
+            ):
+                self.skipTest(
+                    "sanitizer-instrumented libdfkv.so cannot be dlopened into "
+                    f"stock Python without preload: {dlopen_probe.stderr.strip()}"
+                )
+            self.fail(
+                f"ctypes failed to load {lib_path} "
+                f"(rc={dlopen_probe.returncode}): {dlopen_probe.stderr}"
+            )
+
         with tempfile.TemporaryDirectory(prefix="dfkv_lse_replay_") as root:
             root_path = Path(root)
             disks = [root_path / f"d{i}" for i in range(3)]
             report_file = root_path / "report.json"
-            try:
-                summary = smoke.run_smoke(
-                    build_dir=build_dir,
-                    cache_dirs=disks,
-                    transport="tcp",
-                    slab_write="buffered",
-                    ram_tier="off",
-                    relocate_pct=10,
-                    retain_ttl_s=120,
-                    workers=2,
-                    metrics_poll_ms=50,
-                    per_disk_cap_bytes=32 << 20,
-                    block_bytes=524288,
-                    ghost_capacity=128,
-                    sessions=2,
-                    shared_prefix_blocks=3,
-                    turn_blocks=2,
-                    turns=3,
-                    noise_waves=3,
-                    noise_blocks_per_wave=32,
-                    report_path=report_file,
-                )
-            except OSError as exc:
-                msg = str(exc)
-                if "Sanitizer" in msg or "sanitizer" in msg or "asan" in msg:
-                    self.skipTest(
-                        f"sanitizer shared library requires preload: {msg}"
-                    )
-                raise
+            summary = smoke.run_smoke(
+                build_dir=build_dir,
+                cache_dirs=disks,
+                transport="tcp",
+                slab_write="buffered",
+                ram_tier="off",
+                relocate_pct=10,
+                retain_ttl_s=120,
+                workers=2,
+                metrics_poll_ms=50,
+                per_disk_cap_bytes=32 << 20,
+                block_bytes=524288,
+                ghost_capacity=128,
+                sessions=2,
+                shared_prefix_blocks=3,
+                turn_blocks=2,
+                turns=3,
+                noise_waves=3,
+                noise_blocks_per_wave=32,
+                report_path=report_file,
+            )
 
             self.assertTrue(report_file.is_file())
             self.assertEqual(summary["relocate_pct"], 10)
