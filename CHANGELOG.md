@@ -18,9 +18,13 @@
   model. The init log names the PP rank; the stage key and
   `SGLANG_PP_LAYER_PARTITION` are logged once, when the stage key is first
   settled.
-- Isolate `ReadCoalescer` flights and recurrence tombstones across `kRemove`
-  boundaries via per-stripe fence epochs so post-remove readers never join an
-  in-flight pre-remove read or observe deleted/superseded bytes.
+- Server read coalescing (`--read-coalesce`): a read that starts after a
+  `kRemove` of its key completes no longer joins a read of that key in flight
+  since before the remove, so it no longer returns the removed value (or the
+  value before a remove-and-rewrite). Flights and recurrence tombstones carry
+  a per-stripe fence epoch; while a remove is running on the stripe, reads
+  are not coalesced. An overwrite by `kPut` without a remove is unchanged:
+  it stays the store-level race it was.
 
 ## 2.46.0 — 2026-12-03
 
