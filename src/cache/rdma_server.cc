@@ -2882,6 +2882,17 @@ void RdmaServer::Serve(
   };
   bool fail = false;
   const int idle_ms = ServerIdleMs();
+  // A short CQ wait is only a progress probe, not a new idle interval. Pending
+  // receives or SENDs must not exempt a silent peer from the configured limit.
+  // Check only empty verbs waits; in-flight disk reads retain their drain path.
+  const auto idle_expired = [&]() -> bool {
+    if (idle_ms <= 0) return false;
+    const uint64_t last_active =
+        ep.last_active_us_.load(std::memory_order_relaxed);
+    const uint64_t now = SteadyUs();
+    return now >= last_active &&
+           now - last_active >= static_cast<uint64_t>(idle_ms) * 1000;
+  };
   // A grant the client has yet to use (a GET's READY before its RELEASE, a
   // PUT lease before its window, a multi-window PUT before its next window)
   // keeps its pin or staging range for as long as the connection lives. A
@@ -3561,9 +3572,7 @@ void RdmaServer::Serve(
         break;
       }
       if (g == 0) {
-        if (posted_sends != 0 || revoking_slots != 0 ||
-            reorder_cq_for_test_ || grant_wait || disk_wait)
-          continue;
+        if (disk_wait || grant_wait || !idle_expired()) continue;
         idle_reclaims_.fetch_add(1, std::memory_order_relaxed);
         exit_reason = "idle_reclaim";
         break;
@@ -3679,9 +3688,7 @@ sync_serve_loop:;
       ep.last_active_us_.store(SteadyUs(), std::memory_order_relaxed);
     if (g >= 0 && grant_expired(grants)) break;
     if (g == 0) {
-      if (pending_recv_count != 0 || deferred_for_test ||
-          has_window_send_work || grant_wait)
-        continue;
+      if (grant_wait || !idle_expired()) continue;
       idle_reclaims_.fetch_add(1, std::memory_order_relaxed);
       break;
     }
