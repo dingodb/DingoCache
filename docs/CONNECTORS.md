@@ -314,9 +314,9 @@ u32le(len(shard)) || shard            # 完整副本时 len=0
 u32le(group)
 u32le(len(component)) || component
 
-shard = (u32le(len(axis)) || axis || u32le(a) || u32le(b))*，按 tp, pcp, dcp, layers 顺序
-  tp/pcp/dcp: a = 切分份数(>=2), b = 本份序号
-  layers:     [a, b) 为 PP stage 的绝对层号区间
+shard = (u32le(len(axis)) || axis || u32le(a) || u32le(b))*，按 tp, pcp, dcp, pp, layers 顺序
+  tp/pcp/dcp/pp: a = 切分份数(>=2), b = 本份序号
+  layers:        [a, b) 为 PP stage 的绝对层号区间
 ```
 
 每个 rank 都持有相同字节的对象（MLA latent、DSA indexer、MLA 草稿、DeepSeek V4
@@ -325,7 +325,10 @@ PCP1/DPA8，P 与 D）寻址同一对象。按头切分的对象（MHA/GQA K/V�
 MHA 草稿）写 `tp(份数, 序号)`：份数必须写，否则 TP4 与 TP8 的同号 rank 对象等长、
 内容不同。vLLM 的 GQA 在 KV 头数少于 TP 时，份数是不同头组的个数，同一头组在不同 TP
 下 key 相同。vLLM 的 PCP/DCP 与 SGLang 的 DCP 按 token 切分，坐标保留。PP 写层区间而
-不是 `pp_rank`，stage 边界相同的部署之间也共享。DP 不进任何 key。LMCache 仍用下述 v2
+不是 `pp_rank`，stage 边界相同的部署之间也共享。例外是 SGLang 的混合线性注意力模型
+（KDA/Mamba，如 Kimi-K3.1）：主 KV 池是混合池里只含全注意力层的稠密子池，每个 stage 的
+`start_layer` 都是 0，没有池给出 stage 的绝对层号，所以 PP 写 `pp(pp_size, pp_rank)`；
+共享 tenant 的这类部署须用相同的 PP 层划分（`SGLANG_PP_LAYER_PARTITION`）。DP 不进任何 key。LMCache 仍用下述 v2
 对象 key：
 
 ```
