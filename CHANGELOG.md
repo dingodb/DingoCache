@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.46.0 — 2026-12-03
+
 - New wire op `kExistBatch` (op 27): existence of up to 1024 keys of one
   tenant in one request, lookups only (no retention refresh), on the TCP
   lane and the RDMA control lane. `BatchExist` sends one request per node
