@@ -1585,6 +1585,7 @@ class DfkvHiCache(HiCacheStorage):
             self._pool_component_names = {}
         if not hasattr(self, "_pool_replicated"):
             self._pool_replicated = {}
+        stage_local = False
         try:
             page_size = int(getattr(host_pool, "page_size", 1))
             if page_size <= 0:
@@ -1641,7 +1642,7 @@ class DfkvHiCache(HiCacheStorage):
                         "pp_share_boundaries needs absolute layer numbers; "
                         "the pools of a hybrid linear-attention model have "
                         "none")
-                self._stage_local_layers = True
+                stage_local = True
                 names = [f"conv{i}" for i in range(
                     len(getattr(host_pool, "conv_state_elem_sizes") or []))]
                 if int(getattr(host_pool, "temporal_state_elem_size", 0)) > 0:
@@ -1702,6 +1703,8 @@ class DfkvHiCache(HiCacheStorage):
         self._pool_component_names[name] = tuple(names)
         self._pool_replicated[name] = replicated
         self.registered_pools[name] = host_pool
+        if stage_local:
+            self._stage_local_layers = True
         getattr(self, "_pool_logical", {}).pop(name, None)
         with access_log("pool_components",
                         lambda: f"{self._alog_tag} {name}") as result:
@@ -2103,11 +2106,23 @@ class DfkvHiCache(HiCacheStorage):
         if layers is not None:
             shard.append(("layers",) + tuple(layers))
         elif self.enable_pp:
-            if getattr(self, "_stage_local_layers", False):
-                shard.append(("pp", self.pp_size, self.pp_rank))
-            else:
-                shard.append(("layers",) + self._stage_layers())
+            shard.append(self._stage_key())
         return tuple(shard)
+
+    def _stage_key(self) -> tuple:
+        """The shard coordinate naming this PP stage, logged the first time.
+
+        A stage whose pools number layers within it is named by PP (hybrid
+        linear-attention model) or refused (see _stage_layers)."""
+        if getattr(self, "_stage_local_layers", False):
+            key = ("pp", self.pp_size, self.pp_rank)
+        else:
+            key = ("layers",) + self._stage_layers()
+        if not getattr(self, "_stage_key_logged", False):
+            self._stage_key_logged = True
+            _log.info("dfkv: PP stage key %s SGLANG_PP_LAYER_PARTITION=%s",
+                      key, os.environ.get("SGLANG_PP_LAYER_PARTITION"))
+        return key
 
     def _stage_layers(self) -> tuple[int, int]:
         """Absolute [begin, end) layer range of this PP stage's pools."""
@@ -2128,16 +2143,11 @@ class DfkvHiCache(HiCacheStorage):
         return layers
 
     def on_host_pools_registered(self) -> None:
-        """SGLang's initial pool registration is over: settle how a PP stage
-        is named, failing at startup rather than at the first transfer."""
-        if not self.enable_pp:
-            return
-        if getattr(self, "_stage_local_layers", False):
-            stage = f"pp={self.pp_rank}/{self.pp_size} (hybrid, stage-local layers)"
-        else:
-            stage = "layers=[%d,%d)" % self._stage_layers()
-        _log.info("dfkv: PP stage key %s SGLANG_PP_LAYER_PARTITION=%s",
-                  stage, os.environ.get("SGLANG_PP_LAYER_PARTITION"))
+        """SGLang's initial pool registration is over (a hook of newer SGLang
+        builds): settle how a PP stage is named now, failing at startup
+        rather than at the first key."""
+        if self.enable_pp:
+            self._stage_key()
 
     def _note_stage_layers(self, host_pool) -> None:
         """Record the PP stage's absolute layer range from its primary pool:

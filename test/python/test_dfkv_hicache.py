@@ -1255,6 +1255,23 @@ class DingoFSHiCacheTest(unittest.TestCase):
         self.assertTrue((pool0_r.buf[0:self.PAGE_BYTES] == 0xAA).all(),
                         "pp_rank=0 payload clobbered by pp_rank=1")
 
+    def test_failed_state_pool_registration_leaves_the_stage_key(self):
+        # The hybrid marker is committed with the pool: a state pool whose
+        # layout is rejected does not rename the stage.
+        members, _, _ = self._node("hybridbad")
+        kv = FakeMlaPool(1, self.PAGE_BYTES, self.PAGE_SIZE)
+        kv.start_layer, kv.layer_num = 0, 6
+        st = self._plugin(self._cfg(members, model="kimi-k31",
+                                    pp_rank=0, pp_size=4), kv)
+        bad = FakeHybridStatePool(1, 4096, 512, self.PAGE_SIZE)
+        meta = bad.get_page_buffer_meta
+        bad.get_page_buffer_meta = lambda idx: tuple(
+            part + part[:1] for part in meta(idx))  # 3 objects, 2 names
+        with self.assertRaisesRegex(RuntimeError, "physical layout"):
+            st.register_mem_host_pool_v2(bad, "mamba")
+        self.assertFalse(getattr(st, "_stage_local_layers", False))
+        self.assertEqual(st._shard(True), (("layers", 0, 6),))
+
     def test_hybrid_pp_stages_isolate_on_same_page_hash(self):
         # Kimi-K3.1 PP4: SGLang's primary pool of a hybrid linear-attention
         # model is the dense full-attention child, start_layer=0 on every
