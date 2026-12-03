@@ -459,6 +459,7 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
         lo.capacity_bytes = disk_capacity;
         lo.direct_writes = slab_direct;
         lo.defer_activation = true;
+        lo.eviction_ghost_capacity = opt.eviction_ghost_capacity_per_disk;
         LogStore::ApplyEnvironment(&lo);
         opened[i].store = std::make_unique<LogStore>(lo);
       } else if (disk_engine[i] == "slab") {
@@ -569,6 +570,7 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
     by_id_[canonical_dirs[i]] = i;
     ids_.push_back(dir);
     canonical_ids_.push_back(canonical_dirs[i]);
+    if (store->TracksEvictionGhost()) tracks_eviction_ghost_ = true;
     disks_.push_back(std::move(store));
     ring_.AddNode(canonical_ids_.back(), disk_weight_);
   }
@@ -1776,6 +1778,28 @@ std::vector<SlabAllocator::ClassStat> DiskCacheGroup::SlabClasses() const {
 bool DiskCacheGroup::IsCached(const BlockKey& key) const {
   StoreEngine* d = Route(key);
   return d != nullptr && d->IsCached(key);
+}
+
+StoreEngine::EvictionGhostReadWitness DiskCacheGroup::CaptureEvictionGhostRead(
+    const BlockKey& key) const {
+  if (!tracks_eviction_ghost_) return {};
+  const size_t idx = RouteIndex(key);
+  if (idx == kInvalidDisk || idx >= disks_.size()) return {};
+  StoreEngine::EvictionGhostReadWitness witness =
+      disks_[idx]->CaptureEvictionGhostRead(key);
+  witness.disk_index = idx;
+  return witness;
+}
+
+void DiskCacheGroup::RecordEvictionGhostMiss(
+    const StoreEngine::EvictionGhostReadWitness& witness) {
+  if (!tracks_eviction_ghost_ ||
+      witness.result ==
+          StoreEngine::EvictionGhostReadWitness::Result::kDisabled ||
+      witness.disk_index >= disks_.size()) {
+    return;
+  }
+  disks_[witness.disk_index]->RecordEvictionGhostMiss(witness);
 }
 
 uint64_t DiskCacheGroup::UsedBytes() const {

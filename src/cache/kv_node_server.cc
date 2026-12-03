@@ -1581,10 +1581,17 @@ Status KvNodeServer::LookupForKey(const BlockKey& key,
 
 
 Status KvNodeServer::LookupForGet(const BlockKey& key) {
+  size_t ram_len = 0;
+  if (ram_ && ram_->Lookup(key, &ram_len)) {
+    return Status::kOk;
+  }
+  const StoreEngine::EvictionGhostReadWitness ghost_read =
+      group_.CaptureEvictionGhostRead(key);
   ValueMetadata metadata;
-  const Status st = LookupForKey(key, &metadata);
+  const Status st = group_.Lookup(key, &metadata);
   if (st == Status::kNotFound) {
     cache_miss_.fetch_add(1, std::memory_order_relaxed);
+    group_.RecordEvictionGhostMiss(ghost_read);
     if (ram_) ram_->NoteMiss();
   }
   return st;
@@ -1674,6 +1681,8 @@ Status KvNodeServer::ProcessRequestForKey(
         }
       }
       if (!ram_served) {
+        const StoreEngine::EvictionGhostReadWitness ghost_read =
+            group_.CaptureEvictionGhostRead(key);
         const uint64_t fence_epoch = CaptureReadFenceEpoch(key);
         // length==0 stays on the plain path: its scratch would have to be
         // sized at the max-value worst case (a 64 MiB zeroed allocation per
@@ -1736,6 +1745,7 @@ Status KvNodeServer::ProcessRequestForKey(
           bytes_read_.fetch_add(out_data->size(), std::memory_order_relaxed);
         } else if (st == Status::kNotFound) {
           cache_miss_.fetch_add(1, std::memory_order_relaxed);
+          group_.RecordEvictionGhostMiss(ghost_read);
         } else if (st == Status::kIOError) {
           get_io_err_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -2110,6 +2120,8 @@ Status KvNodeServer::RangeIntoForKey(const BlockKey& key, uint64_t offset,
       return Status::kOk;
     }
   }
+  const StoreEngine::EvictionGhostReadWitness ghost_read =
+      group_.CaptureEvictionGhostRead(key);
   Status st;
   const uint64_t fence_epoch = CaptureReadFenceEpoch(key);
   if (coalesce_enabled_ && IsReadFenceStable(fence_epoch)) {
@@ -2129,6 +2141,7 @@ Status KvNodeServer::RangeIntoForKey(const BlockKey& key, uint64_t offset,
     bytes_read_.fetch_add(*out_len, std::memory_order_relaxed);
   } else if (st == Status::kNotFound) {
     cache_miss_.fetch_add(1, std::memory_order_relaxed);
+    group_.RecordEvictionGhostMiss(ghost_read);
   } else if (st == Status::kIOError) {
     get_io_err_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -2249,6 +2262,8 @@ Status KvNodeServer::RangeDirectForKey(
       return Status::kOk;
     }
   }
+  const StoreEngine::EvictionGhostReadWitness ghost_read =
+      group_.CaptureEvictionGhostRead(key);
   // Promotion needs the same read's full length even when the caller omits it,
   // and which disk value it reads, taken before the read.
   size_t stored_len = 0;
@@ -2297,6 +2312,7 @@ Status KvNodeServer::RangeDirectForKey(
       ram_->PutDurable(key, *out_data, *out_len, generation);
   } else if (st == Status::kNotFound) {
     cache_miss_.fetch_add(1, std::memory_order_relaxed);
+    group_.RecordEvictionGhostMiss(ghost_read);
   } else if (st == Status::kIOError) {
     get_io_err_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -2366,6 +2382,9 @@ PreparedRead KvNodeServer::PrepareReadForKey(
       read_coalescer_.InFlight(key, offset, length, fence_epoch))
     return PreparedRead::Result(Status::kInvalid);
 
+  const StoreEngine::EvictionGhostReadWitness ghost_read =
+      group_.CaptureEvictionGhostRead(key);
+
   // Which disk value is read, taken before the read: a promotion is installed
   // only if the disk still holds that value when it lands.
   const uint64_t generation = ram_ ? DiskGeneration(key) : 0;
@@ -2374,6 +2393,7 @@ PreparedRead KvNodeServer::PrepareReadForKey(
       group_.RangeDirectPrep(key, offset, length, staging_cap, &lease);
   if (st == Status::kNotFound) {
     cache_miss_.fetch_add(1, std::memory_order_relaxed);
+    group_.RecordEvictionGhostMiss(ghost_read);
   } else if (st == Status::kIOError) {
     get_io_err_.fetch_add(1, std::memory_order_relaxed);
   }

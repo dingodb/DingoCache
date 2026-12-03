@@ -70,6 +70,8 @@ class DiskCacheGroup {
     // uses WriteDiskRingRecord; false treats that disk as failed.
     std::function<bool(size_t disk, const DiskRingRecord&)>
         ring_record_write_for_test{};
+    // Bounded per-disk eviction ghost capacity (0 = read env or disabled).
+    size_t eviction_ghost_capacity_per_disk = 0;
   };
 
   explicit DiskCacheGroup(Options opt);
@@ -246,6 +248,11 @@ class DiskCacheGroup {
     const size_t index = RouteIndex(key);
     return index == kInvalidDisk ? DiskCount() : index;
   }
+  bool TracksEvictionGhost() const { return tracks_eviction_ghost_; }
+  StoreEngine::EvictionGhostReadWitness CaptureEvictionGhostRead(
+      const BlockKey& key) const;
+  void RecordEvictionGhostMiss(
+      const StoreEngine::EvictionGhostReadWitness& witness);
 
  private:
   static constexpr size_t kInvalidDisk = std::numeric_limits<size_t>::max();
@@ -325,6 +332,7 @@ class DiskCacheGroup {
   std::vector<const DiskSlabStore*> slab_of_disk_;
   bool has_slab_ = false;
   bool slab_balance_ = false;  // DFKV_SLAB_BALANCE
+  bool tracks_eviction_ghost_ = false;
   std::unordered_map<std::string, size_t> by_id_;  // disk id -> stable index
   std::vector<std::string> ids_;                   // stable index -> disk id
   std::vector<std::string> canonical_ids_;         // CanonicalDiskId(ids_[i])

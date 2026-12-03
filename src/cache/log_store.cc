@@ -14,8 +14,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
+#include <new>
 #include <random>
 
+#include "common/config_dump.h"
 #include "common/version.h"
 #include "utils/crc32c.h"
 #include "utils/env_parse.h"
@@ -373,6 +376,16 @@ void LogStore::ApplyEnvironment(Options* o) {
   o->retain_max_pct = static_cast<uint32_t>(env("DFKV_RETAIN_MAX_PCT", 60, 0, 95));
   o->retain_persist_min_delta_s =
       static_cast<uint32_t>(env("DFKV_RETAIN_PERSIST_MIN_DELTA_S", 60, 0, 86400));
+  {
+    envparse::U64Spec spec;
+    spec.fallback = o->eviction_ghost_capacity;
+    spec.max = std::numeric_limits<size_t>::max();
+    spec.zero_means = "eviction ghost off";
+    o->eviction_ghost_capacity = static_cast<size_t>(
+        envparse::EnvU64("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK", spec));
+    config_dump::RecordResolved("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK",
+                                std::to_string(o->eviction_ghost_capacity));
+  }
 }
 
 bool LogStore::GeometryFor(uint64_t capacity, uint64_t segment_override,
@@ -493,6 +506,10 @@ LogStore::LogStore(Options opt, bool* ok) : opt_(std::move(opt)) {
       return SetError(error);
     return InitStore(g);
   }();
+  if (ok_ && opt_.eviction_ghost_capacity != 0) {
+    eviction_ghost_ = std::make_unique<DiskEvictionGhost>(
+        opt_.eviction_ghost_capacity, GhostNowSec());
+  }
   if (ok_ && !opt_.defer_activation) ok_ = Activate();
   if (ok) *ok = ok_;
 }
@@ -534,6 +551,36 @@ uint32_t LogStore::Now() const {
       std::chrono::duration_cast<std::chrono::seconds>(
           std::chrono::system_clock::now().time_since_epoch())
           .count());
+}
+
+uint64_t LogStore::GhostNowSec() const {
+  if (opt_.clock) return static_cast<uint64_t>(opt_.clock());
+  static const std::chrono::steady_clock::time_point kEpoch =
+      std::chrono::steady_clock::now();
+  const std::chrono::steady_clock::duration elapsed =
+      std::chrono::steady_clock::now() - kEpoch;
+  if (elapsed <= std::chrono::steady_clock::duration::zero()) return 0;
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::seconds>(elapsed).count());
+}
+
+void LogStore::RecordEvictionGhostLocked(const BlockKey& key) {
+  if (!eviction_ghost_) return;
+  const uint64_t settled_at_sec = GhostNowSec();
+  // Eviction ghost history is optional observability metadata; contain STL node
+  // allocation failure here so segment reclaim and inline eviction never abort
+  // or propagate std::bad_alloc into storage paths.
+  try {
+    if (eviction_ghost_->RecordEviction(key, settled_at_sec)) {
+      ++ghost_recorded_;
+    } else {
+      eviction_ghost_->NoteDroppedEviction(std::nullopt);
+      ++ghost_dropped_;
+    }
+  } catch (const std::bad_alloc&) {
+    eviction_ghost_->NoteDroppedEviction(settled_at_sec);
+    ++ghost_dropped_;
+  }
 }
 
 std::string LogStore::SegmentPath(uint32_t index) const {
@@ -1120,6 +1167,10 @@ bool LogStore::ResetToEmpty() {
     s.live = s.shadows = 0;
     s.protected_bytes = 0;
     free_.push_back(i);
+  }
+  if (opt_.eviction_ghost_capacity != 0) {
+    eviction_ghost_ = std::make_unique<DiskEvictionGhost>(
+        opt_.eviction_ghost_capacity, GhostNowSec());
   }
   ++stats_.journal_resets;
   DFKV_LOG_WARN("lse: " + opt_.dir + ": store reset to empty");
@@ -1925,6 +1976,7 @@ Status LogStore::FinishPutLocked(Lock& lk, PutState* ps, bool written, int err,
       e.inline_at =
           (ps->h.flags & lse::kRecordFlagInline) ? ps->h.header_len : uint16_t(0);
       e.write_lsn = ps->h.generation;
+      e.admitted_this_run = true;
       index_[key] = e;
       ++segments_[segment].live;
       used_bytes_ += ps->footprint;
@@ -2198,7 +2250,8 @@ bool LogStore::RelocationBudgetLocked(uint64_t bytes) const {
   return window_relocated_bytes_ + bytes <= allowed;
 }
 
-void LogStore::EvictLocked(const BlockKey& key, bool protected_eviction) {
+void LogStore::EvictLocked(const BlockKey& key, bool protected_eviction,
+                           bool corrupt_drop, bool inline_reclaim) {
   auto it = index_.find(key);
   if (it == index_.end()) return;
   const Entry e = it->second;
@@ -2209,6 +2262,11 @@ void LogStore::EvictLocked(const BlockKey& key, bool protected_eviction) {
   ++stats_.records_evicted;
   stats_.evicted_bytes += e.value_len;
   if (protected_eviction) ++stats_.protected_evictions;
+  if (!corrupt_drop) {
+    if (e.admitted_this_run && !e.ever_read) ++stats_.evicted_unread;
+    if (inline_reclaim) ++stats_.inline_evicted_records;
+    RecordEvictionGhostLocked(key);
+  }
 }
 
 void LogStore::FinishReclaimLocked(uint32_t victim, uint64_t old_incarnation) {
@@ -2320,7 +2378,7 @@ bool LogStore::RelocateOne(Lock& lk, const BlockKey& key, const Entry& e) {
                     std::to_string(e.loc.segment) + " block " +
                     std::to_string(e.loc.offset_blocks) +
                     " failed its check; evicted");
-      EvictLocked(key, false);
+      EvictLocked(key, false, /*corrupt_drop=*/true);
     }
     return true;
   }
@@ -2337,6 +2395,7 @@ bool LogStore::RelocateOne(Lock& lk, const BlockKey& key, const Entry& e) {
     ent.loc = dest;
     ent.write_lsn = lsn;
     ent.inline_at = (h.flags & lse::kRecordFlagInline) ? h.header_len : uint16_t(0);
+    ent.relocated_unread = true;
     const uint64_t new_fp = Footprint(ent);
     used_bytes_ = used_bytes_ - old_fp + new_fp;
     if (ent.retain_until != 0) {
@@ -2528,7 +2587,9 @@ bool LogStore::InlineReclaimLocked(Lock& lk, uint32_t* out) {
         it->second.loc == Location{victim, s.incarnation, r.offset_blocks})
       keys.push_back(r.key);
   }
-  for (const auto& k : keys) EvictLocked(k, false);
+  for (const BlockKey& k : keys) {
+    EvictLocked(k, false, /*corrupt_drop=*/false, /*inline_reclaim=*/true);
+  }
   if (!SyncCopiesLocked(lk, victim)) return false;
   if (failed_.load()) return false;
   const uint64_t old_incarnation = s.incarnation;
@@ -2789,8 +2850,78 @@ uint64_t LogStore::EvictedBytes() const {
   return stats_.evicted_bytes;
 }
 
+bool LogStore::TracksEvictionGhost() const {
+  return eviction_ghost_ != nullptr;
+}
+
+StoreEngine::EvictionGhostReadWitness LogStore::CaptureEvictionGhostRead(
+    const BlockKey& key) const {
+  EvictionGhostReadWitness witness;
+  if (!eviction_ghost_) return witness;
+  const std::lock_guard<std::mutex> lk(mu_);
+  if (!Serving()) {
+    witness.result = EvictionGhostReadWitness::Result::kUnavailable;
+    return witness;
+  }
+  // A currently indexed key cannot be an eviction miss; returning kNoHistory
+  // avoids hashing into eviction_ghost_ on disk hits and prevents a re-inserted
+  // key that later drops on payload CRC mismatch from matching older history.
+  if (index_.find(key) != index_.end()) {
+    witness.result = EvictionGhostReadWitness::Result::kNoHistory;
+    return witness;
+  }
+  const uint64_t now_sec = GhostNowSec();
+  const DiskEvictionGhost::Snapshot snap = eviction_ghost_->GetSnapshot();
+  if (snap.newest_evicted_at_sec.has_value() &&
+      now_sec < *snap.newest_evicted_at_sec) {
+    witness.result = EvictionGhostReadWitness::Result::kUnavailable;
+    return witness;
+  }
+  const std::optional<uint64_t> age =
+      eviction_ghost_->LookupEvictionAge(key, now_sec);
+  witness.result = age.has_value()
+                       ? EvictionGhostReadWitness::Result::kHistory
+                       : EvictionGhostReadWitness::Result::kNoHistory;
+  witness.age_sec = age.value_or(0);
+  return witness;
+}
+
+void LogStore::RecordEvictionGhostMiss(
+    const EvictionGhostReadWitness& witness) {
+  if (!eviction_ghost_ ||
+      witness.result == EvictionGhostReadWitness::Result::kDisabled) {
+    return;
+  }
+  const std::lock_guard<std::mutex> lk(mu_);
+  ++ghost_read_misses_;
+  if (witness.result == EvictionGhostReadWitness::Result::kUnavailable) {
+    ++ghost_read_lookup_unavailable_;
+  } else if (witness.result == EvictionGhostReadWitness::Result::kHistory) {
+    ++ghost_read_history_matches_;
+    ghost_read_entry_snapshot_age_sec_ += witness.age_sec;
+  }
+}
+
+LogStore::EvictionGhostObservation LogStore::ObserveEvictionGhost() const {
+  const std::lock_guard<std::mutex> lk(mu_);
+  EvictionGhostObservation obs;
+  if (eviction_ghost_) {
+    std::optional<uint64_t> through;
+    if (Serving()) through = GhostNowSec();
+    obs.history = eviction_ghost_->GetSnapshot(through);
+  }
+  obs.recorded = ghost_recorded_;
+  obs.dropped = ghost_dropped_;
+  obs.read_misses = ghost_read_misses_;
+  obs.read_lookup_unavailable = ghost_read_lookup_unavailable_;
+  obs.read_history_matches = ghost_read_history_matches_;
+  obs.read_entry_snapshot_age_sec = ghost_read_entry_snapshot_age_sec_;
+  return obs;
+}
+
 void LogStore::EngineMetrics(std::vector<EngineMetric>* out) const {
   const Stats st = GetStats();
+  const EvictionGhostObservation ghost = ObserveEvictionGhost();
   uint64_t journal_bytes = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -2832,7 +2963,15 @@ void LogStore::EngineMetrics(std::vector<EngineMetric>* out) const {
       st.records_relocated);
   add("dfkv_lse_relocated_bytes_total", "counter", "Footprint bytes relocated",
       st.relocated_bytes);
+  add("dfkv_lse_relocated_reread_total", "counter",
+      "Relocated records subsequently read at least once", st.relocated_reread);
   add("dfkv_lse_records_evicted_total", "counter", "Records evicted", st.records_evicted);
+  add("dfkv_lse_evicted_unread_total", "counter",
+      "Records admitted in this run and evicted without having been read",
+      st.evicted_unread);
+  add("dfkv_lse_inline_evicted_records_total", "counter",
+      "Records evicted by foreground inline segment reclaim",
+      st.inline_evicted_records);
   add("dfkv_lse_protected_evictions_total", "counter",
       "Protected records evicted as the cleaner's last resort", st.protected_evictions);
   add("dfkv_lse_relocate_budget_exhausted_total", "counter",
@@ -2855,6 +2994,56 @@ void LogStore::EngineMetrics(std::vector<EngineMetric>* out) const {
   add("dfkv_lse_recovery_records_rejected", "gauge",
       "Records the last open rejected (header or payload checksum)",
       recovery_.records_rejected);
+  add("dfkv_lse_eviction_ghost_capacity", "gauge",
+      "Configured per-disk retained eviction ghost entries (0 = disabled)",
+      ghost.history.capacity);
+  add("dfkv_lse_eviction_ghost_retained", "gauge",
+      "Unique evicted keys currently retained in the ghost history",
+      ghost.history.retained);
+  add("dfkv_lse_eviction_ghost_capacity_limited", "gauge",
+      "Sticky flag once an older retained ghost key was discarded at capacity",
+      ghost.history.capacity_limited ? 1 : 0);
+  add("dfkv_lse_eviction_ghost_recorded_total", "counter",
+      "Accepted successful eviction events recorded in ghost history",
+      ghost.recorded);
+  add("dfkv_lse_eviction_ghost_dropped_total", "counter",
+      "Eviction events missing clock or allocation evidence", ghost.dropped);
+  add("dfkv_lse_eviction_ghost_read_misses_total", "counter",
+      "Final GET misses evaluated while eviction ghost tracking is enabled",
+      ghost.read_misses);
+  add("dfkv_lse_eviction_ghost_read_lookup_unavailable_total", "counter",
+      "GET misses whose pre-read ghost snapshot was unavailable",
+      ghost.read_lookup_unavailable);
+  add("dfkv_lse_eviction_ghost_read_history_matches_total", "counter",
+      "GET misses matching a retained eviction ghost entry at pre-read capture",
+      ghost.read_history_matches);
+  add("dfkv_lse_eviction_ghost_read_entry_snapshot_age_seconds_total",
+      "counter",
+      "Sum of pre-read snapshot ages in seconds for ghost-matched GET misses",
+      ghost.read_entry_snapshot_age_sec);
+  const bool window_available = ghost.history.window_after_sec.has_value() &&
+                                ghost.history.window_through_sec.has_value();
+  add("dfkv_lse_eviction_ghost_window_available", "gauge",
+      "Whether a complete settled-prefix key-membership window is available",
+      window_available ? 1 : 0);
+  if (window_available) {
+    add("dfkv_lse_eviction_ghost_window_after_sec", "gauge",
+        "Exclusive lower monotonic clock offset of the ghost membership window",
+        *ghost.history.window_after_sec);
+    add("dfkv_lse_eviction_ghost_window_through_sec", "gauge",
+        "Inclusive upper monotonic clock offset of the ghost membership window",
+        *ghost.history.window_through_sec);
+  }
+  if (ghost.history.oldest_evicted_at_sec.has_value()) {
+    add("dfkv_lse_eviction_ghost_oldest_settled_at_sec", "gauge",
+        "Oldest retained eviction monotonic clock offset",
+        *ghost.history.oldest_evicted_at_sec);
+  }
+  if (ghost.history.newest_evicted_at_sec.has_value()) {
+    add("dfkv_lse_eviction_ghost_newest_settled_at_sec", "gauge",
+        "Newest retained eviction monotonic clock offset",
+        *ghost.history.newest_evicted_at_sec);
+  }
 }
 
 // ---- read path ---------------------------------------------------------------
@@ -2862,6 +3051,11 @@ bool LogStore::AcquireLocked(const BlockKey& key, Entry* out) {
   auto it = index_.find(key);
   if (it == index_.end()) return false;
   it->second.referenced = true;  // second chance at the next reclaim (§7.3)
+  it->second.ever_read = true;
+  if (it->second.relocated_unread) {
+    it->second.relocated_unread = false;
+    ++stats_.relocated_reread;
+  }
   *out = it->second;
   ++segments_[out->loc.segment].pins;
   return true;
