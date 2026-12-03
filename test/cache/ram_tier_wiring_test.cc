@@ -165,6 +165,10 @@ class KvNodeServerWiringTestPeer {
   static bool Resident(KvNodeServer& server, const BlockKey& key) {
     return server.ram_->Contains(key);
   }
+  static size_t CoalescerWaits(KvNodeServer& server) {
+    return server.read_coalescer_.timeouts() +
+           server.read_coalescer_.held_fallbacks();
+  }
   static Status Persist(KvNodeServer& server, const BlockKey& key,
                         const char* data, size_t len) {
     return server.group_.Cache(key, data, len);
@@ -2644,10 +2648,16 @@ TEST(RamTierWiring, PostRemoveAsyncPrepareOnLogStoreIsolatesCoalescedFlight) {
       Status::kOk);
 
   alignas(4096) static char new_staging[16 * 1024];
+  const size_t waits_before =
+      KvNodeServerWiringTestPeer::CoalescerWaits(*server);
   PreparedRead new_prep = server->PrepareReadForKey(
       key, 0, v2.size(), new_staging, sizeof(new_staging));
   EXPECT_EQ(new_prep.status(), Status::kOk)
       << "post-Remove PrepareReadForKey was blocked by pre-Remove flight";
+  // Without the fence the new reader finds the old flight and waits it out
+  // (then reads on its own): the status alone would not show that.
+  EXPECT_EQ(KvNodeServerWiringTestPeer::CoalescerWaits(*server), waits_before)
+      << "post-Remove PrepareReadForKey waited on the pre-Remove flight";
   new_prep.Abort();
   old_prep.Abort();
   server.reset();
