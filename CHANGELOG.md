@@ -18,6 +18,9 @@
   model. The init log names the PP rank; the stage key and
   `SGLANG_PP_LAYER_PARTITION` are logged once, when the stage key is first
   settled.
+- Isolate `ReadCoalescer` flights and recurrence tombstones across `kRemove`
+  boundaries via per-stripe fence epochs so post-remove readers never join an
+  in-flight pre-remove read or observe deleted/superseded bytes.
 
 ## 2.46.0 — 2026-12-03
 

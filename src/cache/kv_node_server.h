@@ -412,6 +412,26 @@ class KvNodeServer {
   ReadCoalescer read_coalescer_;
   bool coalesce_enabled_ = envparse::EnvSwitch(
       "DFKV_READ_COALESCE", false, envparse::OffWhen::kStartsWithZero);
+  // Per-stripe fence isolating coalesced read flights across kRemove: upper
+  // 48 bits count monotonic epoch transitions; low 16 bits count active
+  // removes on the stripe. Any non-zero active count or saturated sequence
+  // bypasses coalescing instead of reusing an old flight identity.
+  static constexpr size_t kReadFenceStripes = 1024;
+  std::array<std::atomic<uint64_t>, kReadFenceStripes> read_fence_epochs_{};
+  uint64_t CaptureReadFenceEpoch(const BlockKey& key) const noexcept;
+  static bool IsReadFenceStable(uint64_t fence_epoch) noexcept;
+  class RemoveReadFenceGuard {
+   public:
+    RemoveReadFenceGuard(KvNodeServer* owner, const BlockKey& key) noexcept;
+    RemoveReadFenceGuard(const RemoveReadFenceGuard&) = delete;
+    RemoveReadFenceGuard& operator=(const RemoveReadFenceGuard&) = delete;
+    ~RemoveReadFenceGuard();
+
+   private:
+    KvNodeServer* owner_ = nullptr;
+    size_t stripe_ = 0;
+    bool counted_ = false;
+  };
   // depth metrics: errors by op, live connections, sampled op latency
   std::atomic<size_t> put_io_err_{0}, get_io_err_{0}, invalid_ops_{0};
   // PUT admission gate: reserve before RAM admission or direct disk I/O.
