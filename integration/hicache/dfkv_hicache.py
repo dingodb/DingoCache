@@ -1060,6 +1060,7 @@ class DfkvHiCache(HiCacheStorage):
                 f"pcp={self.pcp_rank}/{self.pcp_size} "
                 f"storage_pcp={self._storage_pcp_rank}/{self.pcp_size} "
                 f"dcp={self.dcp_rank}/{self.dcp_size} "
+                f"pp={self.pp_rank}/{self.pp_size} "
                 f"physical_rank={self.physical_rank if self.physical_rank is not None else '-'} "
                 f"mla={int(self.is_mla)}")) as r:
             mds = cfg.get("mds_endpoints", "")
@@ -1635,6 +1636,11 @@ class DfkvHiCache(HiCacheStorage):
                 # stage, and no pool states the stage's absolute layers. Equal
                 # full-attention counts per stage (Kimi-K3.1 PP4: 6 each) would
                 # give every stage the same keys, so stages are named by PP.
+                if getattr(self, "_pp_share", None):
+                    raise RuntimeError(
+                        "pp_share_boundaries needs absolute layer numbers; "
+                        "the pools of a hybrid linear-attention model have "
+                        "none")
                 self._stage_local_layers = True
                 names = [f"conv{i}" for i in range(
                     len(getattr(host_pool, "conv_state_elem_sizes") or []))]
@@ -2111,7 +2117,27 @@ class DfkvHiCache(HiCacheStorage):
                 "pipeline parallelism needs the stage's layer range "
                 "(start_layer/end_layer of the primary host pool) before "
                 "object keys can be built")
+        if self.pp_rank > 0 and layers[0] == 0:
+            # Only stage 0 starts at layer 0: the pool numbers its layers
+            # within the stage (a hybrid model's child pool), and every stage
+            # would build the same keys.
+            raise RuntimeError(
+                f"PP stage {self.pp_rank}/{self.pp_size}: the primary host "
+                f"pool states start_layer=0, not the stage's absolute first "
+                f"layer; refusing to build keys that collide across stages")
         return layers
+
+    def on_host_pools_registered(self) -> None:
+        """SGLang's initial pool registration is over: settle how a PP stage
+        is named, failing at startup rather than at the first transfer."""
+        if not self.enable_pp:
+            return
+        if getattr(self, "_stage_local_layers", False):
+            stage = f"pp={self.pp_rank}/{self.pp_size} (hybrid, stage-local layers)"
+        else:
+            stage = "layers=[%d,%d)" % self._stage_layers()
+        _log.info("dfkv: PP stage key %s SGLANG_PP_LAYER_PARTITION=%s",
+                  stage, os.environ.get("SGLANG_PP_LAYER_PARTITION"))
 
     def _note_stage_layers(self, host_pool) -> None:
         """Record the PP stage's absolute layer range from its primary pool:

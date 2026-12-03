@@ -1120,9 +1120,9 @@ class DingoFSHiCacheTest(unittest.TestCase):
         self.assertNotEqual(pp0._keys("h"), pp1._keys("h"))
         # Stages of two deployments that hold the same layers share keys,
         # whatever their PP rank or size.
-        other = self._keyonly(is_mla=True, pp_rank=3, pp_size=4,
-                              pp_layers=(0, 10))
-        self.assertEqual(other._keys("h"), pp0._keys("h"))
+        other = self._keyonly(is_mla=True, pp_rank=1, pp_size=4,
+                              pp_layers=(10, 20))
+        self.assertEqual(other._keys("h"), pp1._keys("h"))
 
     def test_pool_keys_aux_pool_carries_stage_layers(self):
         pp0 = self._keyonly(is_mla=True, pp_rank=0, pp_size=2)
@@ -1145,10 +1145,8 @@ class DingoFSHiCacheTest(unittest.TestCase):
             self.assertEqual(st._keys("h"), [shard_key(
                 "h", shard=(("pp", 4, r),), component="all")])
         self.assertEqual(len({tuple(st._keys("h")) for st in stages}), 4)
-        # Without the state pool, the same pools would collide.
-        plain = [self._keyonly(is_mla=True, pp_rank=r, pp_size=4,
-                               pp_layers=(0, 6)) for r in range(4)]
-        self.assertEqual(len({tuple(st._keys("h")) for st in plain}), 1)
+        # Without the state pool the same pools would collide; a later stage
+        # refuses to build keys (test_later_stage_at_layer_zero_fails_closed).
 
     def test_pp_keys_need_the_stage_layer_range(self):
         st = self._keyonly(is_mla=True, pp_rank=0, pp_size=2)
@@ -1161,6 +1159,20 @@ class DingoFSHiCacheTest(unittest.TestCase):
         self.assertEqual(st._pp_layers, (40, 79))
         with self.assertRaisesRegex(RuntimeError, "no layer range"):
             st._note_stage_layers(SimpleNamespace())
+
+    def test_later_stage_at_layer_zero_fails_closed(self):
+        # A pool numbering layers within the stage, without a state pool to
+        # say so (a hybrid SWA model's child): stage 0 alone may start at 0.
+        self.assertEqual(
+            self._keyonly(is_mla=True, pp_rank=0, pp_size=4,
+                          pp_layers=(0, 6))._keys("h"),
+            [shard_key("h", shard=(("layers", 0, 6),), component="all")])
+        st = self._keyonly(is_mla=True, pp_rank=2, pp_size=4,
+                           pp_layers=(0, 6))
+        with self.assertRaisesRegex(RuntimeError, "collide across stages"):
+            st._keys("h")
+        with self.assertRaisesRegex(RuntimeError, "collide across stages"):
+            st.on_host_pools_registered()
 
     def test_keys_pp_isolates_across_full_tp_pp_matrix(self):
         # Exhaustive: no two (tp_rank, pp_rank) pairs may produce the same key
@@ -1259,15 +1271,32 @@ class DingoFSHiCacheTest(unittest.TestCase):
             st = self._plugin(self._cfg(members, model="kimi-k31",
                                         pp_rank=pp_rank, pp_size=4), kv)
             st.register_mem_host_pool_v2(kv, "kv")
-            mamba = FakeHybridStatePool(1, T, C, self.PAGE_SIZE)
+            # KDA state: 18 layers on stages 0-2, 15 on stage 3.
+            t = T if pp_rank < 3 else T * 15 // 18
+            mamba = FakeHybridStatePool(1, t, C, self.PAGE_SIZE)
             st.register_mem_host_pool_v2(mamba, "mamba")
+            st.on_host_pools_registered()
             if fill is not None:
                 kv.fill_page(0, fill)
                 mamba.fill_page(0, fill)
             return st, kv, mamba
 
         writers = [stage(r, 0x10 + r) for r in range(4)]
-        for st, _, _ in writers:
+
+        def exists(st):
+            return st.batch_exists_v2(
+                ["shared"],
+                [PoolTransfer(name="mamba", keys=["shared"])]).kv_hit_pages
+
+        # Stages 0-2 written, stage 3 not: stage 3 must not see their pages.
+        for st, _, _ in writers[:3]:
+            st.batch_set_v2([PoolTransfer(name="kv", host_indices=hi,
+                                          keys=["shared"]),
+                             PoolTransfer(name="mamba", host_indices=hi,
+                                          keys=["shared"])])
+        self.assertEqual(exists(writers[0][0]), 1)
+        self.assertEqual(exists(writers[3][0]), 0)
+        for st, _, _ in writers[3:]:
             self.assertEqual(
                 st.batch_set_v2([PoolTransfer(name="kv", host_indices=hi,
                                               keys=["shared"]),
@@ -1991,7 +2020,7 @@ class DfkvAccessLogTest(unittest.TestCase):
         txt = self._read(os.path.join(self.tmp, "acc.0.log"))
         self.assertIn(
             "init(r0 glm-5.1 tp=0/8 pcp=0/1 storage_pcp=0/1 "
-            "dcp=0/1 physical_rank=- mla=1) : ok static", txt
+            "dcp=0/1 pp=0/1 physical_rank=- mla=1) : ok static", txt
         )
         self.assertIn("batch_set_v1(r0 2 keys) : ok 2/2", txt)
         self.assertIn("batch_get_v1(r0 2 keys) : hits=2/2", txt)

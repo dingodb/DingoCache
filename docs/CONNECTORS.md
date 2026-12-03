@@ -328,7 +328,10 @@ MHA 草稿）写 `tp(份数, 序号)`：份数必须写，否则 TP4 与 TP8 的
 不是 `pp_rank`，stage 边界相同的部署之间也共享。例外是 SGLang 的混合线性注意力模型
 （KDA/Mamba，如 Kimi-K3.1）：主 KV 池是混合池里只含全注意力层的稠密子池，每个 stage 的
 `start_layer` 都是 0，没有池给出 stage 的绝对层号，所以 PP 写 `pp(pp_size, pp_rank)`；
-共享 tenant 的这类部署须用相同的 PP 层划分（`SGLANG_PP_LAYER_PARTITION`）。DP 不进任何 key。LMCache 仍用下述 v2
+共享 tenant 的这类部署须用相同的 PP 层划分（`SGLANG_PP_LAYER_PARTITION`）。
+其他模型若在 `pp_rank > 0` 的 stage 上主池报 `start_layer=0`（层号同样是 stage 内的，
+如 SWA 混合模型的子池），插件启动即报错，不生成会跨 stage 碰撞的 key；
+`pp_share_boundaries` 遇到混合线性注意力模型同样拒绝启动。DP 不进任何 key。LMCache 仍用下述 v2
 对象 key：
 
 ```
