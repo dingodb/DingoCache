@@ -235,6 +235,15 @@ class PpShareServerTest(unittest.TestCase):
             writer.register_mem_host_pool_v2(
                 IndexerPool({0: 0, 1: 1, 2: 2, 6: 3}, target=8), "indexer")
 
+    def test_hybrid_state_pool_fails(self):
+        # A KDA/Mamba state pool means the pools number layers per stage:
+        # there are no absolute layers to cut segments at.
+        st = self._plugin(LayerPool(8), edges=[0, 4, 8])
+        with self.assertRaisesRegex(RuntimeError, "physical layout") as ctx:
+            st.register_mem_host_pool_v2(
+                base.FakeHybridStatePool(1, 64, 32), "mamba")
+        self.assertIn("absolute layer numbers", str(ctx.exception.__cause__))
+
     def test_page_first_fails(self):
         with self.assertRaisesRegex(RuntimeError, "page_first_direct"):
             self._plugin(LayerPool(8, layout="page_first"), edges=[0, 4, 8])

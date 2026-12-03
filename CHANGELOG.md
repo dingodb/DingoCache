@@ -11,6 +11,11 @@
   registered, a PP stage is now named by `pp(pp_size, pp_rank)`, a new key
   schema v3 shard axis; other models keep the layer range. Upgrading is a
   cold start for such deployments only; their old objects are never read.
+  A later PP stage whose primary pool states `start_layer` 0 without a
+  state pool (e.g. a hybrid SWA model) now fails at startup instead of
+  colliding, and `pp_share_boundaries` refuses a hybrid linear-attention
+  model. The init log names the PP rank; the stage key and
+  `SGLANG_PP_LAYER_PARTITION` are logged once the pools are registered.
 
 ## 2.46.0 — 2026-12-03
 

@@ -66,6 +66,9 @@ class HiCacheStorage(ABC):
             self.registered_pools = {}
         self.registered_pools[host_pool_name] = host_pool
 
+    def on_host_pools_registered(self) -> None:
+        """The initial host-pool registration burst is over (SGLang hook)."""
+
     # v1 zero-copy batch interface (host_indices based) — default NotImplemented.
     def batch_get_v1(self, keys, host_indices, extra_info=None) -> List[bool]:
         raise NotImplementedError
