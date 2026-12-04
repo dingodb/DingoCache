@@ -874,7 +874,7 @@ WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 �
 | `DFKV_SLAB_WARM_RESTART` | `off`（`auto` / `boot`） | 非干净退出后保留还是清零 slab 缓存 |
 | `--slab-reclaim-ms` / `DFKV_SLAB_RECLAIM_MS` | `50 ms`, `0`=关 | slab 后台回收 tick |
 | `--ram-reclaim-ms` / `DFKV_RAM_RECLAIM_MS` | `10 ms`, `0`=关 | RAM tier 后台回收 tick |
-| `--eviction-ghost-capacity-per-disk` / `DFKV_EVICTION_GHOST_CAPACITY_PER_DISK` | `0`=关 | LogStore 单盘最近自然淘汰 key 诊断窗口条目上限（仅内存环形 LRU，不落盘；见 `docs/METRICS.md`） |
+| `--eviction-ghost-capacity-per-disk` / `DFKV_EVICTION_GHOST_CAPACITY_PER_DISK` | `0`=关 | LogStore 单盘最近自然淘汰 key 诊断窗口条目上限（仅内存环形 LRU，不落盘；见 `docs/METRICS.md`）。每条约 112 B 堆内存（实测 glibc），例如每盘 100 万条约 110 MiB，按盘数累加，无上限保护，按内存预算设置。开启后不经 RAM 的读都要多拿一次该盘 LogStore 的全局锁，淘汰时每条记录在锁内多一次哈希表/链表操作（含 PUT 前台内联回收）；生产开启前先在单节点对比读延迟与 PUT 尾延迟 |
 | `--log` / `DFKV_LOG` | `INFO` | INFO/DEBUG/WARN/ERROR，大小写均可；不认识的词按 INFO 并在 stderr 提示 |
 | `--max-msg`（或 `DFKV_RDMA_MAX_PAYLOAD_BYTES`） | `32 MiB` | 单笔 payload 硬上限（RDMA 与 TCP 数据路径同受此限） |
 | `--version, -V` / `--help` | — | 打印版本/帮助并退出 |

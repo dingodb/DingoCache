@@ -5,7 +5,8 @@
 - LogStore (`--eviction-ghost-capacity-per-disk` /
   `DFKV_EVICTION_GHOST_CAPACITY_PER_DISK`, default `0` = off): bounded per-disk
   eviction ghost history (`DiskEvictionGhost`) for miss-vs-eviction
-  correlation, per-disk `dfkv_lse_evicted_unread_total` (admissions of the
+  correlation (its `dfkv_lse_eviction_ghost_*` series are exported only while
+  it is on; about 112 B of heap per retained entry), per-disk `dfkv_lse_evicted_unread_total` (admissions of the
   current run), `dfkv_lse_inline_evicted_records_total`, and
   `dfkv_lse_relocated_reread_total` counters, plus `dfkv_disk_route_probe` and
   `deploy/validation/lse_prefix_replay_smoke.py`.

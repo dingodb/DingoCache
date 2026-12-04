@@ -2994,6 +2994,9 @@ void LogStore::EngineMetrics(std::vector<EngineMetric>* out) const {
   add("dfkv_lse_recovery_records_rejected", "gauge",
       "Records the last open rejected (header or payload checksum)",
       recovery_.records_rejected);
+  // The ghost series exist only while the ghost is on: off (the default) they
+  // would be a dozen all-zero series per disk on every node.
+  if (ghost.history.capacity == 0) return;
   add("dfkv_lse_eviction_ghost_capacity", "gauge",
       "Configured per-disk retained eviction ghost entries (0 = disabled)",
       ghost.history.capacity);
