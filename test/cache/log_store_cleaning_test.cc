@@ -967,10 +967,25 @@ TEST(LogStoreMetrics, UnreadEvictionInlineRecordsAndRelocationRereadCounters) {
     ASSERT_EQ(s.Range(Key(0), 0, 0, &read_back), Status::kOk);
     ASSERT_EQ(read_back, hot_val);
 
+    // A PUT that finds no free segment above the cleaner's reserve (2)
+    // reclaims the oldest one itself, evicting Key(0) unrelocated; under a
+    // loaded `ctest -j` the producer can outrun the cleaner that way. Each
+    // PUT therefore waits for the cleaner to restore the reserve, so every
+    // eviction here is the cleaner's.
+    auto wait_for_cleaner = [&s] {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      while (s.GetStats().segments_free <= 2u &&
+             std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      return s.GetStats().segments_free > 2u;
+    };
     uint64_t next_id = 1;
     while (s.GetStats().records_relocated == 0 && next_id < 80) {
       const std::string v = Val(next_id, kLen);
       ASSERT_EQ(s.Cache(Key(next_id), v.data(), v.size()), Status::kOk);
+      ASSERT_TRUE(wait_for_cleaner())
+          << "the cleaner did not restore its reserve after PUT " << next_id;
       ++next_id;
     }
     const LogStore::Stats before_reread = s.GetStats();
