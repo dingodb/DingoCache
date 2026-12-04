@@ -395,8 +395,10 @@ class StoreEngine {
     char* data;
     size_t len;
     size_t cap;
-    // Optional output filled on kOk with the engine's committed generation (1
-    // for engines without monotonic generations, 0 when cancelled by Remove).
+    // Optional output: the generation Lookup reports for the key once the
+    // item has settled (1 if the engine reports none), 0 if the disk does not
+    // hold it (failed, or cancelled by Remove). RamTier compares it with
+    // KvNodeServer::DiskGeneration, so the two must agree.
     uint64_t* out_generation = nullptr;
   };
   virtual std::vector<Status> CacheDirectBatch(const std::vector<CacheBatchItem>& items) {
@@ -405,7 +407,11 @@ class StoreEngine {
     for (const auto& it : items) {
       const Status st = CacheDirect(it.key, it.data, it.len, it.cap);
       if (it.out_generation != nullptr) {
-        *it.out_generation = (st == Status::kOk) ? 1 : 0;
+        ValueMetadata metadata;
+        *it.out_generation =
+            st == Status::kOk && Lookup(it.key, &metadata) == Status::kOk
+                ? (metadata.generation != 0 ? metadata.generation : 1)
+                : 0;
       }
       out.push_back(st);
     }

@@ -198,6 +198,28 @@ TEST_F(KVStoreTest, CacheDirectWritesAlignedBuffer) {
   std::free(raw);
 }
 
+// The default CacheDirectBatch reports the generation Lookup sees, which is
+// what RamTier compares with KvNodeServer::DiskGeneration.
+TEST_F(KVStoreTest, CacheDirectBatchReportsTheGenerationLookupSees) {
+  KVStore s(Opts());
+  const std::string v(3000, 'k');
+  for (uint64_t i = 0; i < 3; ++i)
+    ASSERT_EQ(s.Cache(BlockKey{500 + i, 0}, v.data(), v.size()), Status::kOk);
+  void* raw = nullptr;
+  ASSERT_EQ(posix_memalign(&raw, 4096, 4096), 0);
+  char* io = static_cast<char*>(raw);
+  std::memcpy(io, v.data(), v.size());
+  const BlockKey k{510, 0};
+  uint64_t generation = 0;
+  const auto st = s.CacheDirectBatch({{k, io, v.size(), 4096, &generation}});
+  std::free(raw);
+  ASSERT_EQ(st, std::vector<Status>{Status::kOk});
+  dfkv::ValueMetadata metadata;
+  ASSERT_EQ(s.Lookup(k, &metadata), Status::kOk);
+  EXPECT_GT(metadata.generation, 1u);
+  EXPECT_EQ(generation, metadata.generation);
+}
+
 TEST_F(KVStoreTest, RangeMissReturnsNotFoundNoS3) {
   KVStore s(Opts());
   std::string out;

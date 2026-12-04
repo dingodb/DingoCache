@@ -7,6 +7,10 @@
   `LogStore` record has been evicted or superseded, and `CacheDirectBatch`
   propagates committed flush generations directly into `RamTier` without an
   extra per-object disk lookup.
+- Slab and file store engines: `CacheDirectBatch` reports the key's real disk
+  generation instead of a constant 1, so RAM copies flushed to those engines
+  are no longer mistaken for stale and dropped by the next direct-disk PUT of
+  the same key.
 
 ## 2.48.0 — 2026-12-04
 

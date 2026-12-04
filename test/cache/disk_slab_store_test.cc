@@ -2756,6 +2756,34 @@ TEST_F(DiskSlabTest, TableSyncCadenceCountsCycles) {
   EXPECT_EQ(s.GetStats().table_syncs, after);
 }
 
+// RamTier records the generation CacheDirectBatch reports and later compares
+// it with Lookup's (KvNodeServer::DiskGeneration): a fresh write and a
+// keep-first duplicate must both report the slot generation Lookup sees.
+TEST_F(DiskSlabTest, BatchReportsTheGenerationLookupSees) {
+  auto opts = Opts(1 << 20, 1 << 20, 4096);
+  opts.table_sync_ms = 0;
+  opts.reclaim_interval_ms = 0;
+  bool ok = false;
+  DiskSlabStore s(opts, &ok);
+  ASSERT_TRUE(ok);
+  std::string v(3000, 'g');
+  // Slot generations count up from 1: move past it so a constant cannot pass.
+  for (uint64_t i = 0; i < 3; ++i)
+    ASSERT_EQ(s.Cache(K(100 + i), v.data(), v.size()), Status::kOk);
+  uint64_t fresh = 0, duplicate = 0;
+  const auto first = s.CacheDirectBatch(
+      {{K(110), v.data(), v.size(), v.size(), &fresh}});
+  ASSERT_EQ(first, std::vector<Status>{Status::kOk});
+  dfkv::ValueMetadata metadata;
+  ASSERT_EQ(s.Lookup(K(110), &metadata), Status::kOk);
+  EXPECT_GT(metadata.generation, 1u);
+  EXPECT_EQ(fresh, metadata.generation);
+  const auto again = s.CacheDirectBatch(
+      {{K(110), v.data(), v.size(), v.size(), &duplicate}});
+  ASSERT_EQ(again, std::vector<Status>{Status::kOk});
+  EXPECT_EQ(duplicate, metadata.generation);
+}
+
 TEST_F(DiskSlabTest, BatchDuplicateWaitsForScalarLeaderCommit) {
   auto opts = Opts(1 << 20, 1 << 20, 4096);
   opts.table_sync_ms = 0;
@@ -2763,6 +2791,11 @@ TEST_F(DiskSlabTest, BatchDuplicateWaitsForScalarLeaderCommit) {
   bool ok = false;
   DiskSlabStore s(opts, &ok);
   ASSERT_TRUE(ok);
+  // Move slot generations past 1 so the follower's reported generation below
+  // cannot match by accident.
+  const std::string filler(3000, 'f');
+  for (uint64_t i = 0; i < 3; ++i)
+    ASSERT_EQ(s.Cache(K(170 + i), filler.data(), filler.size()), Status::kOk);
   HookGate gate;
   dfkv::DiskSlabStoreTestPeer::SetPayloadWriteHook(
       &s, [&gate] { return gate.Run(); });
@@ -2770,6 +2803,7 @@ TEST_F(DiskSlabTest, BatchDuplicateWaitsForScalarLeaderCommit) {
   std::string follower_value(3000, 'b');
   Status leader = Status::kInvalid;
   std::vector<Status> follower;
+  uint64_t follower_generation = 0;
   std::atomic<bool> follower_done{false};
   std::thread first([&] {
     leader = s.Cache(K(70), leader_value.data(), leader_value.size());
@@ -2778,7 +2812,7 @@ TEST_F(DiskSlabTest, BatchDuplicateWaitsForScalarLeaderCommit) {
   std::thread second([&] {
     follower = s.CacheDirectBatch(
         {{K(70), follower_value.data(), follower_value.size(),
-          follower_value.size()}});
+          follower_value.size(), &follower_generation}});
     follower_done.store(true, std::memory_order_release);
   });
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -2792,6 +2826,11 @@ TEST_F(DiskSlabTest, BatchDuplicateWaitsForScalarLeaderCommit) {
   std::string out;
   ASSERT_EQ(s.Range(K(70), 0, 0, &out), Status::kOk);
   EXPECT_EQ(out, leader_value);
+  // The follower reports the leader's committed generation.
+  dfkv::ValueMetadata metadata;
+  ASSERT_EQ(s.Lookup(K(70), &metadata), Status::kOk);
+  EXPECT_GT(metadata.generation, 1u);
+  EXPECT_EQ(follower_generation, metadata.generation);
 }
 
 TEST_F(DiskSlabTest, DuplicateSharesLeaderPayloadFailure) {
