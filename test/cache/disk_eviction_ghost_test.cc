@@ -680,10 +680,12 @@ TEST(LogStoreEvictionGhostTest,
     EXPECT_FALSE(group.TracksEvictionGhost());
     std::vector<StoreEngine::EngineMetric> metrics;
     group.DiskEngineMetrics(0, &metrics);
+    ASSERT_FALSE(metrics.empty());
+    // Off, the disk exports no ghost series at all.
     for (const StoreEngine::EngineMetric& m : metrics) {
-      if (std::string(m.name) == "dfkv_lse_eviction_ghost_capacity") {
-        EXPECT_EQ(m.value, 0u);
-      }
+      EXPECT_EQ(std::string(m.name).rfind("dfkv_lse_eviction_ghost_", 0),
+                std::string::npos)
+          << m.name;
     }
   }
 }
