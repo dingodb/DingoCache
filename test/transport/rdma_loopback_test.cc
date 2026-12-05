@@ -14655,6 +14655,13 @@ void ExerciseActualFusedClient(bool use_uring) {
   ScopedEnv uring("DFKV_SERVER_URING", use_uring ? "1" : "0");
   ScopedEnv depth("DFKV_RDMA_DEPTH", "1");
   ScopedEnv opt_in("DFKV_RDMA_FUSED_PULL_RELEASE", "1");
+  // The assertions follow one pending grant on one transport QP; with two
+  // configured rails the second pull may take the sibling rail's connection.
+  const char* configured = std::getenv("DFKV_RDMA_DEV");
+  const std::string devs = configured ? configured : "";
+  std::optional<ScopedEnv> one_rail;
+  if (devs.find(',') != std::string::npos)
+    one_rail.emplace("DFKV_RDMA_DEV", devs.substr(0, devs.find(',')).c_str());
   SmallRamTier ram_env;
   ScopedEnv fused_ram_bytes{"DFKV_RAM_TIER_BYTES", "2097152"};
   RdmaNode node(use_uring ? "fused-client-uring" : "fused-client-sync",
