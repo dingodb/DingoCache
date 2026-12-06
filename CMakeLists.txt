@@ -129,6 +129,8 @@ add_executable(dfkv_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/tools/dfkv_bench_main.
 target_link_libraries(dfkv_bench PRIVATE dfkv_core)
 add_executable(dfkv_discover_smoke ${CMAKE_CURRENT_SOURCE_DIR}/src/tools/dfkv_discover_smoke_main.cc)
 target_link_libraries(dfkv_discover_smoke PRIVATE dfkv_core)
+add_executable(dfkv_xfer_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/tools/dfkv_xfer_bench_main.cc)
+target_link_libraries(dfkv_xfer_bench PRIVATE dfkv_core)
 include(GNUInstallDirs)
 if(DFKV_WITH_RDMA)
   # In-process server+fan-out client memory benchmark; needs real verbs.
@@ -144,7 +146,7 @@ add_executable(dfkv_gpu_dedup_repro ${CMAKE_CURRENT_SOURCE_DIR}/src/tools/dfkv_g
 target_link_libraries(dfkv_gpu_dedup_repro PRIVATE dfkv_core)
 
 install(TARGETS dfkv dfkv_server dfkv_mds dfkv_smoke dfkvctl dfkv_bench
-        dfkv_discover_smoke dfkv_gpu_dedup_repro dfkv_core
+        dfkv_discover_smoke dfkv_xfer_bench dfkv_gpu_dedup_repro dfkv_core
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
@@ -228,6 +230,7 @@ if(DFKV_BUILD_TESTS)
   list(REMOVE_ITEM DFKV_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/test/transport/rdma_lease_client_test.cc)
   list(REMOVE_ITEM DFKV_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/test/transport/qp_depth_negotiation_test.cc)
   list(REMOVE_ITEM DFKV_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/test/transport/rdma_topology_test.cc)
+  list(REMOVE_ITEM DFKV_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/test/xfer/xfer_engine_rdma_test.cc)
   # Backend semantics have dedicated tests below. Keep unrelated functional
   # tests on the explicit file backend so a full CTest run does not accumulate
   # 1 GiB production extents in /tmp and become order/host-capacity dependent.
@@ -302,6 +305,11 @@ if(DFKV_BUILD_TESTS)
     target_link_libraries(rdma_topology_test PRIVATE dfkv_core GTest::gtest_main
                           dfkv_unit_test_defaults)
     gtest_discover_tests(rdma_topology_test)
+    add_executable(xfer_engine_rdma_test ${CMAKE_CURRENT_SOURCE_DIR}/test/xfer/xfer_engine_rdma_test.cc)
+    target_link_libraries(xfer_engine_rdma_test PRIVATE dfkv_core GTest::gtest_main
+                          dfkv_unit_test_defaults)
+    gtest_discover_tests(xfer_engine_rdma_test PROPERTIES
+      RESOURCE_LOCK gpu_rdma_hw)
   endif()
 
   # Python plugin test (ctypes -> libdfkv.so -> dfkv_server). No GPU/torch.
@@ -338,6 +346,17 @@ if(DFKV_BUILD_TESTS)
               -p test_block_size.py)
     set_tests_properties(python_block_size_preflight PROPERTIES
       ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/integration/common/src")
+    add_test(NAME python_sglang_pd_hook
+      COMMAND ${PYTHON3} -m unittest discover
+              -s ${CMAKE_CURRENT_SOURCE_DIR}/integration/sglang_pd/tests
+              -p test_sglang_hook.py)
+    add_test(NAME python_sglang_pd_engine
+      COMMAND ${PYTHON3} -m unittest discover
+              -s ${CMAKE_CURRENT_SOURCE_DIR}/integration/sglang_pd/tests
+              -p test_engine.py)
+    set_tests_properties(python_sglang_pd_engine PROPERTIES
+      ENVIRONMENT "DFKV_LIB=${CMAKE_BINARY_DIR}/libdfkv.so"
+      RESOURCE_LOCK gpu_rdma_hw)
     add_test(NAME python_common_rail_affinity
       COMMAND ${PYTHON3} -m unittest discover
               -s ${CMAKE_CURRENT_SOURCE_DIR}/integration/common/tests

@@ -12,6 +12,15 @@
   smaller of the client and server bounds: a hybrid model's Mamba/KDA state
   larger than the server cap fails at startup instead of being refused PUT by
   PUT while L3 silently misses.
+- New peer transfer engine for SGLang prefill/decode disaggregation
+  (`src/xfer`, C ABI `dfkv_xfer_*`, Python `integration/sglang_pd`). It
+  implements SGLang's `KVTransferEngine` and is selected with
+  `SGLANG_MOONCAKE_TRANSFER_ENGINE=dfkv`; SGLang's Mooncake PD protocol runs
+  unchanged on top. Data paths: one-sided RDMA WRITE (GPUDirect, with a dma-buf
+  fallback when nvidia_peermem is absent; per-call QP lanes, doorbell chains,
+  slices striped over every rail) and, for large same-host ranges, CUDA IPC
+  copies over NVLink. Tool `dfkv_xfer_bench`; tests `xfer_wire_test` and
+  `xfer_engine_rdma_test` (soft-RoCE in CI).
 - LogStore (`--eviction-ghost-capacity-per-disk` /
   `DFKV_EVICTION_GHOST_CAPACITY_PER_DISK`, default `0` = off): bounded per-disk
   eviction ghost history (`DiskEvictionGhost`) for miss-vs-eviction
