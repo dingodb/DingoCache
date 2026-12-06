@@ -1351,7 +1351,8 @@ void RdmaServer::Serve(
                    (session_fd_enabled_ ? rdma::kV2ProbeCapSessionFd : 0) |
                    (fused_pull_release_offered_
                         ? rdma::kV2ProbeCapFusedPullRelease
-                        : 0));
+                        : 0),
+        max_msg_);
     net::WriteAll(boot_fd, reply, sizeof(reply));
     if (after_probe_reply_for_test_) after_probe_reply_for_test_();
     close_boot();

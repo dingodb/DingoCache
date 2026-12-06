@@ -70,6 +70,13 @@ uint32_t dfkv_max_sg_segs(dfkv_client_t c);
 // transports (including TCP), a null client, or an error.
 uint64_t dfkv_max_block_bytes(dfkv_client_t c);
 
+// Smallest logical object ceiling (--max-msg) the client's current servers
+// advertise, probing each once. A value below dfkv_max_block_bytes means those
+// servers refuse the larger objects this client would send. Returns 0 when no
+// server advertises one (servers older than this field, none reachable, TCP),
+// for a null client, or on error.
+uint64_t dfkv_server_max_block_bytes(dfkv_client_t c);
+
 // Actual client transport selected by dfkv_open_v2(), e.g. "rdma",
 // "tcp(rdma-not-requested)", or "injected". Returns "" for null clients.
 const char* dfkv_transport_mode(dfkv_client_t c);

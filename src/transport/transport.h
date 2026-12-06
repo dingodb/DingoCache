@@ -289,6 +289,14 @@ class Transport {
   // transport does not expose one; SG segments belonging to one key are summed.
   virtual uint64_t MaxBlockBytes() const { return 0; }
 
+  // Smallest logical object ceiling the given servers advertise (their
+  // --max-msg), probing them as needed. Zero when the transport or the
+  // servers do not advertise one.
+  virtual uint64_t ServerMaxBlockBytes(const std::vector<std::string>& nodes) {
+    (void)nodes;
+    return 0;
+  }
+
   // Batch variants for one node. Default = sequential loop; RDMA overrides these
   // to pipeline multiple requests in flight on a single connection. All keys in
   // a RangeMany share (offset, length).

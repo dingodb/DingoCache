@@ -37,6 +37,41 @@ TEST(RdmaProtocol, ProbeRoundTrip) {
   EXPECT_FALSE(V2ProbeSupportsWriterRetirement(reply));
 }
 
+TEST(RdmaProtocol, ProbeReplyAdvertisesServerMaxMsg) {
+  char reply[kV2ProbeReplyBytes];
+  // An older server leaves bytes 6-7 zero: nothing advertised.
+  EncodeV2ProbeReply(reply);
+  EXPECT_EQ(ParseV2ProbeServerMaxMsg(reply), 0u);
+  EXPECT_EQ(reply[6], 0);
+  EXPECT_EQ(reply[7], 0);
+
+  const uint8_t caps = kV2ProbeCapWriterRetirement | kV2ProbeCapPullRead |
+                       kV2ProbeCapLeasedPut | kV2ProbeCapDynamicPull |
+                       kV2ProbeCapDynamicOnly;
+  EncodeV2ProbeReply(reply, caps, 64ull << 20);
+  EXPECT_TRUE(ParseV2ProbeReply(reply));
+  EXPECT_EQ(ParseV2ProbeCapabilities(reply), caps);
+  EXPECT_EQ(ParseV2ProbeServerMaxMsg(reply), 64ull << 20);
+  EncodeV2ProbeReply(reply, caps, 32ull << 20);
+  EXPECT_EQ(ParseV2ProbeServerMaxMsg(reply), 32ull << 20);
+
+  // Rounded down to the unit, so the client never assumes more than the
+  // server takes; below one unit is indistinguishable from "not advertised".
+  EncodeV2ProbeReply(reply, caps, (256ull << 10) + 4096);
+  EXPECT_EQ(ParseV2ProbeServerMaxMsg(reply), 256ull << 10);
+  EncodeV2ProbeReply(reply, caps, kV2ProbeMaxMsgUnit - 1);
+  EXPECT_EQ(ParseV2ProbeServerMaxMsg(reply), 0u);
+
+  // Saturates instead of wrapping.
+  EncodeV2ProbeReply(reply, caps, 1ull << 40);
+  EXPECT_EQ(ParseV2ProbeServerMaxMsg(reply), 0xFFFFull * kV2ProbeMaxMsgUnit);
+
+  // An invalid reply advertises nothing.
+  EncodeV2ProbeReply(reply, caps, 64ull << 20);
+  reply[4] = 1;
+  EXPECT_EQ(ParseV2ProbeServerMaxMsg(reply), 0u);
+}
+
 TEST(RdmaProtocol, DynamicOnlyAndLegacyDynamicHaveExactReadinessSizes) {
   const RecvSegmentInfo expected{0x12345000, 0xAABBCCDD, 4u << 20};
   char wire[kV2RetirementReadinessBytes];

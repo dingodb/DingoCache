@@ -34,6 +34,29 @@ class BlockSizeTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "0 bytes"):
             get_max_block_bytes(lib, None)
 
+    def _lib(self, client, server=None):
+        u64 = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_void_p)
+        fns = {"dfkv_max_block_bytes": u64(lambda _handle: client)}
+        if server is not None:
+            fns["dfkv_server_max_block_bytes"] = u64(lambda _handle: server)
+        return SimpleNamespace(**fns)
+
+    def test_smaller_server_max_msg_becomes_the_bound(self):
+        with self.assertLogs("dfkv_common.block_size", "WARNING") as logs:
+            limit = get_max_block_bytes(self._lib(64 << 20, 32 << 20), None)
+        self.assertEqual(limit, 32 << 20)
+        self.assertIn("--max-msg", logs.output[0])
+        # The startup check now fails as it does for the client bound.
+        with self.assertRaisesRegex(ValueError, "33554432"):
+            validate_object_sizes(limit, [54263808], context="HiCache mamba")
+
+    def test_server_at_or_above_client_bound_or_unadvertised_keeps_client(self):
+        for server in (64 << 20, 128 << 20, 0, None):
+            with self.subTest(server=server):
+                self.assertEqual(
+                    get_max_block_bytes(self._lib(64 << 20, server), None),
+                    64 << 20)
+
     def test_independent_objects_fit_at_equality_without_summing(self):
         validate_object_sizes(16, iter([9, 16]), context="separate K/V pools")
         with self.assertRaises(ValueError):
