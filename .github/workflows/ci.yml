@@ -193,7 +193,7 @@ jobs:
             -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread
           cmake --build build-tsan -j
       - name: Run C++ suites under TSan (python excluded — ctypes dlopen)
-        run: TSAN_OPTIONS=halt_on_error=1:allocator_may_return_null=1 ctest --test-dir build-tsan -E 'python_plugin|python_hicache_device_direct|python_lse_prefix_replay' --output-on-failure --timeout 300
+        run: TSAN_OPTIONS=halt_on_error=1:allocator_may_return_null=1 ctest --test-dir build-tsan -E 'python_plugin|python_hicache_device_direct|python_lse_prefix_replay|python_sglang_pd_engine' --output-on-failure --timeout 300
 
   etcd-mds:
     name: MDS and membership against a real etcd
@@ -307,7 +307,7 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0:allocator_may_return_null=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: ctest --test-dir build-asan -E '^(python_plugin|python_hicache_device_direct|python_lse_prefix_replay|.*\.DescriptorExhaustionBacksOffAndRecovers)$' --output-on-failure --timeout 300 -j
+        run: ctest --test-dir build-asan -E '^(python_plugin|python_hicache_device_direct|python_lse_prefix_replay|python_sglang_pd_engine|.*\.DescriptorExhaustionBacksOffAndRecovers)$' --output-on-failure --timeout 300 -j
 
   rdma-compile:
     name: RDMA build (compile-check)
@@ -450,7 +450,7 @@ jobs:
       - name: Build (RDMA + tests)
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DDFKV_WITH_RDMA=ON -DDFKV_WITH_URING=ON
-          cmake --build build -j --target rdma_loopback_test rdma_lease_loopback_test rdma_lease_client_test
+          cmake --build build -j --target rdma_loopback_test rdma_lease_loopback_test rdma_lease_client_test xfer_engine_rdma_test
       # Probe first: check that rxe can round-trip RC traffic with the simplest
       # datapath case, then run the full suite. A probe failure fails the job;
       # tolerating it let the RDMA tests be skipped on every run while the job
@@ -500,6 +500,9 @@ jobs:
           DFKV_SERVER_URING=1 ./build/rdma_lease_loopback_test --gtest_output=xml:lease-uring.xml
           ./build/rdma_lease_client_test --gtest_output=xml:lease-client.xml
           python3 -c 'import xml.etree.ElementTree as E; roots=[E.parse(p).getroot() for p in ("lease-sync.xml","lease-uring.xml","lease-client.xml")]; assert all(int(r.attrib["tests"]) > 0 and not list(r.iter("skipped")) and not list(r.iter("failure")) for r in roots)'
+          # Peer transfer engine (PD disaggregation): one rail here, two below.
+          DFKV_RDMA_DEV=rxe0 ./build/xfer_engine_rdma_test --gtest_output=xml:xfer.xml
+          SKIP_XFER_ONE_RAIL="XferEngineRdma.TwoRailsStripeEveryRail" python3 .github/scripts/check_skips.py xfer.xml SKIP_XFER_ONE_RAIL
       # The loopback tests that skipped on one device (they need two rails),
       # again with DFKV_RDMA_DEV=rxe0,rxe1. Tests that still skip (GPU,
       # opt-in benchmarks) are listed; a two-rail test that skips fails.
@@ -515,6 +518,8 @@ jobs:
           DFKV_RDMA_DEV=rxe0,rxe1 ./build/rdma_loopback_test --gtest_filter="$filter" --gtest_output=xml:loopback-two-rails.xml
           # With two rails none of the two-rail tests may skip.
           python3 .github/scripts/check_skips.py loopback-two-rails.xml SKIP_RXE SKIP_OTHER SKIP_OPT_IN
+          DFKV_RDMA_DEV=rxe0,rxe1 ./build/xfer_engine_rdma_test --gtest_output=xml:xfer-two-rails.xml
+          python3 .github/scripts/check_skips.py xfer-two-rails.xml
       - name: Exercise RDMA through the shipped runtime image
         if: steps.rxe_probe.outputs.ok == 'true'
         run: |
