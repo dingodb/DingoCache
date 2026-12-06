@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- RDMA: the server advertises its `--max-msg` in the capability probe reply
+  (reserved bytes 6-7, 64 KiB units; older peers ignore or send 0). A client
+  whose `DFKV_RDMA_MAX_BLOCK_BYTES` exceeds a server's cap logs one error per
+  such server and exports `dfkv_rdma_client_server_max_msg_min_bytes` /
+  `dfkv_rdma_client_server_max_msg_below_bound_nodes`. New C API
+  `dfkv_server_max_block_bytes()` returns the smallest cap the current members
+  advertise, and the connectors' startup object-size preflight now uses the
+  smaller of the client and server bounds: a hybrid model's Mamba/KDA state
+  larger than the server cap fails at startup instead of being refused PUT by
+  PUT while L3 silently misses.
 - LogStore (`--eviction-ghost-capacity-per-disk` /
   `DFKV_EVICTION_GHOST_CAPACITY_PER_DISK`, default `0` = off): bounded per-disk
   eviction ghost history (`DiskEvictionGhost`) for miss-vs-eviction

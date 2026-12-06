@@ -126,6 +126,10 @@ class RdmaTransport : public Transport {
   bool pipelined() const override { return true; }
   size_t MaxSgPayloadSegs() const override { return sg_payload_segs_; }
   uint64_t MaxBlockBytes() const override { return OpBound(); }
+  // Smallest --max-msg the given servers advertise in their probe reply,
+  // probing each once; 0 when none advertises one (older servers) or none
+  // answers. A server below MaxBlockBytes() refuses every larger object.
+  uint64_t ServerMaxBlockBytes(const std::vector<std::string>& nodes) override;
   // Pipelined: up to `depth_` requests in flight on a single connection (default 4; env DFKV_RDMA_DEPTH).
   std::vector<Status> CacheMany(const std::string& node,
                                 const std::vector<CacheItem>& items) override;
@@ -413,6 +417,9 @@ class RdmaTransport : public Transport {
                       bool* read_depth_supported = nullptr,
                       bool* fused_pull_release_supported = nullptr,
                       char* fused_probe_reply = nullptr) const;
+  // Records the --max-msg a probe reply advertised for `node` and, the first
+  // time it is below this client's bound, logs which side to change.
+  void NoteServerMaxMsg(const std::string& node, const char* probe_reply);
   // A buffer of the caller could not be registered on `c`. Marks the
   // connection so that its teardown charges neither rail nor peer.
   void NoteLocalRegistrationFailure(Conn* c, size_t bytes);
@@ -476,6 +483,9 @@ class RdmaTransport : public Transport {
   // Largest block this client has actually handed to the transport.
   mutable std::atomic<uint64_t> max_block_seen_{0};
   mutable std::atomic<uint64_t> oversize_rejects_{0};
+  // Last --max-msg each server advertised (nodes that advertised one).
+  mutable std::mutex server_max_msg_mu_;
+  std::unordered_map<std::string, uint64_t> server_max_msg_;
   // Leased-PUT in-flight datapath. Zero disables the optional capability
   // request and keeps every object on connection-resident receive slots.
   size_t inline_put_max_bytes_ = 4194304;  // DFKV_RDMA_INLINE_PUT_MAX_BYTES

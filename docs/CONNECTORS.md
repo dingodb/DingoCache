@@ -251,13 +251,21 @@ capability；HCA `max_sge` 低于 dfkv 上限时会缩小宽度，高于上限�
 对象恰好等于上限合法，超过上限则在启动/注册阶段给出 required/effective bytes
 与配置提示。此检查不自动增大显式上限，也不修改 native 运行期的 `kInvalid` 契约。
 连接器要求加载包含该查询接口的配套 `libdfkv.so`；缺失接口明确报错，不以旧库
-猜测值继续。该上限是 client-local，不等于已验证所有 server 都能接收；仍须
-核对 payload 与服务端容量。被 elide 的 vLLM client 在首次真正创建时、提交 I/O 前
-执行相同检查。
+猜测值继续。服务端会在 RDMA 探测回复里声明自己的 `--max-msg`；若配套
+`libdfkv.so` 导出 `dfkv_server_max_block_bytes(client)`，预检会探测当前成员，取
+client 上限与最小服务端上限中较小者作为有效上限，因此"对象大于服务端
+`--max-msg`"同样在启动时报错，而不是运行期逐个 PUT 被 `kInvalid` 拒收、L3 静默失效。
+老服务端不声明（返回 0），此时仍只有 client-local 上限。被 elide 的 vLLM client 在
+首次真正创建时、提交 I/O 前执行相同检查。
 
 > **服务端侧上限 `--max-msg`**：默认 32 MiB，即"客户端不声明时给多少"。
-> 它同时是本服务端接受的**上限**：客户端声明**高于**它会被**明确拒绝连接**并打日志，
+> 它同时是本服务端接受的**上限**：某条连接声明的块大小**高于**它会被**明确拒绝连接**并打日志，
 > 而不是悄悄按小的开——后者会让客户端按自己声明的大小发包、打爆对端 recv buffer（RNR/QP 断）。
+> 注意连接声明的是按对象大小分级的连接块（从 `DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES` 起），
+> 不是 `DFKV_RDMA_MAX_BLOCK_BYTES`；大对象走 leased-PUT，超过 `--max-msg` 的逐个返回 `kInvalid`
+> （服务端 `dfkv_rdma_leaseput_oversize_rejects_total`）。客户端会从探测回复得知服务端上限，
+> 低于自身 `DFKV_RDMA_MAX_BLOCK_BYTES` 时每节点打一次 ERROR，并导出
+> `dfkv_rdma_client_server_max_msg_below_bound_nodes`（建议对其 > 0 告警）。两边应设成同一个值。
 > 大集群建议显式设定，否则服务端的内存预算完全由客户端决定，而客户端常由别的团队部署、版本不一。
 
 > `rail_affinity=true` 在 native client 创建前把完整 `DFKV_RDMA_DEV` 收窄为

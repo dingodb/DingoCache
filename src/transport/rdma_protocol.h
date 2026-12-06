@@ -68,15 +68,27 @@ inline bool IsV2Probe(const char frame[kDevNameBytes]) {
          ParseDevFrameProtocol(frame) == kDevProtoV2;
 }
 
+// Bytes 6-7 of the probe reply (reserved and zero before) carry the server's
+// --max-msg, little-endian, in kV2ProbeMaxMsgUnit units rounded down and
+// saturated at 0xFFFF. Zero means "not advertised": an older server. Old
+// clients validate only magic and version, so they ignore it; a new client
+// compares it with its own DFKV_RDMA_MAX_BLOCK_BYTES, because a server cap
+// below the client bound refuses every larger PUT one at a time.
+constexpr uint64_t kV2ProbeMaxMsgUnit = 64ull << 10;
+
 inline void EncodeV2ProbeReply(
     char out[kV2ProbeReplyBytes],
     uint8_t capabilities = kV2ProbeCapWriterRetirement |
                            kV2ProbeCapPullRead | kV2ProbeCapLeasedPut |
-                           kV2ProbeCapDynamicPull | kV2ProbeCapDynamicOnly) {
+                           kV2ProbeCapDynamicPull | kV2ProbeCapDynamicOnly,
+    uint64_t server_max_msg = 0) {
   std::memset(out, 0, kV2ProbeReplyBytes);
   std::memcpy(out, &kV2ProbeMagic, sizeof(kV2ProbeMagic));
   out[4] = static_cast<char>(kDevProtoV2);
   out[5] = static_cast<char>(capabilities);
+  const uint64_t units = server_max_msg / kV2ProbeMaxMsgUnit;
+  const uint16_t wire = units > 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(units);
+  std::memcpy(out + 6, &wire, sizeof(wire));
 }
 
 inline bool ParseV2ProbeReply(const char in[kV2ProbeReplyBytes]) {
@@ -89,6 +101,15 @@ inline bool ParseV2ProbeReply(const char in[kV2ProbeReplyBytes]) {
 inline uint8_t ParseV2ProbeCapabilities(
     const char in[kV2ProbeReplyBytes]) {
   return ParseV2ProbeReply(in) ? static_cast<uint8_t>(in[5]) : 0;
+}
+
+// The server's advertised --max-msg in bytes (a lower bound when saturated),
+// or 0 when the reply is invalid or the server does not advertise one.
+inline uint64_t ParseV2ProbeServerMaxMsg(const char in[kV2ProbeReplyBytes]) {
+  if (!ParseV2ProbeReply(in)) return 0;
+  uint16_t wire = 0;
+  std::memcpy(&wire, in + 6, sizeof(wire));
+  return static_cast<uint64_t>(wire) * kV2ProbeMaxMsgUnit;
 }
 
 inline bool V2ProbeSupportsWriterRetirement(

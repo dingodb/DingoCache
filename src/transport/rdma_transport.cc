@@ -1606,6 +1606,43 @@ RdmaTransport::ProbeResult RdmaTransport::ProbeV2(
             : closed ? ProbeResult::kClosed : ProbeResult::kRejected;
 }
 
+void RdmaTransport::NoteServerMaxMsg(const std::string& node,
+                                     const char* probe_reply) {
+  const uint64_t cap = rdma::ParseV2ProbeServerMaxMsg(probe_reply);
+  if (cap == 0) return;
+  {
+    std::lock_guard<std::mutex> lock(server_max_msg_mu_);
+    const auto [it, inserted] = server_max_msg_.emplace(node, cap);
+    if (!inserted && it->second == cap) return;
+    it->second = cap;
+  }
+  const uint64_t bound = OpBound();
+  if (cap >= bound) return;
+  DFKV_LOG_ERROR("rdma: server " + node + " advertises --max-msg " +
+                 std::to_string(cap) + "B, below this client's block bound " +
+                 std::to_string(bound) +
+                 "B (DFKV_RDMA_MAX_BLOCK_BYTES); it refuses every object "
+                 "above " + std::to_string(cap) +
+                 "B. Raise the server's --max-msg to at least " +
+                 std::to_string(bound) +
+                 "B or lower DFKV_RDMA_MAX_BLOCK_BYTES to match.");
+}
+
+uint64_t RdmaTransport::ServerMaxBlockBytes(
+    const std::vector<std::string>& nodes) {
+  uint64_t smallest = 0;
+  for (const auto& node : nodes) {
+    char reply[rdma::kV2ProbeReplyBytes]{};
+    if (ProbeV2(node, nullptr, 0, 0, nullptr, nullptr, nullptr, reply) !=
+        ProbeResult::kSupported)
+      continue;
+    NoteServerMaxMsg(node, reply);
+    const uint64_t cap = rdma::ParseV2ProbeServerMaxMsg(reply);
+    if (cap != 0 && (smallest == 0 || cap < smallest)) smallest = cap;
+  }
+  return smallest;
+}
+
 namespace {
 // What the operations on this thread did about unreachable peers since the
 // record was last taken: refused a connect because the address was held, and
@@ -2178,6 +2215,7 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
       result.failure = AcquireFailure::kEndpoint;
       return result;
     }
+    NoteServerMaxMsg(node, probe_reply);
   }
   const bool want_fused =
       allow_opt_in_pending_ && fused_pull_release_supported;

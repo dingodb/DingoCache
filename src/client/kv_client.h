@@ -247,6 +247,11 @@ class KVClient {
 
   // Effective client-local logical object ceiling, or zero if unsupported.
   uint64_t MaxBlockBytes() const { return t_->MaxBlockBytes(); }
+  // Smallest --max-msg the current members advertise, probing each; zero when
+  // the transport or the servers do not advertise one.
+  uint64_t ServerMaxBlockBytes() {
+    return t_->ServerMaxBlockBytes(MemberAddresses());
+  }
 
   // Hot-swap the cluster membership (rebuilds the consistent-hash ring).
   // Thread-safe vs concurrent Put/Get/Exist.

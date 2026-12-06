@@ -327,6 +327,13 @@ uint64_t dfkv_max_block_bytes(dfkv_client_t c) {
   });
 }
 
+uint64_t dfkv_server_max_block_bytes(dfkv_client_t c) {
+  return NoThrow<uint64_t>(0, [&] {
+    if (!c) return uint64_t{0};
+    return static_cast<KVClient*>(c)->ServerMaxBlockBytes();
+  });
+}
+
 static int BatchPutC(dfkv_client_t c, const void* const* keys,
                      const uint64_t* key_lens, const void* const* route_keys,
                      const uint64_t* route_key_lens, const void** ptrs,

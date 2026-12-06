@@ -346,6 +346,23 @@ std::string RdmaTransport::MetricsText() const {
   s += "dfkv_rdma_client_oversize_rejects_total " +
        std::to_string(oversize_rejects_.load(std::memory_order_relaxed)) +
        "\n";
+  {
+    uint64_t below = 0, smallest = 0;
+    const uint64_t bound = OpBound();
+    {
+      std::lock_guard<std::mutex> lock(server_max_msg_mu_);
+      for (const auto& entry : server_max_msg_) {
+        if (entry.second < bound) ++below;
+        if (smallest == 0 || entry.second < smallest) smallest = entry.second;
+      }
+    }
+    s += "# HELP dfkv_rdma_client_server_max_msg_min_bytes Smallest --max-msg advertised by a probed server (0: none advertised)\n";
+    s += "# TYPE dfkv_rdma_client_server_max_msg_min_bytes gauge\n";
+    s += "dfkv_rdma_client_server_max_msg_min_bytes " + std::to_string(smallest) + "\n";
+    s += "# HELP dfkv_rdma_client_server_max_msg_below_bound_nodes Probed servers whose --max-msg is below this client's block bound; they refuse larger objects\n";
+    s += "# TYPE dfkv_rdma_client_server_max_msg_below_bound_nodes gauge\n";
+    s += "dfkv_rdma_client_server_max_msg_below_bound_nodes " + std::to_string(below) + "\n";
+  }
   s += "# HELP dfkv_rdma_client_inline_put_max_bytes Leased-PUT inline threshold (env DFKV_RDMA_INLINE_PUT_MAX_BYTES); objects above it use per-op staging leases\n";
   s += "# TYPE dfkv_rdma_client_inline_put_max_bytes gauge\n";
   s += "dfkv_rdma_client_inline_put_max_bytes " +

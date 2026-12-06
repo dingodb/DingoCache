@@ -239,6 +239,8 @@ _GAUGES: dict[str, tuple[str, ...]] = {
     "dfkv_rdma_client_topology_nodes": (),
     "dfkv_rdma_client_inline_put_max_bytes": (),
     "dfkv_rdma_client_connection_min_block_bytes": (),
+    "dfkv_rdma_client_server_max_msg_min_bytes": (),
+    "dfkv_rdma_client_server_max_msg_below_bound_nodes": (),
     "dfkv_rdma_client_connection_class_active": ("block_bytes", "depth"),
     "dfkv_rdma_client_connection_class_idle": ("block_bytes", "depth"),
 }

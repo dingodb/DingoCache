@@ -10719,6 +10719,48 @@ TEST(RdmaLoopback, MaxBlockBytesReportsResolvedClientLocalCeiling) {
   }
 }
 
+// A server whose --max-msg is below the client's block bound refuses every
+// larger object. It advertises its cap in the probe reply, so the client can
+// report the mismatch (C API, metric) before the first refused PUT.
+TEST(RdmaLoopback, ServerAdvertisesMaxMsgBelowClientBound) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+  constexpr size_t kServerCap = 128 * 1024;
+  RdmaNode small("maxmsg_small", kServerCap);
+  RdmaNode full("maxmsg_full", kMaxMsg);
+  // Data connections start below the server cap, so objects it takes connect.
+  ScopedEnv min_block("DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES", "65536");
+  RdmaTransport rt(kMaxMsg);
+  KVClient c({{"s", small.addr}}, SelfHdr(), &rt);
+  ASSERT_EQ(dfkv_max_block_bytes(&c), kMaxMsg);
+
+  EXPECT_EQ(dfkv_server_max_block_bytes(&c), kServerCap);
+  const std::string metrics = rt.MetricsText();
+  EXPECT_NE(metrics.find("dfkv_rdma_client_server_max_msg_min_bytes " +
+                         std::to_string(kServerCap) + "\n"),
+            std::string::npos);
+  EXPECT_NE(metrics.find(
+                "dfkv_rdma_client_server_max_msg_below_bound_nodes 1\n"),
+            std::string::npos);
+
+  // What the server takes still round-trips; above its cap it refuses.
+  std::string fits(kServerCap - 4096, 'f');
+  ASSERT_TRUE(c.Put("maxmsg-fits", fits.data(), fits.size()));
+  std::string over(kServerCap + 4096, 'o');
+  EXPECT_FALSE(c.Put("maxmsg-over", over.data(), over.size()));
+  std::string got(fits.size(), '\0');
+  ASSERT_TRUE(c.Get("maxmsg-fits", got.data(), got.size()));
+  EXPECT_EQ(got, fits);
+
+  // Matching caps: the smallest advertised equals the bound, nothing below.
+  RdmaTransport rt2(kMaxMsg);
+  KVClient matched({{"f", full.addr}}, SelfHdr(), &rt2);
+  EXPECT_EQ(dfkv_server_max_block_bytes(&matched), kMaxMsg);
+  EXPECT_NE(rt2.MetricsText().find(
+                "dfkv_rdma_client_server_max_msg_below_bound_nodes 0\n"),
+            std::string::npos);
+  EXPECT_EQ(dfkv_server_max_block_bytes(nullptr), 0u);
+}
+
 // DCP2 declared caps: a client that tightens its max block size gets smaller
 // shared slots and must still complete every op within the declaration;
 // oversized ops fail client-side with kInvalid without touching the wire.
