@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- RAM tier: the default arena extent (`DFKV_RAM_TIER_EXTENT_BYTES`) is 64 MiB,
+  up from 32 MiB. A value larger than one extent gets no RAM slot (there is no
+  dedicated reserve by default), so it was written to disk synchronously
+  before the PUT returned. Kimi-K3.1's per-rank KDA state is about 56 MiB:
+  with 32 MiB extents every one of them took that path (PUT p50 0.53 s under
+  load on one NVMe; 0.015 s once admitted). Small values are unaffected (a
+  1 MiB value fills 95.1% of the arena at 64 MiB vs 95.8% at 32 MiB). The
+  default 16 GiB RAM tier still keeps 8 shards (256 extents); a budget below
+  that loses shards, so set the old value explicitly there.
+- Server: the default `--max-msg` is 64 MiB, up from 32 MiB, the same as the
+  RAM-tier extent and as the default of the client's
+  `DFKV_RDMA_MAX_PAYLOAD_BYTES` (and of the TCP request bound, which already
+  resolved to 64 MiB). A value up to 64 MiB is now accepted by a server with
+  default flags and fits one RAM-tier slot. An explicit `--max-msg` or
+  `DFKV_RDMA_MAX_PAYLOAD_BYTES` still wins.
+
 - Client: a batched existence probe over RDMA (`dfkv_batch_exist`, the
   connectors' `batch_exists_v2`) is now one `kExistBatch` exchange per node
   per 1024 keys, all nodes at once on the client's own threads. It used to be

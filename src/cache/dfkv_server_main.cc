@@ -227,7 +227,7 @@ int main(int argc, char** argv) {
   unsigned long long cap = args.GetU64("--cap", 1ull << 30);
   // Read here, before the one args.ok() check below, in every build: a value
   // that does not parse must stop the start, not become the default.
-  const unsigned long long max_msg = args.GetU64("--max-msg", 32ull << 20);
+  const unsigned long long max_msg = args.GetU64("--max-msg", 64ull << 20);
   (void)max_msg;  // the hard payload ceiling of the RDMA server
   // A nonempty explicit flag wins over DFKV_STORE_ENGINE. An explicitly empty
   // value resets that environment override too; an absent flag leaves the

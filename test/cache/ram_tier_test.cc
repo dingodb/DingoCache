@@ -2087,6 +2087,9 @@ TEST(RamTier, ReclaimTickCapsClearLimitedCalls) {
   auto o = Opts(slots * 4096);
   o.large_reserve_bytes = 0;
   o.reclaim_interval_ms = 0;
+  // The budget (160 MiB) is a whole number of 32 MiB extents, so every slot
+  // fits without an eviction; the 64 MiB default would leave 32 MiB unused.
+  ScopedEnv extent("DFKV_RAM_TIER_EXTENT_BYTES", "33554432");
   RamTier rt(o, sink.fn());
   ASSERT_TRUE(rt.ok());
   ASSERT_EQ(rt.shards(), 1u);

@@ -367,7 +367,7 @@ LimitMEMLOCK=infinity        # RDMA 需要锁页内存
 WantedBy=multi-user.target
 ```
 
-> **`--max-msg` 默认 32 MiB，是 server 接受的逻辑 block 上限；client
+> **`--max-msg` 默认 64 MiB（2.48 及以前为 32 MiB），是 server 接受的逻辑 block 上限；client
 > `DFKV_RDMA_MAX_BLOCK_BYTES` 不得超过它。** client 每次 data Acquire 按当前
 > operation 最大对象选择 power-of-two connection class；逻辑上限不再决定所有
 > QP 的物理 slot。server 小于 client 逻辑声明仍会拒绝连接，避免超限对象被误收：
@@ -876,7 +876,7 @@ WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 �
 | `--ram-reclaim-ms` / `DFKV_RAM_RECLAIM_MS` | `10 ms`, `0`=关 | RAM tier 后台回收 tick |
 | `--eviction-ghost-capacity-per-disk` / `DFKV_EVICTION_GHOST_CAPACITY_PER_DISK` | `0`=关 | LogStore 单盘最近自然淘汰 key 诊断窗口条目上限（仅内存环形 LRU，不落盘；见 `docs/METRICS.md`）。每条约 112 B 堆内存（实测 glibc），例如每盘 100 万条约 110 MiB，按盘数累加，无上限保护，按内存预算设置。开启后不经 RAM 的读都要多拿一次该盘 LogStore 的全局锁，淘汰时每条记录在锁内多一次哈希表/链表操作（含 PUT 前台内联回收）；生产开启前先在单节点对比读延迟与 PUT 尾延迟 |
 | `--log` / `DFKV_LOG` | `INFO` | INFO/DEBUG/WARN/ERROR，大小写均可；不认识的词按 INFO 并在 stderr 提示 |
-| `--max-msg`（或 `DFKV_RDMA_MAX_PAYLOAD_BYTES`） | `32 MiB` | 单笔 payload 硬上限（RDMA 与 TCP 数据路径同受此限） |
+| `--max-msg`（或 `DFKV_RDMA_MAX_PAYLOAD_BYTES`） | `64 MiB`（2.48 及以前为 32 MiB） | 单笔 payload 硬上限（RDMA 与 TCP 数据路径同受此限） |
 | `--version, -V` / `--help` | — | 打印版本/帮助并退出 |
 
 #### b. RDMA 传输面（server/client 读取方见各项说明）
@@ -945,8 +945,8 @@ WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 �
 
 | env | 默认 | 说明 |
 |---|---|---|
-| `DFKV_RAM_TIER_EXTENT_BYTES` | — | arena extent 大小（通常保留默认；与 `DFKV_RAM_TIER_BYTES` 比例决定并发度） |
-| `DFKV_RAM_TIER_LARGE_RESERVE_BYTES` | `0`（不保留） | 超大对象（超出 arena extent）的 dedicated allocation 预算。默认不保留：超出 extent 的值不进 RAM，直接写盘、从盘读（早于此的版本默认给它们留两个 extent）；设一个预算即恢复为进 RAM。默认 `--max-msg` 等于 extent，到不了这条路径；只有调大 `--max-msg` 时才有意义。设了之后预算满时按进入顺序淘汰最老的（只看这类对象，不扫整个索引） |
+| `DFKV_RAM_TIER_EXTENT_BYTES` | `64 MiB` | arena extent 大小，也是不需要 dedicated 预算就能进 RAM 的最大值（与 `DFKV_RAM_TIER_BYTES` 比例决定并发度） |
+| `DFKV_RAM_TIER_LARGE_RESERVE_BYTES` | `0`（不保留） | 超大对象（超出 arena extent）的 dedicated allocation 预算。默认不保留：超出 extent 的值不进 RAM，在 PUT 返回前同步写盘、从盘读（早于此的版本默认给它们留两个 extent）；设一个预算即恢复为进 RAM。默认 `--max-msg` 等于 extent（都是 64 MiB），到不了这条路径；只有把 `--max-msg` 调到 extent 以上时才有意义。设了之后预算满时按进入顺序淘汰最老的（只看这类对象，不扫整个索引） |
 | `DFKV_RAM_TIER_SHARDS` | `8`, 硬上限 64 | 锁分片 |
 | `DFKV_RAM_TIER_NUMA` | `interleave` | interleave / off |
 | `DFKV_RAM_TIER_LOCK` | `on` | arena 是否锁在内存里（`mlock2`）；锁不上只告警，`dfkv_ram_arena_locked` 反映实际结果 |
@@ -958,7 +958,7 @@ WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 �
 | `DFKV_RAM_PROMOTE_WINDOW_MS` | `30000`，范围 1–86400000 | 只在 `second` 下读取：两次读间隔不超过这个值才算"又读了一次"。按负载里同一个 key 两次读之间的预期间隔来定，取比它稍大的值（例如同一前缀约 10 秒复用一次，就用 15000–30000）：比间隔小，热数据永远装不进 RAM；太大，扫描里偶尔被读两次的 key 也会装进去。不跟着保留时长（retention TTL）走：那是另一回事。记录的 key 最多 262144 个（约 36 MB），满了先忘最久没读的。`dfkv_ram_promote_deferred_total` 是因此没装的读，`dfkv_ram_recent_reads` 是当前记着的 key 数；非法值（0、非数字）告警后用默认值 |
 | `DFKV_RAM_SHUTDOWN_DRAIN_TIMEOUT_S` | `30`，上限 3600，`0` 表示不等 | 停止时给 RAM 层积压刷盘的时限，从开始停止算起。到时还只在内存里的对象直接丢弃（缓存语义，日志里有数量），然后各盘照常同步并写 clean。要小于 `TimeoutStopSec` 减去停请求和各盘同步的时间；默认值按 systemd 默认的 90 秒停止超时取的，`TimeoutStopSec` 调大了就一起调大。非法值（非数字、带单位）告警后用默认值 |
 
-> **大对象为主时调大 extent。** arena 按 extent（默认 32 MiB）分给各尺寸类，一个
+> **大对象为主时调大 extent。** arena 按 extent（默认 64 MiB，2.48 及以前为 32 MiB）分给各尺寸类，一个
 > extent 只放整数个同类 slot，放不下的尾部空着；slot 本身还按尺寸格点向上取整
 > （最多约 25%）。对象较大时尾部占比很高：一个 17 MiB 的值占约 19 MiB 的 slot，
 > 32 MiB 的 extent 只放得下一个。单元级实测（768 MiB arena、单一值大小，前一个数

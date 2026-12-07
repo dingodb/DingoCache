@@ -795,7 +795,7 @@ class RamTier {
   // insertion, allocation, lookup, and index lookup.
   static constexpr size_t kMaxShards = 64;
   void ReclaimTick(Shard& s, size_t shard_idx);
-  // Rebalance rate cap: extents moved per tick per hot class (32 MiB default
+  // Rebalance rate cap: extents moved per tick per hot class (64 MiB default
   // extents; converges in well under a second at the 10 ms tick).
   static constexpr size_t kGrowExtentsPerTick = 8;
   void DropLocked(Shard& s, const BlockKey& key);  // s.mu held

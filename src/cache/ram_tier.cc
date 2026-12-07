@@ -150,7 +150,10 @@ RamTier::RamTier(Options opt, FlushFn flush)
   if (opt_.bytes < opt_.slot_granularity)
     opt_.bytes = opt_.slot_granularity;
 
-  uint64_t ext = 32ull << 20;
+  // 64 MiB: large enough that a Kimi-K3.1 KDA state (~56 MiB per rank) is a
+  // single arena slot instead of bypassing the RAM tier to a synchronous disk
+  // write (no dedicated reserve by default, see kv_node_server.cc).
+  uint64_t ext = 64ull << 20;
   const bool extent_explicit =
       std::getenv("DFKV_RAM_TIER_EXTENT_BYTES") != nullptr;
   {
