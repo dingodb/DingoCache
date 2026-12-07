@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Client: a batched existence probe over RDMA (`dfkv_batch_exist`, the
+  connectors' `batch_exists_v2`) is now one `kExistBatch` exchange per node
+  per 1024 keys, all nodes at once on the client's own threads. It used to be
+  cut into read-sized shards (`DFKV_READ_SHARD_KEYS`) and queued on the
+  process-wide read scheduler behind bulk GET/PUT shards: a long-prefix
+  lookup (about 2,000 pages × KV, Mamba and indexer keys on a 43-node ring)
+  became some 350 small RPCs and took 1-3.5 s under L3 load, while the
+  equivalent REFRESH probe of `batch_exists` stayed under a millisecond.
+  Nodes without op 27 are still probed key by key across sharded connections.
 - RDMA: the server advertises its `--max-msg` in the capability probe reply
   (reserved bytes 6-7, 64 KiB units; older peers ignore or send 0). A client
   whose `DFKV_RDMA_MAX_BLOCK_BYTES` exceeds a server's cap logs one error per

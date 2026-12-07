@@ -5147,6 +5147,44 @@ std::vector<Status> KVClient::ExistBatchOnNode(
   return sts;
 }
 
+// Key-by-key ExistMany for a node without kExistBatch, its keys sharded
+// across pooled connections (DFKV_READ_SHARD_KEYS / DFKV_READ_MAX_CONNS) so
+// one QP does not serialize thousands of probes.
+std::vector<Status> KVClient::ExistManySharded(const std::string& node,
+                                               const std::vector<BlockKey>& keys,
+                                               std::vector<char>* exists,
+                                               std::string* dev) {
+  using Group = std::pair<std::string, std::vector<size_t>>;
+  std::vector<size_t> all(keys.size());
+  for (size_t i = 0; i < all.size(); ++i) all[i] = i;
+  std::vector<Group> shards = ShardReadGroups(std::vector<Group>{{node, all}});
+  std::vector<Status> sts(keys.size(), Status::kInvalid);
+  exists->assign(keys.size(), 0);
+  std::vector<std::string> devs(shards.size());
+  RunReadScheduled(shards.size(), [&](size_t s) {
+    const std::vector<size_t>& idx = shards[s].second;
+    std::vector<BlockKey> sub;
+    sub.reserve(idx.size());
+    for (size_t k : idx) sub.push_back(keys[k]);
+    std::vector<char> ex;
+    const std::vector<Status> r =
+        t_->ExistMany(node, sub, &ex, dev ? &devs[s] : nullptr);
+    for (size_t m = 0; m < idx.size(); ++m) {
+      if (m < r.size()) sts[idx[m]] = r[m];
+      if (m < ex.size()) (*exists)[idx[m]] = ex[m];
+    }
+  }, [&](size_t s) -> const std::string& { return shards[s].first; });
+  if (dev) {
+    for (const std::string& d : devs) {
+      if (!d.empty()) {
+        *dev = d;
+        break;
+      }
+    }
+  }
+  return sts;
+}
+
 std::vector<bool> KVClient::BatchExistDirectRouted(
     const std::vector<std::string>& keys, std::vector<Status>* statuses,
     const KvRouteKeys* route_keys) {
@@ -5204,12 +5242,17 @@ std::vector<bool> KVClient::BatchExistDirectRouted(
     if (statuses) *statuses = std::move(raw);
     return std::vector<bool>(e.begin(), e.end());
   }
-  // RDMA: shard each node's keys across pooled connections; a shard is one
-  // kExistBatch exchange per kExistBatchMaxKeys keys. A node without the op
-  // gets ExistMany, served key-by-key on one QP: sharding keeps a single-node
-  // ring from serializing thousands of scheduler probes before any KV load
-  // can start. Keep original indices in every shard so result ordering is
-  // unchanged.
+  // RDMA: one group per node, answered by kExistBatch exchanges of up to
+  // kExistBatchMaxKeys keys each, the nodes in parallel on our own threads --
+  // the shape kRetain uses. Existence probes are tiny control-lane round
+  // trips: splitting them into read-sized shards (DFKV_READ_SHARD_KEYS) and
+  // queueing those on the process-wide ReadScheduler behind bulk GET/PUT
+  // shards turned one scheduler lookup of a long prefix (thousands of keys)
+  // into hundreds of RPCs waiting behind L3 loads, seconds under load. A
+  // node without the op gets ExistMany, served key-by-key on one QP; its keys
+  // are still sharded across connections so a single-node ring does not
+  // serialize thousands of probes. Original indices are kept so result
+  // ordering is unchanged.
   std::unique_ptr<PernodeStat> unrouted;
   if (pernode_on) unrouted = std::make_unique<PernodeStat>();
   std::map<std::string, std::vector<size_t>> by_node;
@@ -5226,14 +5269,16 @@ std::vector<bool> KVClient::BatchExistDirectRouted(
     }
     by_node[node].push_back(i);
   }
-  std::vector<std::pair<std::string, std::vector<size_t>>> groups =
-      ShardReadGroups(std::vector<std::pair<std::string, std::vector<size_t>>>(
-          by_node.begin(), by_node.end()));
+  std::vector<std::pair<std::string, std::vector<size_t>>> groups(
+      by_node.begin(), by_node.end());
   std::vector<PernodeStat> gstat(pernode_on ? groups.size() : 0);
-  const auto node_of = [&](size_t g) -> const std::string& {
-    return groups[g].first;
-  };
-  RunReadScheduled(groups.size(), [&](size_t g) {
+  // Every node at once: these are small control-lane exchanges, so a large
+  // ring answers in one round trip rather than groups / batch_concurrency.
+  constexpr size_t kMaxExistFanout = 64;
+  RunParallel(groups.size(),
+              std::max(BatchWorkers(groups.size()),
+                       std::min(groups.size(), kMaxExistFanout)),
+              [&](size_t g) {
     const std::string& node = groups[g].first;
     const std::vector<size_t>& idx = groups[g].second;
     uint64_t now = NowMs();
@@ -5252,8 +5297,8 @@ std::vector<bool> KVClient::BatchExistDirectRouted(
     std::chrono::steady_clock::time_point pn_t0;
     if (pernode_on) pn_t0 = std::chrono::steady_clock::now();
     std::vector<Status> sts = ExistBatchOnNode(node, bkeys, &ex);
-    if (sts.empty())
-      sts = t_->ExistMany(node, bkeys, &ex, pernode_on ? &shard_dev : nullptr);
+    if (sts.empty()) sts = ExistManySharded(node, bkeys, &ex,
+                                            pernode_on ? &shard_dev : nullptr);
     if (pernode_on) {
       const uint64_t us = static_cast<uint64_t>(
           std::chrono::duration<double, std::micro>(
@@ -5304,7 +5349,7 @@ std::vector<bool> KVClient::BatchExistDirectRouted(
               ? 1
               : 0;
     }
-  }, node_of);
+  });
   if (pernode_on) {
     std::map<std::string, PernodeStat> per;
     for (size_t g = 0; g < groups.size(); ++g) {
@@ -5515,7 +5560,13 @@ std::vector<bool> KVClient::BatchPutSgImpl(const std::vector<KvPutItemSg>& items
       ShardReadGroups(std::vector<std::pair<std::string, std::vector<size_t>>>(
           by_node.begin(), by_node.end()));
   std::vector<PernodeStat> gstat(pernode_on ? groups.size() : 0);
-  RunParallel(groups.size(), BatchWorkers(groups.size()), [&](size_t g) {
+  // Every node at once: these are small control-lane exchanges, so a large
+  // ring answers in one round trip rather than groups / batch_concurrency.
+  constexpr size_t kMaxExistFanout = 64;
+  RunParallel(groups.size(),
+              std::max(BatchWorkers(groups.size()),
+                       std::min(groups.size(), kMaxExistFanout)),
+              [&](size_t g) {
     const std::string& node = groups[g].first;
     const std::vector<size_t>& idx = groups[g].second;
     uint64_t now = NowMs();
