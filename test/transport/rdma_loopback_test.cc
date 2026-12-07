@@ -2253,8 +2253,9 @@ TEST(RdmaLoopback, BatchExistIsBatchedOverRdma) {
                : std::stoull(m.substr(at + series.size() + 2));
   };
   const uint64_t requests = counter("dfkv_exist_batch_requests_total");
-  EXPECT_GE(requests, 2u);
-  EXPECT_LE(requests, 16u) << "one request per shard and 1024 keys";
+  // One node, 1500 keys: one kExistBatch per 1024 keys, not one per
+  // read-sized shard.
+  EXPECT_EQ(requests, 2u);
   EXPECT_EQ(counter("dfkv_exist_hit_total"), 375u);
   EXPECT_EQ(counter("dfkv_exist_miss_total"), 1125u);
 }

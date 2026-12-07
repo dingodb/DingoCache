@@ -488,6 +488,10 @@ class KVClient {
   std::vector<bool> BatchExistDirect(
       const std::vector<std::string>& keys, std::vector<Status>* statuses,
       const KvRouteKeys* route_keys = nullptr);
+  std::vector<Status> ExistManySharded(const std::string& node,
+                                       const std::vector<BlockKey>& keys,
+                                       std::vector<char>* exists,
+                                       std::string* dev);
   std::vector<bool> BatchExistDirectRouted(
       const std::vector<std::string>& keys, std::vector<Status>* statuses,
       const KvRouteKeys* route_keys = nullptr);
