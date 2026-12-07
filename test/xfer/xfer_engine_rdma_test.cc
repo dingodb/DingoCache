@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include "transport/rdma_transport.h"
 #include "xfer/xfer_engine.h"
 
 namespace dfkv::xfer {
@@ -72,6 +73,10 @@ class XferEngineRdma : public ::testing::Test {
   void SetUp() override {
     rails_ = Rails();
     if (rails_.empty()) GTEST_SKIP() << "no RDMA device";
+    // A device can be listed yet unusable (e.g. a cloud VF with a small
+    // RLIMIT_MEMLOCK, where ibv_reg_mr fails with ENOMEM); skip there as the
+    // transport's RDMA tests do.
+    if (!RdmaTransport::Available()) GTEST_SKIP() << "no usable RDMA device";
     first_ = rails_[0];
   }
   std::vector<std::string> rails_;
