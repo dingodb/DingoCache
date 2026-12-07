@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.49.0 — 2026-12-07
+
 - RAM tier: the default arena extent (`DFKV_RAM_TIER_EXTENT_BYTES`) is 64 MiB,
   up from 32 MiB. A value larger than one extent gets no RAM slot (there is no
   dedicated reserve by default), so it was written to disk synchronously
