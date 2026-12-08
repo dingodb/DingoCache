@@ -23,6 +23,14 @@
   configured `direct`/`buffered` (it read `n/a` on log nodes), and each disk
   logs `log <dir>: opened in N s, K objects`. The `wr=` field of the node
   INFO, only ever sent by slab nodes, is gone.
+- Server (LSE read path): a prepared disk read (every RDMA GET served from
+  disk) borrows the segment's descriptor instead of `dup`ing and closing one
+  per read, and carries the generation of the value it pins, so the RAM-tier
+  promotion no longer looks the key up a second time. In direct mode each
+  segment keeps one descriptor (the O_DIRECT one; the buffered one is closed
+  once the open's barrier is done), halving the server's segment
+  descriptors. Releasing a read pin wakes the waiters only when the cleaner
+  is waiting for that segment's pins to drain.
 
 ## 2.49.0 — 2026-12-07
 
