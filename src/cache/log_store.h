@@ -452,6 +452,7 @@ class LogStore : public StoreEngine {
   void MaybeFreeLocked(uint32_t segment);
   uint32_t FreeCountLocked() const;
   std::vector<lse::JournalEntry> LiveJournalEntries();
+  size_t LiveKillCount();  // the kill entries of LiveJournalEntries()
 
   // ---- retention ----
   void ProtectLocked(Entry* e);
