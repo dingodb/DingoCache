@@ -900,6 +900,7 @@ inline RamTier::Hit& RamTier::Hit::operator=(Hit&& other) noexcept {
     ptr = other.ptr;
     len = other.len;
     value_len = other.value_len;
+    allocated_bytes = other.allocated_bytes;
     mr = other.mr;
     in_arena = other.in_arena;
     owner_ = std::exchange(other.owner_, nullptr);
@@ -907,6 +908,7 @@ inline RamTier::Hit& RamTier::Hit::operator=(Hit&& other) noexcept {
     other.ptr = nullptr;
     other.len = 0;
     other.value_len = 0;
+    other.allocated_bytes = 0;
     other.mr = nullptr;
     other.in_arena = false;
   }
