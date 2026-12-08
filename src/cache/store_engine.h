@@ -30,10 +30,10 @@ class KvNodeServer;
 class LogStore;
 
 // Move-only ownership returned by the cheap prep half of RangeDirect. The lease
-// owns the opened descriptor and, where the engine has one, the storage pin that
-// prevents reuse while an asynchronous read is outstanding. Moving transfers
-// both resources; destruction closes/releases them exactly once. A lease with a
-// storage action must be destroyed before its owning StoreEngine.
+// borrows the engine's descriptor (open for the engine's lifetime) and owns the
+// storage pin that prevents reuse while an asynchronous read is outstanding.
+// Moving transfers the pin; destruction releases it exactly once. A lease must
+// be destroyed before its owning StoreEngine.
 class ReadLease {
  public:
 
@@ -70,6 +70,8 @@ class ReadLease {
   size_t head = 0;
   size_t payload_len = 0;
   size_t value_len = 0;
+  // The generation of the value the lease reads (as Lookup reports it).
+  uint64_t generation = 0;
 
  private:
   friend class LogStore;
@@ -96,14 +98,12 @@ class ReadLease {
     lease.release_ = release;
     return lease;
   }
-  void AdoptDescriptor(int fd) noexcept { fd_ = fd; }
   void Release() noexcept {
-    const int fd = std::exchange(fd_, -1);
+    fd_ = -1;
     ReleaseFn release = std::exchange(release_, nullptr);
     void* owner = std::exchange(owner_, nullptr);
     const uint64_t token = std::exchange(token_, 0);
     mismatch_ = nullptr;
-    if (fd >= 0) ::close(fd);
     if (release != nullptr) release(owner, token);
   }
   void MoveFrom(ReadLease&& other) noexcept {
@@ -122,11 +122,13 @@ class ReadLease {
     head = other.head;
     payload_len = other.payload_len;
     value_len = other.value_len;
+    generation = other.generation;
     other.aligned_off = 0;
     other.aligned_len = 0;
     other.head = 0;
     other.payload_len = 0;
     other.value_len = 0;
+    other.generation = 0;
   }
 
   int fd_ = -1;

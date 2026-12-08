@@ -638,6 +638,11 @@ bool LogStore::OpenSegmentFile(uint32_t i, bool create) {
     if (!create &&
         io_->Fallocate(s.fd, 0, static_cast<off_t>(sb_.segment_bytes)) != 0)
       return SetErrno("cannot fallocate segment " + path, errno);
+    // Every later read, write and sync goes through the O_DIRECT descriptor
+    // (fdatasync covers the file whichever descriptor it is called on): one
+    // descriptor per segment, not two.
+    io_->Close(s.fd);
+    s.fd = -1;
   }
   return true;
 }
@@ -793,7 +798,7 @@ bool LogStore::LoadSummary(uint32_t index,
                            bool* loaded) {
   *loaded = false;
   Segment& s = segments_[index];
-  const int fd = s.dio_fd >= 0 ? s.dio_fd : s.fd;
+  const int fd = IoFd(s);
   AlignedBuf tb(kBlockBytes);
   if (tb.p == nullptr) return SetError("out of memory");
   if (!PreadAll(io_.get(), fd, tb.p, kBlockBytes, sb_.segment_bytes - kBlockBytes))
@@ -830,7 +835,7 @@ bool LogStore::LoadSummary(uint32_t index,
 bool LogStore::WalkSegment(uint32_t index,
                            std::vector<lse::SummaryEntry>* records) {
   Segment& s = segments_[index];
-  const int fd = s.dio_fd >= 0 ? s.dio_fd : s.fd;
+  const int fd = IoFd(s);
   const uint64_t end = sb_.segment_bytes - kBlockBytes;  // the trailer block
   AlignedBuf header(kBlockBytes);
   if (header.p == nullptr) return SetError("out of memory");
@@ -916,7 +921,7 @@ bool LogStore::OpenStore() {
   if (buf.p == nullptr) return SetError("out of memory");
   for (uint32_t i = 0; i < sb_.segment_count; ++i) {
     Segment& s = segments_[i];
-    const int fd = s.dio_fd >= 0 ? s.dio_fd : s.fd;
+    const int fd = IoFd(s);
     if (!PreadAll(io_.get(), fd, buf.p, kBlockBytes, 0))
       return SetErrno("cannot read the header of " + SegmentPath(i), errno);
     lse::SegmentHeader h;
@@ -1050,7 +1055,7 @@ bool LogStore::ClaimIncarnationLocked(uint64_t* inc) {
 // published; its descriptors do not change while the store is open.
 bool LogStore::WriteSegmentHeader(uint32_t index, uint64_t inc, bool empty) {
   const Segment& s = segments_[index];
-  const int fd = s.dio_fd >= 0 ? s.dio_fd : s.fd;
+  const int fd = IoFd(s);
   const lse::Block b = lse::EncodeSegmentHeader({sb_.store_uuid, index, inc});
   if (!PwriteBlock(io_.get(), fd, b.data(), kBlockBytes, 0, /*dsync=*/true))
     return false;
@@ -1379,7 +1384,7 @@ bool LogStore::Close() {
       t.summary_offset = kBlockBytes;
       const lse::Block tb = lse::EncodeTrailer(t);
       Hook("close.preopen_trailer");
-      if (!PwriteBlock(io_.get(), s.dio_fd >= 0 ? s.dio_fd : s.fd, tb.data(),
+      if (!PwriteBlock(io_.get(), IoFd(s), tb.data(),
                        kBlockBytes, sb_.segment_bytes - kBlockBytes, true))
         ok = false;
     }
@@ -1394,7 +1399,7 @@ bool LogStore::Close() {
   ok = ok && Healthy() && !(journal_ && journal_->Failed());
   // Only the segments this run wrote can hold unsynced records.
   for (auto& s : segments_)
-    if (s.dirty && s.fd >= 0 && io_->Fdatasync(s.fd) != 0) ok = false;
+    if (s.dirty && IoFd(s) >= 0 && io_->Fdatasync(IoFd(s)) != 0) ok = false;
   if (ok) {
     sb_.clean = 1;
     ok = WriteSuperblock();
@@ -2153,8 +2158,8 @@ bool LogStore::SealSegment(Lock& lk, uint32_t index) {
             });
   const uint64_t summary_off = s.append_off;
   const uint64_t summary_len = entries.size() * lse::kSummaryEntryBytes;
-  const int fd = s.dio_fd >= 0 ? s.dio_fd : s.fd;
-  const int sync_fd = s.fd;
+  const int fd = IoFd(s);
+  const int sync_fd = fd;
   lse::Trailer t;
   t.store_uuid = sb_.store_uuid;
   t.incarnation = s.incarnation;
@@ -2221,9 +2226,9 @@ void LogStore::SealerLoop() {
       // writes lost.
       std::vector<int> fds;
       for (auto& seg : segments_)
-        if (seg.unsynced && seg.fd >= 0) {
+        if (seg.unsynced && IoFd(seg) >= 0) {
           seg.unsynced = false;
-          fds.push_back(seg.fd);
+          fds.push_back(IoFd(seg));
         }
       lk.unlock();
       int err = 0;
@@ -2304,7 +2309,7 @@ bool LogStore::RelocateOne(Lock& lk, const BlockKey& key, const Entry& e) {
   relocs_[key] = Reloc{e.loc, dest, e.generation, false};
   Segment& src = segments_[e.loc.segment];
   ++src.pins;
-  const int src_fd = src.dio_fd >= 0 ? src.dio_fd : src.fd;
+  const int src_fd = IoFd(src);
   const uint64_t src_off = uint64_t(e.loc.offset_blocks) * kBlockBytes;
   const uint64_t src_inc = e.loc.incarnation;
   lk.unlock();
@@ -2423,7 +2428,7 @@ bool LogStore::RelocateOne(Lock& lk, const BlockKey& key, const Entry& e) {
 bool LogStore::SyncCopiesLocked(Lock& lk, uint32_t victim) {
   std::vector<int> fds;
   for (uint32_t d : segments_[victim].copies)
-    if (segments_[d].fd >= 0) fds.push_back(segments_[d].fd);
+    if (IoFd(segments_[d]) >= 0) fds.push_back(IoFd(segments_[d]));
   if (fds.empty()) return true;
   lk.unlock();
   int err = 0;
@@ -3068,8 +3073,9 @@ void LogStore::Unpin(uint32_t segment) {
   std::lock_guard<std::mutex> lk(mu_);
   Segment& s = segments_[segment];
   if (s.pins > 0) --s.pins;
-  MaybeFreeLocked(segment);
-  state_cv_.notify_all();
+  if (s.pins != 0) return;
+  MaybeFreeLocked(segment);  // wakes the waiters itself when it frees
+  if (s.reclaiming) state_cv_.notify_all();  // the cleaner waits for no pins
 }
 
 uint64_t LogStore::Footprint(const Entry& e) {
@@ -3191,7 +3197,7 @@ Status LogStore::RangeDirect(const BlockKey& key, uint64_t offset,
   const uint64_t alen = AlignUp(pos + n) - start;
   if (alen > io_cap) return Status::kIOError;
   const Segment& s = segments_[e.loc.segment];
-  if (!PreadAll(io_.get(), s.dio_fd >= 0 ? s.dio_fd : s.fd, io_buf, alen, start))
+  if (!PreadAll(io_.get(), IoFd(s), io_buf, alen, start))
     return Status::kIOError;
   const char* data = io_buf + (pos - start);
   if (n == e.value_len && Crc32c(data, n) != e.payload_crc) {
@@ -3219,13 +3225,13 @@ Status LogStore::RangeDirectPrep(const BlockKey& key, uint64_t offset,
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (!AcquireLocked(key, &e)) return Status::kNotFound;
-    const Segment& s = segments_[e.loc.segment];
-    fd = ::dup(s.dio_fd >= 0 ? s.dio_fd : s.fd);
+    fd = IoFd(segments_[e.loc.segment]);
   }
-  // The lease owns the descriptor and the segment pin from here on.
+  // The lease owns the segment pin from here on; the descriptor stays open
+  // for the store's lifetime, which the lease's must end before.
   ReadLease lease = ReadLease::Adopt(fd, this, uint64_t(e.loc.segment) + 1,
                                      &LogStore::ReleaseLeaseThunk);
-  if (fd < 0) return Status::kIOError;
+  lease.generation = e.generation;
   if (offset > e.value_len) return Status::kInvalid;
   const uint64_t remainder = e.value_len - offset;
   const uint64_t n = std::min(length == 0 ? remainder : length, remainder);

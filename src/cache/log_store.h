@@ -327,9 +327,11 @@ class LogStore : public StoreEngine {
     // Records written in this incarnation: the summary it gets when sealed,
     // and the cleaner's view of the segment.
     std::vector<lse::SummaryEntry> summary;
-    int fd = -1;                // buffered descriptor
+    int fd = -1;                // buffered descriptor (buffered mode only)
     int dio_fd = -1;            // O_DIRECT descriptor (direct mode)
   };
+  // The one descriptor a segment is read, written and synced through.
+  static int IoFd(const Segment& s) { return s.dio_fd >= 0 ? s.dio_fd : s.fd; }
   // A PUT in flight, for keep-first joins and the REMOVE fence.
   struct Flight {
     std::condition_variable cv;
