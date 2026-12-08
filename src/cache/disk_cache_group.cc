@@ -168,6 +168,7 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
   }
   for (const auto& quota : tenant_quotas_)
     tenant_quota_rejections_by_hash_.emplace(quota.first, 0);
+  tenant_quotas_any_.store(!tenant_quotas_.empty(), std::memory_order_release);
   config_dump::RecordResolved(
       "DFKV_TENANT_QUOTAS_FILE",
       tenant_quotas_file_.empty() ? "(unset)" : tenant_quotas_file_);
@@ -412,7 +413,6 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
                      store->StartupError());
     }
     opened_counts_.push_back(store->Count());
-    by_id_[canonical_dirs[i]] = i;
     ids_.push_back(dir);
     canonical_ids_.push_back(canonical_dirs[i]);
     if (store->TracksEvictionGhost()) tracks_eviction_ghost_ = true;
@@ -565,17 +565,19 @@ bool DiskCacheGroup::DiskFailedFor(const BlockKey& key) const {
   return index < disks_.size() && !DiskUsable(index);
 }
 
-size_t DiskCacheGroup::HomeIndex(const std::string& name) const {
-  std::string id;
-  if (!ring_.Lookup(name, &id)) return kInvalidDisk;
-  auto it = by_id_.find(id);
-  return it == by_id_.end() ? kInvalidDisk : it->second;
+size_t DiskCacheGroup::HomeIndex(std::string_view name) const {
+  // Disk i is the ring's node i (both are added in the same order).
+  size_t index = 0;
+  if (!ring_.LookupIndex(ConHash::KeyHash(name), &index)) return kInvalidDisk;
+  return index;
 }
 
 size_t DiskCacheGroup::RouteIndex(const BlockKey& key) const {
   if (disks_.size() == 1)
     return ring_write_failed_[0] ? kInvalidDisk : 0;
-  const std::string name = key.Filename();
+  char filename[BlockKey::kFilenameLen + 1];
+  key.FormatFilename(filename);
+  const std::string_view name(filename, BlockKey::kFilenameLen);
   const size_t home = HomeIndex(name);
   if (home == kInvalidDisk || DiskUsable(home)) return home;
   // A store that failed itself retains its historical error semantics: if
@@ -593,7 +595,7 @@ size_t DiskCacheGroup::RouteIndex(const BlockKey& key) const {
   // Its keys go to the healthy disks by highest random weight: each failed
   // disk's keys spread evenly, a healthy disk's keys never move, and a key
   // moves again only if the disk it moved to fails too.
-  const uint64_t hash = std::hash<std::string>{}(name);
+  const uint64_t hash = std::hash<std::string_view>{}(name);
   size_t best = home;
   uint64_t best_score = 0;
   for (size_t i = 0; i < disks_.size(); ++i) {
@@ -1111,6 +1113,10 @@ StoreEngine* DiskCacheGroup::Route(const BlockKey& key) const {
   return index == kInvalidDisk ? nullptr : disks_[index].get();
 }
 uint64_t DiskCacheGroup::TenantLimit(uint64_t tenant_hash) const {
+  // Every PUT asks; without per-tenant quotas (the common deployment) the
+  // answer is the default and the shared lock's cache line stays untouched.
+  if (!tenant_quotas_any_.load(std::memory_order_acquire))
+    return tenant_default_quota_bytes_;
   std::shared_lock<std::shared_mutex> lock(tenant_quotas_mu_);
   const auto it = tenant_quotas_.find(tenant_hash);
   return it == tenant_quotas_.end() ? tenant_default_quota_bytes_ : it->second;
@@ -1148,6 +1154,7 @@ bool DiskCacheGroup::ReloadTenantQuotas(std::string* error) {
                            : kept->second);
   }
   tenant_quotas_.swap(quotas);
+  tenant_quotas_any_.store(!tenant_quotas_.empty(), std::memory_order_release);
   tenant_quota_rejections_by_hash_.swap(rejections);
   tenant_quota_reloads_.fetch_add(1, std::memory_order_relaxed);
   return true;
@@ -1235,14 +1242,8 @@ uint32_t DiskCacheGroup::RetainMaxTtl() const {
 RetentionStats DiskCacheGroup::RetentionStats() const {
   dfkv::RetentionStats sum;
   bool first = true;
-  // With disks that keep retention on the node, theirs: an engine without
-  // it (file) would report it disabled with no TTL.
-  const bool some_retain = std::any_of(
-      disks_.begin(), disks_.end(),
-      [](const std::unique_ptr<StoreEngine>& d) { return d->RetainEnabled(); });
-  for (size_t i = 0; i < disks_.size(); ++i) {
-    if (some_retain && !disks_[i]->RetainEnabled()) continue;
-    const auto st = disks_[i]->GetRetentionStats();
+  for (const auto& disk : disks_) {
+    const auto st = disk->GetRetentionStats();
     sum.enabled = first ? st.enabled : (sum.enabled && st.enabled);
     sum.budget_bytes += st.budget_bytes;
     sum.protected_bytes += st.protected_bytes;
@@ -1389,9 +1390,13 @@ std::vector<Status> DiskCacheGroup::CacheDirectBatch(
   // Admission is evaluated in caller order. Existing keys and batch-internal
   // duplicates are idempotent and consume no additional budget.
   std::vector<uint8_t> charge(items.size(), 0);
+  // Routed once: a disk can fail between two routes of the same key, and the
+  // grouping below indexes by this result.
+  std::vector<size_t> route(items.size(), kInvalidDisk);
   for (size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
     const size_t disk = RouteIndex(item.key);
+    route[i] = disk;
     if (disk == kInvalidDisk || item.len == 0 || item.data == nullptr)
       continue;
     if (!limited[i]) {
@@ -1448,7 +1453,7 @@ std::vector<Status> DiskCacheGroup::CacheDirectBatch(
   std::vector<size_t> participating;
   for (size_t i = 0; i < items.size(); ++i) {
     if (out[i] != Status::kOk) continue;
-    const size_t disk = RouteIndex(items[i].key);
+    const size_t disk = route[i];
     if (groups[disk].empty()) participating.push_back(disk);
     groups[disk].push_back(i);
     out[i] = Status::kIOError;  // actual engine result replaces this default

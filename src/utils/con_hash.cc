@@ -65,7 +65,7 @@ bool ConHash::Lookup(const std::string& key, std::string* node) const {
   return LookupHash(KeyHash(key), node);
 }
 
-bool ConHash::LookupHash(uint32_t h, std::string* node) const {
+bool ConHash::LookupIndex(uint32_t h, size_t* index) const {
   if (points_.empty()) return false;
   auto it = std::lower_bound(
       points_.begin(), points_.end(), h,
@@ -73,7 +73,14 @@ bool ConHash::LookupHash(uint32_t h, std::string* node) const {
         return point.first < value;
       });
   if (it == points_.end()) it = points_.begin();  // wrap around the ring
-  *node = nodes_[it->second].first;
+  *index = it->second;
+  return true;
+}
+
+bool ConHash::LookupHash(uint32_t h, std::string* node) const {
+  size_t index = 0;
+  if (!LookupIndex(h, &index)) return false;
+  *node = nodes_[index].first;
   return true;
 }
 
