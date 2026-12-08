@@ -1,5 +1,8 @@
 # dfkv per-directory storage activation E2E
 
+> The old-slab scenario below applies to candidates before 2.50 only: since
+> 2.50 the slab engine is removed and a candidate refuses a slab root.
+
 `dfkv_storage_activation.py` is the native acceptance driver for the final
 candidate's unset-selector directory activation. It does not use
 `/root/dfkv-dev/current`, create a `LogStore` directly, infer an engine from a

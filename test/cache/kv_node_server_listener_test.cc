@@ -52,7 +52,7 @@ std::unique_ptr<KvNodeServer> StartServer(const char* suffix) {
        std::to_string(::getpid()));
   fs::remove_all(dir);
   fs::create_directories(dir);
-  auto server = std::make_unique<KvNodeServer>(dir.string(), 1ull << 20);
+  auto server = std::make_unique<KvNodeServer>(dir.string(), 64ull << 20);
   EXPECT_EQ(server->Start(0), Status::kOk);
   return server;
 }
@@ -73,7 +73,6 @@ int Dial(const KvNodeServer& server) {
 }  // namespace
 
 TEST(KvNodeServerConfig, WriteBackDefaultsToRamAckAndDiskCanOverride) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv ram_tier("DFKV_RAM_TIER", "1");
   ScopedEnv ram_bytes("DFKV_RAM_TIER_BYTES", "1048576");
   ScopedEnv extent_bytes("DFKV_RAM_TIER_EXTENT_BYTES", "1048576");
@@ -100,7 +99,6 @@ TEST(KvNodeServerConfig, WriteBackDefaultsToRamAckAndDiskCanOverride) {
 }
 
 TEST(KvNodeServerConfig, WriteAroundDoesNotDefaultToRamAck) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv ram_tier("DFKV_RAM_TIER", "1");
   ScopedEnv ram_bytes("DFKV_RAM_TIER_BYTES", "1048576");
   ScopedEnv extent_bytes("DFKV_RAM_TIER_EXTENT_BYTES", "1048576");
@@ -113,7 +111,6 @@ TEST(KvNodeServerConfig, WriteAroundDoesNotDefaultToRamAck) {
 }
 
 TEST(KvNodeServerListener, SaturationRejectsBeyondHandlerLimit) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv max_connections("DFKV_TCP_MAX_CONNS", "2");
   ScopedEnv io_timeout("DFKV_TCP_IO_TIMEOUT_S", "10");
   auto server = StartServer("saturation");
@@ -141,7 +138,6 @@ TEST(KvNodeServerListener, SaturationRejectsBeyondHandlerLimit) {
 }
 
 TEST(KvNodeServerListener, SilentPeerIsReleasedBySocketTimeout) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv max_connections("DFKV_TCP_MAX_CONNS", "4");
   ScopedEnv io_timeout("DFKV_TCP_IO_TIMEOUT_S", "1");
   auto server = StartServer("silent");
@@ -155,7 +151,6 @@ TEST(KvNodeServerListener, SilentPeerIsReleasedBySocketTimeout) {
 }
 
 TEST(KvNodeServerListener, ShutdownInterruptsSilentHandlersPromptly) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv max_connections("DFKV_TCP_MAX_CONNS", "4");
   ScopedEnv io_timeout("DFKV_TCP_IO_TIMEOUT_S", "60");
   auto server = StartServer("shutdown");
@@ -171,7 +166,6 @@ TEST(KvNodeServerListener, ShutdownInterruptsSilentHandlersPromptly) {
 }
 
 TEST(KvNodeServerListener, NormalPooledTcpRemainsFunctionalAtLimit) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv max_connections("DFKV_TCP_MAX_CONNS", "1");
   ScopedEnv io_timeout("DFKV_TCP_IO_TIMEOUT_S", "5");
   auto server = StartServer("pooled");
@@ -200,7 +194,6 @@ TEST(KvNodeServerListener, NormalPooledTcpRemainsFunctionalAtLimit) {
 // its decode/serve gates). Well-formed frames on the same server are
 // unaffected. Regression guard for the hostile-length coalesced-read finding.
 TEST(KvNodeServerListener, RangeLengthBeyondPayloadBoundDropsConnection) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   auto server = StartServer("range_len");
   server->set_max_request_payload(4096);
 
@@ -239,7 +232,6 @@ TEST(KvNodeServerListener, RangeLengthBeyondPayloadBoundDropsConnection) {
 // anchored at accept, so the drip connection is closed while the per-syscall
 // base timeout alone would never have fired (drip interval < base).
 TEST(KvNodeServerListener, SlowDripFirstFrameIsClosedByAbsoluteDeadline) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv max_connections("DFKV_TCP_MAX_CONNS", "4");
   ScopedEnv io_timeout("DFKV_TCP_IO_TIMEOUT_S", "30");  // never fires under drip
   ScopedEnv first_req("DFKV_TCP_FIRST_REQ_MS", "300");
@@ -265,7 +257,6 @@ TEST(KvNodeServerListener, SlowDripFirstFrameIsClosedByAbsoluteDeadline) {
 // normal keep-alive reuse (base per-syscall timeout semantics unchanged), and
 // the restored per-syscall budget must still serve later requests.
 TEST(KvNodeServerListener, FirstFrameDeadlineLeavesKeepAliveTrafficAlone) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv max_connections("DFKV_TCP_MAX_CONNS", "4");
   ScopedEnv io_timeout("DFKV_TCP_IO_TIMEOUT_S", "10");
   ScopedEnv first_req("DFKV_TCP_FIRST_REQ_MS", "300");
@@ -296,7 +287,6 @@ TEST(KvNodeServerListener, FirstFrameDeadlineLeavesKeepAliveTrafficAlone) {
 // Knob off (0) restores the legacy behavior exactly: no absolute deadline, a
 // drip connection lives until the per-syscall base timeout fires.
 TEST(KvNodeServerListener, DisabledFirstFrameDeadlineKeepsLegacyBehavior) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv max_connections("DFKV_TCP_MAX_CONNS", "4");
   ScopedEnv io_timeout("DFKV_TCP_IO_TIMEOUT_S", "30");  // would take 30s to fire
   ScopedEnv first_req("DFKV_TCP_FIRST_REQ_MS", "0");
@@ -319,7 +309,6 @@ TEST(KvNodeServerListener, DisabledFirstFrameDeadlineKeepsLegacyBehavior) {
 }
 
 TEST(KvNodeServerListener, ConfigIsHardBoundedAndExported) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv max_connections("DFKV_TCP_MAX_CONNS", "999999");
   ScopedEnv io_timeout("DFKV_TCP_IO_TIMEOUT_S", "999999");
   ScopedEnv first_req("DFKV_TCP_FIRST_REQ_MS", "99999999");
@@ -345,12 +334,11 @@ TEST(KvNodeServerListener, ConfigIsHardBoundedAndExported) {
 // serve the queued peer once descriptors are back, and still stop promptly.
 TEST(KvNodeServerListener, DescriptorExhaustionBacksOffAndRecovers) {
   const int result = testing_fd::RunInChild([] {
-    ::setenv("DFKV_STORE_ENGINE", "file", 1);
     const fs::path dir = fs::temp_directory_path() /
         ("dfkv_tcp_listener_emfile_" + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
-    auto server = std::make_unique<KvNodeServer>(dir.string(), 1ull << 20);
+    auto server = std::make_unique<KvNodeServer>(dir.string(), 64ull << 20);
     if (server->Start(0) != Status::kOk) return 10;
     const int warm = Dial(*server);
     if (warm < 0) return 11;
@@ -422,7 +410,6 @@ TEST(KvNodeServerListener, DescriptorExhaustionBacksOffAndRecovers) {
 }
 
 TEST(KvNodeServerListener, ThreadThatCannotStartRefusesOnlyThatConnection) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   auto server = StartServer("thread_start");
 
   net::g_fail_thread_starts_for_test.store(1);
@@ -453,7 +440,6 @@ TEST(KvNodeServerListener, ThreadThatCannotStartRefusesOnlyThatConnection) {
 // byte inside the per-syscall timeout, is closed by its own deadline (the
 // base timeout plus its payload at 1 MiB/s).
 TEST(KvNodeServerListener, SlowDripLaterFrameIsClosedByItsDeadline) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv max_connections("DFKV_TCP_MAX_CONNS", "4");
   ScopedEnv io_timeout("DFKV_TCP_IO_TIMEOUT_S", "1");
   ScopedEnv first_req("DFKV_TCP_FIRST_REQ_MS", "300");
@@ -488,7 +474,6 @@ TEST(KvNodeServerListener, SlowDripLaterFrameIsClosedByItsDeadline) {
 // what has arrived (in chunks), not the declared length; it is answered
 // normally once the payload is in.
 TEST(KvNodeServerListener, LargeDeclaredPayloadIsReadAsItArrives) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   const fs::path dir = fs::temp_directory_path() /
       ("dfkv_tcp_listener_payload_grow_" + std::to_string(::getpid()));
   fs::remove_all(dir);
@@ -524,7 +509,6 @@ TEST(KvNodeServerListener, LargeDeclaredPayloadIsReadAsItArrives) {
 // top of its deadline): a 1 MiB first PUT sent over 600 ms is served,
 // although DFKV_TCP_FIRST_REQ_MS is 300.
 TEST(KvNodeServerListener, FirstFrameGetsThePayloadAllowance) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
   ScopedEnv io_timeout("DFKV_TCP_IO_TIMEOUT_S", "10");
   ScopedEnv first_req("DFKV_TCP_FIRST_REQ_MS", "300");
   const fs::path dir = fs::temp_directory_path() /

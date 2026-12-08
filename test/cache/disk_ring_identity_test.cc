@@ -1,5 +1,6 @@
 #include "cache/disk_cache_group.h"
 #include "cache/disk_ring_record.h"
+#include "cache/log_store.h"
 #include "utils/crc32c.h"
 
 #include <fcntl.h>
@@ -81,19 +82,6 @@ void WriteBytes(const fs::path& path, const std::string& bytes) {
   output.write(bytes.data(), bytes.size());
 }
 
-std::unique_ptr<DiskSlabStore> OpenSmallSlab(const std::string& dir,
-                                             uint64_t capacity) {
-  DiskSlabStore::Options options;
-  options.dir = dir;
-  options.capacity_bytes = capacity;
-  options.extent_bytes = 1 << 20;
-  options.slot_granularity = 4096;
-  options.table_sync_ms = 0;
-  options.reclaim_interval_ms = 0;
-  options.defer_activation = true;
-  return std::make_unique<DiskSlabStore>(options);
-}
-
 class DiskRingIdentityTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -121,22 +109,11 @@ class DiskRingIdentityTest : public ::testing::Test {
   }
 
   std::unique_ptr<DiskCacheGroup> Open(
-      const std::vector<std::string>& dirs, const char* engine = "file") {
+      const std::vector<std::string>& dirs, const char* engine = "log") {
     DiskCacheGroup::Options options;
     options.cache_dirs = dirs;
     options.capacity_bytes = dirs.size() * (32ull << 20);
     options.engine = engine;
-    return std::make_unique<DiskCacheGroup>(std::move(options));
-  }
-
-  std::unique_ptr<DiskCacheGroup> OpenSlabs(
-      const std::vector<std::string>& dirs) {
-    DiskCacheGroup::Options options;
-    options.cache_dirs = dirs;
-    options.capacity_bytes = dirs.size() * (16ull << 20);
-    options.engine_factory = [](const std::string& dir, uint64_t capacity) {
-      return OpenSmallSlab(dir, capacity);
-    };
     return std::make_unique<DiskCacheGroup>(std::move(options));
   }
 
@@ -170,7 +147,7 @@ TEST_F(DiskRingIdentityTest, CanonicalDuplicatesAreRefused) {
   const fs::path alias = base_ / "alias";
   fs::create_directory_symlink(base_, alias);
   DiskCacheGroup group({{dirs[0], (alias / "disk0").string()},
-                        32ull << 20, "file"});
+                        32ull << 20, "log"});
   EXPECT_FALSE(group.Healthy());
   EXPECT_NE(group.StartupError().find("after canonicalization"), std::string::npos)
       << group.StartupError();
@@ -361,7 +338,7 @@ TEST_F(DiskRingIdentityTest, IncompletePassIsPublishedAndRetried) {
     DiskCacheGroup::Options options;
     options.cache_dirs = dirs;
     options.capacity_bytes = dirs.size() * (32ull << 20);
-    options.engine = "file";
+    options.engine = "log";
     options.misplaced_remove_for_test = [](size_t, const BlockKey&) {
       return Status::kIOError;
     };
@@ -443,27 +420,20 @@ TEST_F(DiskRingIdentityTest, KillAfterDurablePublicationIsSafeOnRingReturn) {
   }
 }
 
-TEST_F(DiskRingIdentityTest, TempRecordIsAcceptedAndReplacedOnEveryEngine) {
-  for (const char* engine : {"file", "log", "slab"}) {
-    const fs::path root = base_ / engine;
-    ASSERT_TRUE(fs::create_directory(root));
-    const std::string dir = root.string();
-    {
-      std::unique_ptr<DiskCacheGroup> group =
-          std::strcmp(engine, "slab") == 0 ? OpenSlabs({dir}) : Open({dir}, engine);
-      ASSERT_TRUE(group->Healthy()) << engine << ": " << group->StartupError();
-    }
-    const fs::path temp = fs::path(RingPath(dir)).replace_filename(kDiskRingTempName);
-    std::ofstream(temp) << "interrupted temporary write";
-    {
-      std::unique_ptr<DiskCacheGroup> group =
-          std::strcmp(engine, "slab") == 0 ? OpenSlabs({dir}) : Open({dir}, engine);
-      ASSERT_TRUE(group->Healthy()) << engine << ": " << group->StartupError();
-    }
-    EXPECT_FALSE(fs::exists(temp)) << engine;
-    EXPECT_TRUE(ReadDiskRingRecord(DiskCacheGroup::CanonicalDiskId(dir)).valid)
-        << engine;
+TEST_F(DiskRingIdentityTest, TempRecordIsAcceptedAndReplaced) {
+  const std::string dir = Dirs(1)[0];
+  {
+    auto group = Open({dir});
+    ASSERT_TRUE(group->Healthy()) << group->StartupError();
   }
+  const fs::path temp = fs::path(RingPath(dir)).replace_filename(kDiskRingTempName);
+  std::ofstream(temp) << "interrupted temporary write";
+  {
+    auto group = Open({dir});
+    ASSERT_TRUE(group->Healthy()) << group->StartupError();
+  }
+  EXPECT_FALSE(fs::exists(temp));
+  EXPECT_TRUE(ReadDiskRingRecord(DiskCacheGroup::CanonicalDiskId(dir)).valid);
 }
 
 TEST_F(DiskRingIdentityTest, ResetModeIsExplicitAndChecked) {
@@ -488,46 +458,6 @@ TEST_F(DiskRingIdentityTest, ResetModeIsExplicitAndChecked) {
     EXPECT_FALSE(group->Healthy());
     EXPECT_NE(group->StartupError().find("DFKV_DISK_RING_CHANGE"),
               std::string::npos);
-  }
-}
-
-TEST_F(DiskRingIdentityTest, OlderSlabRunIsDetectedBeforeServing) {
-  const auto dirs = Dirs(3);
-  BlockKey moving;
-  {
-    auto group = OpenSlabs(dirs);
-    ASSERT_TRUE(group->Healthy()) << group->StartupError();
-    moving = KeyOn(group.get(), 2);
-    Put(group.get(), moving, '1');
-  }
-
-  // Simulate an older binary running only the first two slab disks: its
-  // activations advance slab_state without touching placement records. A PUT
-  // followed by REMOVE cannot reach the old value left on the third disk.
-  size_t reduced_home = 0;
-  {
-    ConHash reduced;
-    for (size_t i = 0; i < 2; ++i)
-      reduced.AddNode(DiskCacheGroup::CanonicalDiskId(dirs[i]), 10);
-    reduced.Build();
-    std::string home;
-    ASSERT_TRUE(reduced.Lookup(moving.Filename(), &home));
-    reduced_home = home == DiskCacheGroup::CanonicalDiskId(dirs[0]) ? 0 : 1;
-  }
-  {
-    auto old_store = OpenSmallSlab(dirs[reduced_home], 16ull << 20);
-    ASSERT_TRUE(old_store->Healthy()) << old_store->StartupError();
-    ASSERT_TRUE(old_store->Activate()) << old_store->StartupError();
-    const std::string bytes(4096, '2');
-    ASSERT_EQ(old_store->Cache(moving, bytes.data(), bytes.size()), Status::kOk);
-    ASSERT_EQ(old_store->Remove(moving), Status::kOk);
-    ASSERT_TRUE(old_store->Close());
-  }
-  {
-    auto group = OpenSlabs(dirs);
-    ASSERT_TRUE(group->Healthy()) << group->StartupError();
-    EXPECT_GE(group->OpenRingResetKeys(), 1u);
-    EXPECT_EQ(Get(group.get(), moving), 0);
   }
 }
 
@@ -567,7 +497,7 @@ TEST_F(DiskRingIdentityTest, RecordWriteFailureFailsClosedAndRecoversOnRestart) 
     DiskCacheGroup::Options options;
     options.cache_dirs = dirs;
     options.capacity_bytes = dirs.size() * (32ull << 20);
-    options.engine = "file";
+    options.engine = "log";
     options.ring_record_write_for_test = [&](size_t disk,
                                              const DiskRingRecord& record) {
       if (disk == 1) return false;
@@ -633,7 +563,7 @@ TEST_F(DiskRingIdentityTest, RemovalSyncPrecedesEveryRecordPublication) {
   DiskCacheGroup::Options options;
   options.cache_dirs = dirs;
   options.capacity_bytes = dirs.size() * (32ull << 20);
-  options.engine = "file";
+  options.engine = "log";
   options.sync_removals_for_test = [&](size_t) {
     events.push_back("sync");
     return true;
@@ -699,7 +629,7 @@ TEST_F(DiskRingIdentityTest, IncompleteChangeResetsInsteadOfResurrectingOnReturn
     DiskCacheGroup::Options options;
     options.cache_dirs = dirs;
     options.capacity_bytes = dirs.size() * (32ull << 20);
-    options.engine = "file";
+    options.engine = "log";
     options.misplaced_remove_for_test = [](size_t, const BlockKey&) {
       return Status::kIOError;
     };
@@ -718,134 +648,6 @@ TEST_F(DiskRingIdentityTest, IncompleteChangeResetsInsteadOfResurrectingOnReturn
     EXPECT_EQ(group->OpenRingResetKeys(), 6u);
     EXPECT_EQ(Get(group.get(), moving), 0)
         << "incomplete R1 cleanup allowed v0 to replace the R1 value";
-  }
-}
-
-TEST_F(DiskRingIdentityTest, MissingSlabRecordDoesNotExemptSatOutDisk) {
-  const auto dirs = Dirs(3);
-  BlockKey moving, participating;
-  {
-    auto group = OpenSlabs(dirs);
-    ASSERT_TRUE(group->Healthy()) << group->StartupError();
-    moving = KeyOn(group.get(), 2);
-    Put(group.get(), moving, '1');
-    // Retain data on the participating disks so their ids still hold the
-    // strict majority after the third disk's record is lost.
-    participating = KeyOn(group.get(), 0);
-    Put(group.get(), participating, 'p');
-    Put(group.get(), KeyOn(group.get(), 1), 'h');
-  }
-  ConHash reduced;
-  for (size_t i = 0; i < 2; ++i)
-    reduced.AddNode(DiskCacheGroup::CanonicalDiskId(dirs[i]), 10);
-  reduced.Build();
-  std::string home;
-  ASSERT_TRUE(reduced.Lookup(moving.Filename(), &home));
-  const size_t reduced_home =
-      home == DiskCacheGroup::CanonicalDiskId(dirs[0]) ? 0 : 1;
-  {
-    auto old_store = OpenSmallSlab(dirs[reduced_home], 16ull << 20);
-    ASSERT_TRUE(old_store->Healthy()) << old_store->StartupError();
-    ASSERT_TRUE(old_store->Activate()) << old_store->StartupError();
-    const std::string bytes(4096, '2');
-    ASSERT_EQ(old_store->Cache(moving, bytes.data(), bytes.size()), Status::kOk);
-    ASSERT_EQ(old_store->Remove(moving), Status::kOk);
-    ASSERT_TRUE(old_store->Close());
-  }
-  // The two participating records form a majority, but the possibly sat-out
-  // disk has no record left to prove what it missed.
-  ASSERT_EQ(::unlink(RingPath(dirs[2]).c_str()), 0);
-  {
-    auto group = OpenSlabs(dirs);
-    ASSERT_TRUE(group->Healthy()) << group->StartupError();
-    EXPECT_GE(group->OpenRingResetKeys(), 1u);
-    EXPECT_EQ(Get(group.get(), moving), 0);
-  }
-}
-
-TEST_F(DiskRingIdentityTest, AmbiguousInterruptedPublicationResetsSlabs) {
-  const auto dirs = Dirs(2);
-  BlockKey a, b;
-  {
-    auto group = OpenSlabs(dirs);
-    ASSERT_TRUE(group->Healthy()) << group->StartupError();
-    a = KeyOn(group.get(), 0);
-    b = KeyOn(group.get(), 1);
-    Put(group.get(), a, 'a');
-    Put(group.get(), b, 'b');
-  }
-  // Both activations persisted, then disk 0 published and the process died
-  // before disk 1's publication. No service occurred between those writes.
-  uint64_t activated_epoch = 0;
-  for (size_t i = 0; i < 2; ++i) {
-    auto store = OpenSmallSlab(dirs[i], 16ull << 20);
-    ASSERT_TRUE(store->Healthy()) << store->StartupError();
-    ASSERT_TRUE(store->Activate()) << store->StartupError();
-    activated_epoch = store->CurrentRunEpoch();
-    ASSERT_TRUE(store->Close());
-  }
-  DiskRingRecord published = ReadDiskRingRecord(
-      DiskCacheGroup::CanonicalDiskId(dirs[0]));
-  ASSERT_TRUE(published.valid) << published.error;
-  ++published.epoch;
-  published.slab_epoch = activated_epoch;
-  ASSERT_TRUE(StoreRing(dirs[0], published));
-  {
-    auto group = OpenSlabs(dirs);
-    ASSERT_TRUE(group->Healthy()) << group->StartupError();
-    // The record layout alone cannot distinguish this from an additional older
-    // activation after the partial publication. Fail closed rather than using
-    // membership/odd-even epoch predicates to bless it as an isolated kill.
-    EXPECT_EQ(group->OpenRingResetKeys(), 2u);
-    EXPECT_EQ(Get(group.get(), a), 0);
-    EXPECT_EQ(Get(group.get(), b), 0);
-  }
-}
-
-TEST_F(DiskRingIdentityTest, OlderRunAfterPartialPublicationCannotPreserveStaleHome) {
-  const auto dirs = Dirs(3);
-  BlockKey key;
-  {
-    auto group = OpenSlabs(dirs);
-    ASSERT_TRUE(group->Healthy()) << group->StartupError();
-    key = KeyOn(group.get(), 0);  // disk 0 is an unchanged full-ring member
-    Put(group.get(), key, '0');
-  }
-  // Full-ring activation followed by publication on disk 0 only.
-  uint64_t activated_epochs[3] = {0, 0, 0};
-  for (size_t i = 0; i < dirs.size(); ++i) {
-    auto store = OpenSmallSlab(dirs[i], 16ull << 20);
-    ASSERT_TRUE(store->Healthy()) << store->StartupError();
-    ASSERT_TRUE(store->Activate()) << store->StartupError();
-    activated_epochs[i] = store->CurrentRunEpoch();
-    ASSERT_TRUE(store->Close());
-  }
-  DiskRingRecord published = ReadDiskRingRecord(
-      DiskCacheGroup::CanonicalDiskId(dirs[0]));
-  ASSERT_TRUE(published.valid) << published.error;
-  ++published.epoch;
-  published.slab_epoch = activated_epochs[0];
-  ASSERT_TRUE(StoreRing(dirs[0], published));
-  const uint64_t old_slab_epoch = ReadDiskRingRecord(
-      DiskCacheGroup::CanonicalDiskId(dirs[2])).slab_epoch;
-
-  // A real older-release-style single-disk run: another activation (so its
-  // slab epoch advances twice since its last record) and a served overwrite.
-  {
-    auto old_store = OpenSmallSlab(dirs[2], 16ull << 20);
-    ASSERT_TRUE(old_store->Healthy()) << old_store->StartupError();
-    ASSERT_TRUE(old_store->Activate()) << old_store->StartupError();
-    EXPECT_EQ(old_store->CurrentRunEpoch(), old_slab_epoch + 2);
-    const std::string bytes(4096, '1');
-    ASSERT_EQ(old_store->Cache(key, bytes.data(), bytes.size()), Status::kOk);
-    ASSERT_TRUE(old_store->Close());
-  }
-  {
-    auto group = OpenSlabs(dirs);
-    ASSERT_TRUE(group->Healthy()) << group->StartupError();
-    EXPECT_EQ(group->OpenRingResetKeys(), 2u);
-    EXPECT_EQ(Get(group.get(), key), 0)
-        << "partial publication hid the older activation and served stale home data";
   }
 }
 
@@ -873,11 +675,11 @@ TEST_F(DiskRingIdentityTest, ForeignDiskCannotElectItselfOverEmptyCurrentRecords
   }
 }
 
-TEST_F(DiskRingIdentityTest, OnlyMovedRecordLossFailsClosedForEveryEngine) {
-  for (const char* engine : {"file", "slab"}) {
+TEST_F(DiskRingIdentityTest, OnlyMovedRecordLossFailsClosed) {
+  {
     for (const char* damage : {"missing", "crc", "version", "flags", "member_length"}) {
-      SCOPED_TRACE(std::string(engine) + "/" + damage);
-      const fs::path root = base_ / (std::string(engine) + "-" + damage);
+      SCOPED_TRACE(damage);
+      const fs::path root = base_ / damage;
       ASSERT_TRUE(fs::create_directory(root));
       std::vector<std::string> dirs;
       for (size_t i = 0; i < 3; ++i) {
@@ -887,8 +689,7 @@ TEST_F(DiskRingIdentityTest, OnlyMovedRecordLossFailsClosedForEveryEngine) {
       }
       BlockKey key;
       {
-        std::unique_ptr<DiskCacheGroup> group =
-            std::strcmp(engine, "slab") == 0 ? OpenSlabs(dirs) : Open(dirs);
+        auto group = Open(dirs);
         ASSERT_TRUE(group->Healthy()) << group->StartupError();
         key = KeyOn(group.get(), 0);
         Put(group.get(), key, '0');
@@ -898,17 +699,13 @@ TEST_F(DiskRingIdentityTest, OnlyMovedRecordLossFailsClosedForEveryEngine) {
       ASSERT_EQ(::unlink(RingPath(dirs[2]).c_str()), 0);
       // The older one-disk run actually writes and removes K. Its record is
       // absent during that operation, just as it would be on an older release.
-      if (std::strcmp(engine, "slab") == 0) {
-        auto store = OpenSmallSlab(dirs[2], 16ull << 20);
-        ASSERT_TRUE(store->Healthy()) << store->StartupError();
-        ASSERT_TRUE(store->Activate()) << store->StartupError();
-        const std::string bytes(4096, '1');
-        ASSERT_EQ(store->Cache(key, bytes.data(), bytes.size()), Status::kOk);
-        ASSERT_EQ(store->Remove(key), Status::kOk);
-        ASSERT_TRUE(store->Close());
-      } else {
-        KVStore store({dirs[2], 16ull << 20});
-        ASSERT_TRUE(store.Healthy()) << store.StartupError();
+      {
+        LogStore::Options options;
+        options.dir = dirs[2];
+        options.capacity_bytes = 32ull << 20;
+        bool ok = false;
+        LogStore store(options, &ok);
+        ASSERT_TRUE(ok) << store.StartupError();
         const std::string bytes(4096, '1');
         ASSERT_EQ(store.Cache(key, bytes.data(), bytes.size()), Status::kOk);
         ASSERT_EQ(store.Remove(key), Status::kOk);
@@ -931,13 +728,11 @@ TEST_F(DiskRingIdentityTest, OnlyMovedRecordLossFailsClosedForEveryEngine) {
         WriteBytes(RingPath(dirs[2]), bad);
       }
       {
-        std::unique_ptr<DiskCacheGroup> group =
-            std::strcmp(engine, "slab") == 0 ? OpenSlabs(dirs) : Open(dirs);
+        auto group = Open(dirs);
         ASSERT_TRUE(group->Healthy()) << group->StartupError();
-        EXPECT_EQ(group->OpenRingResetKeys(), 2u) << engine << "/" << damage;
+        EXPECT_EQ(group->OpenRingResetKeys(), 2u) << damage;
         EXPECT_EQ(Get(group.get(), key), 0)
-            << engine << "/" << damage
-            << ": the unchanged home retained its pre-old-run value";
+            << damage << ": the unchanged home retained its pre-old-run value";
       }
     }
   }
@@ -1091,7 +886,7 @@ TEST_F(DiskRingIdentityTest, SingleDiskPublicationFailureIsAnIOError) {
   DiskCacheGroup::Options options;
   options.cache_dirs = dirs;
   options.capacity_bytes = 32ull << 20;
-  options.engine = "file";
+  options.engine = "log";
   options.ring_record_write_for_test = [](size_t, const DiskRingRecord&) {
     return false;
   };

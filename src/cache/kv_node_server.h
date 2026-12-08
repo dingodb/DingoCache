@@ -121,7 +121,6 @@ class KvNodeServer {
   // Accessors for the MDS heartbeat stats provider (STA1) -- all cheap reads.
   uint64_t Evictions() const { return group_.Evictions(); }
   uint64_t PutBusyTotal() const { return put_busy_.load(std::memory_order_relaxed); }
-  uint64_t DioWriteFallbacks() const { return group_.SlabStats().dio_write_fallbacks; }
   uint64_t RamUsedBytes() const { return ram_ ? ram_->UsedBytes() : 0; }
   uint64_t RamHits() const { return ram_ ? ram_->Hits() : 0; }
   uint64_t UptimeSeconds() const {
@@ -215,7 +214,7 @@ class KvNodeServer {
                                  size_t staging_cap);
 
   bool ram_enabled() const { return ram_ != nullptr; }
-  // Resolved storage backend name ("file"|"slab"), for self-description reporting.
+  // Storage backend name ("log"), for self-description reporting.
   const std::string& engine_name() const { return group_.EngineName(); }
   const std::string& write_mode() const { return group_.WriteMode(); }
   uint64_t ram_arena_bytes() const { return ram_ ? ram_->arena_bytes() : 0; }

@@ -91,12 +91,13 @@ class LogStore : public StoreEngine {
     // records as a share of client bytes written (§7.3). 10: on NVMe with
     // 2.8 MB values under Zipf(0.9), 25 kept 0.2 points more hits but its
     // relocation I/O raised foreground hit p99 9% and admission p99 6% over
-    // slab; at 10 both stay within 2.2%. Protected records relocate regardless.
+    // the (since removed) slab engine; at 10 both stay within 2.2%.
+    // Protected records relocate regardless.
     uint32_t relocate_pct = 10;
     // The journal is compacted once it holds more than four times its live
     // entries and at least this many bytes (§4.5).
     uint64_t journal_compact_bytes = 64ull << 20;
-    // Retention (DFKV_RETAIN_*), as slab reads them.
+    // Retention (DFKV_RETAIN_*).
     bool retain_enabled = true;
     uint32_t retain_max_ttl_s = 3600;
     uint32_t retain_max_pct = 60;  // of the usable capacity, as footprint
@@ -185,8 +186,8 @@ class LogStore : public StoreEngine {
     uint64_t read_entry_snapshot_age_sec = 0;
   };
   EvictionGhostObservation ObserveEvictionGhost() const;
-  // Releases protections whose 10 s expiry bucket has fully passed (as
-  // slab); the cleaner thread calls it about once a second. Returns how many.
+  // Releases protections whose 10 s expiry bucket has fully passed; the
+  // cleaner thread calls it about once a second. Returns how many.
   size_t ExpireRetention(uint32_t now_s, size_t max_entries = SIZE_MAX);
 
   // What the last open recovered (tests, the open log line).
@@ -247,7 +248,7 @@ class LogStore : public StoreEngine {
 
  private:
   friend class LogStoreTestPeer;
-  // Every field mixed, seeded per process as slab's index is: keys whose
+  // Every field mixed, seeded per process: keys whose
   // fields are related (digest_hi a multiple of digest_lo, as a client's
   // counters can be) must not collide, and chosen keys cannot either.
   // BlockKeyMixHash: its seed falls back to the clock, an address and the

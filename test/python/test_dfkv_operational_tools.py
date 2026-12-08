@@ -37,7 +37,7 @@ from dfkv_ops_common import (  # noqa: E402
 
 # `dfkvctl ring --json` documents. test_dfkvctl_all_groups.py feeds the real
 # binary's output through the same parsers; these only drive the workflows.
-INFO = "ver=2.0,engine=slab,disks=3,cap=9,ram=0,rdma=on"
+INFO = "ver=2.0,engine=log,disks=3,cap=9,ram=0,rdma=on"
 
 
 def ring_member(node_id: str, ip: str, weight: int, vnodes: int, share: float,
@@ -859,7 +859,7 @@ class MembershipDecodeTest(unittest.TestCase):
     def registration() -> bytes:
         node_id = b"node-7"
         ip = b"10.2.3.7"
-        info = b"ver=2.0,engine=slab,disks=4,cap=9,ram=0,rdma=on"
+        info = b"ver=2.0,engine=log,disks=4,cap=9,ram=0,rdma=on"
         result = struct.pack("=QI", 0, 1)
         result += struct.pack("=I", len(node_id)) + node_id
         result += struct.pack("=I", len(ip)) + ip
@@ -872,10 +872,10 @@ class MembershipDecodeTest(unittest.TestCase):
     def test_registration_identity_and_info(self) -> None:
         member = decode_registration(self.registration())
         self.assertEqual((member.node_id, member.address, member.weight), ("node-7", "10.2.3.7:28001", 3))
-        self.assertEqual(info_fields(member.info)["engine"], "slab")
+        self.assertEqual(info_fields(member.info)["engine"], "log")
         # Bytes that are not UTF-8 read as `dfkvctl ring --json` writes them.
-        garbled = decode_registration(self.registration().replace(b"engine=slab", b"engine=\xffl\xfeb"))
-        self.assertEqual(info_fields(garbled.info)["engine"], "\xffl\xfeb")
+        garbled = decode_registration(self.registration().replace(b"engine=log", b"engine=\xffl\xfeg"))
+        self.assertEqual(info_fields(garbled.info)["engine"], "\xffl\xfeg")
         with self.assertRaises(ValueError):
             decode_registration(self.registration()[:15])
 

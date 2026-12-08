@@ -80,7 +80,7 @@ endif()
 
 add_library(dfkv_core STATIC ${DFKV_SRCS})
 target_include_directories(dfkv_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_compile_definitions(dfkv_core PRIVATE _GNU_SOURCE  # O_DIRECT/fallocate in src/cache/kv_store.cc
+target_compile_definitions(dfkv_core PRIVATE _GNU_SOURCE  # O_DIRECT/fallocate in src/cache/log_store.cc
   DFKV_VERSION="${PROJECT_VERSION}")
 find_package(Threads REQUIRED)
 # src/client/cuda_ipc.cc dlopen()s libcuda.so.1 (needs libdl); node_dedup*.cc use
@@ -99,7 +99,7 @@ endif()
 # C ABI shared lib for the Python (ctypes) plugin
 add_library(dfkv SHARED ${DFKV_SRCS})
 target_include_directories(dfkv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_compile_definitions(dfkv PRIVATE _GNU_SOURCE  # O_DIRECT/fallocate in src/cache/kv_store.cc
+target_compile_definitions(dfkv PRIVATE _GNU_SOURCE  # O_DIRECT/fallocate in src/cache/log_store.cc
   DFKV_VERSION="${PROJECT_VERSION}")
 target_link_libraries(dfkv PUBLIC Threads::Threads ${CMAKE_DL_LIBS} rt)  # cuda_ipc dlopen->libdl, node_dedup shm_*->librt
 set_target_properties(dfkv PROPERTIES
@@ -121,8 +121,6 @@ add_executable(dfkv_mds ${CMAKE_CURRENT_SOURCE_DIR}/src/mds/dfkv_mds_main.cc)
 target_link_libraries(dfkv_mds PRIVATE dfkv_core)
 add_executable(dfkv_smoke ${CMAKE_CURRENT_SOURCE_DIR}/src/tools/dfkv_smoke_main.cc)
 target_link_libraries(dfkv_smoke PRIVATE dfkv_core)
-add_executable(dfkv_slab_migrate ${CMAKE_CURRENT_SOURCE_DIR}/src/tools/dfkv_slab_migrate_main.cc)
-target_link_libraries(dfkv_slab_migrate PRIVATE dfkv_core)
 add_executable(dfkvctl ${CMAKE_CURRENT_SOURCE_DIR}/src/tools/dfkvctl_main.cc)
 target_link_libraries(dfkvctl PRIVATE dfkv_core)
 add_executable(dfkv_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/tools/dfkv_bench_main.cc)
@@ -189,9 +187,6 @@ if(DFKV_BUILD_TESTS)
   add_executable(dfkv_disk_route_probe
     ${CMAKE_CURRENT_SOURCE_DIR}/deploy/validation/disk_route_probe.cc)
   target_link_libraries(dfkv_disk_route_probe PRIVATE dfkv_core)
-  add_executable(dfkv_slab_fixture_repack
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/support/slab_fixture_repack_main.cc)
-  target_link_libraries(dfkv_slab_fixture_repack PRIVATE dfkv_core)
   include(FetchContent)
   FetchContent_Declare(googletest
     URL https://github.com/google/googletest/releases/download/v1.17.0/googletest-1.17.0.tar.gz
@@ -231,26 +226,16 @@ if(DFKV_BUILD_TESTS)
   list(REMOVE_ITEM DFKV_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/test/transport/qp_depth_negotiation_test.cc)
   list(REMOVE_ITEM DFKV_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/test/transport/rdma_topology_test.cc)
   list(REMOVE_ITEM DFKV_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/test/xfer/xfer_engine_rdma_test.cc)
-  # Backend semantics have dedicated tests below. Keep unrelated functional
-  # tests on the explicit file backend so a full CTest run does not accumulate
-  # 1 GiB production extents in /tmp and become order/host-capacity dependent.
-  # That environment (file backend, buffered slab writes) is set in code,
+  # Unit tests write their log segments buffered (the tests of direct writes
+  # ask for them). That environment is set in code,
   # linked into each unit test binary; see the file for why not ENVIRONMENT.
   add_library(dfkv_unit_test_defaults OBJECT
     ${CMAKE_CURRENT_SOURCE_DIR}/test/support/unit_test_defaults.cc)
-  add_library(dfkv_migration_io_interposer SHARED
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/cache/slab_migration_io_interposer.cc)
-  target_link_libraries(dfkv_migration_io_interposer PRIVATE ${CMAKE_DL_LIBS})
   foreach(t ${DFKV_TESTS})
     get_filename_component(name ${t} NAME_WE)
     add_executable(${name} ${t})
     target_link_libraries(${name} PRIVATE dfkv_core GTest::gtest_main
                           dfkv_unit_test_defaults)
-    if(name STREQUAL "slab_migration_test")
-      add_dependencies(${name} dfkv_migration_io_interposer)
-      target_compile_definitions(${name} PRIVATE
-        DFKV_MIGRATION_IO_INTERPOSER_PATH="$<TARGET_FILE:dfkv_migration_io_interposer>")
-    endif()
     if(name STREQUAL "node_dedup_gpu_sim_test")
       # Re-executes itself with the simulated driver first on the library path.
       add_dependencies(${name} dfkv_sim_cuda)
@@ -320,7 +305,7 @@ if(DFKV_BUILD_TESTS)
               test_dfkv_hicache_pp_share
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test/python)
     set_tests_properties(python_plugin PROPERTIES
-      ENVIRONMENT "DFKV_BUILD=${CMAKE_BINARY_DIR};DFKV_LIB=${CMAKE_BINARY_DIR}/libdfkv.so;DFKV_STORE_ENGINE=file;DFKV_SLAB_WRITE=buffered;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/integration/common/src")
+      ENVIRONMENT "DFKV_BUILD=${CMAKE_BINARY_DIR};DFKV_LIB=${CMAKE_BINARY_DIR}/libdfkv.so;DFKV_SLAB_WRITE=buffered;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/integration/common/src")
     add_test(NAME python_replay_trace_validation
       COMMAND ${PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/test/python/run_sto18_replay_trace_validation.py
               ${CMAKE_BINARY_DIR}/replay_trace_test
@@ -473,7 +458,7 @@ if(DFKV_BUILD_TESTS)
       COMMAND ${PYTHON3} -m unittest test_dfkv_hicache_device_direct
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test/python)
     set_tests_properties(python_hicache_device_direct PROPERTIES
-      ENVIRONMENT "DFKV_BUILD=${CMAKE_BINARY_DIR};DFKV_LIB=${CMAKE_BINARY_DIR}/libdfkv.so;DFKV_STORE_ENGINE=file;DFKV_SLAB_WRITE=buffered;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/integration/common/src")
+      ENVIRONMENT "DFKV_BUILD=${CMAKE_BINARY_DIR};DFKV_LIB=${CMAKE_BINARY_DIR}/libdfkv.so;DFKV_SLAB_WRITE=buffered;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/integration/common/src")
     add_test(NAME python_vllm_connector_lifecycle
       COMMAND ${PYTHON3}
               ${CMAKE_CURRENT_SOURCE_DIR}/test/python/test_dfkv_vllm_connector.py

@@ -158,7 +158,7 @@ def _start_server(dfkv_server: Path, root: Path, node: str, group: str,
         logs.append(log)
         process = subprocess.Popen(
             [str(dfkv_server), "--dir", str(data), "--port", str(port),
-             "--cap", str(64 << 20), "--store-engine", "file",
+             "--cap", str(64 << 20),
              "--mds", f"127.0.0.1:{mds_port}", "--group", group,
              "--id", node, "--advertise", f"127.0.0.1:{port}",
              "--mds-registration-timeout-ms", "5000"],

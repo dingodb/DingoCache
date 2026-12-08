@@ -6,7 +6,7 @@
 // unless the heartbeat says otherwise, the node stays in every client's ring
 // and its share of the keys is lost to them for good.
 //
-// End to end without an etcd: a real KvNodeServer over a slab store, the
+// End to end without an etcd: a real KvNodeServer over a log store, the
 // registrar wiring dfkv_server uses, and a real MdsServer over the in-process
 // etcd gateway fake.
 #include "cache/node_member_report.h"
@@ -26,7 +26,8 @@
 #include <vector>
 
 #include "cache/disk_cache_group.h"
-#include "cache/disk_slab_store.h"
+#include "cache/log_store.h"
+#include "../support/failing_lse_io.h"
 #include "cache/kv_node_server.h"
 #include "cache/ram_tier.h"
 #include "common/membership.h"
@@ -40,13 +41,6 @@
 namespace fs = std::filesystem;
 
 namespace dfkv {
-class DiskSlabStoreTestPeer {
- public:
-  static void SetRecordWriteHook(DiskSlabStore* store,
-                                 std::function<bool()> hook) {
-    store->record_write_hook_for_test_ = std::move(hook);
-  }
-};
 class KvNodeServerWiringTestPeer {
  public:
   static std::unique_ptr<KvNodeServer> Create(DiskCacheGroup::Options options) {
@@ -124,7 +118,7 @@ class NodeHealthMembership : public ::testing::Test {
            ("dfkv_node_health_" + std::to_string(::getpid()) + "_" +
             ::testing::UnitTest::GetInstance()->current_test_info()->name());
     fs::remove_all(dir_);
-    fs::create_directories(dir_ / "tokens");
+    fs::create_directories(dir_);
     ASSERT_EQ(mds_.Start(0), Status::kOk);
 
     // A second, healthy member, so that the ring is seen to shrink by one.
@@ -135,27 +129,25 @@ class NodeHealthMembership : public ::testing::Test {
     for (size_t i = 0; i < Disks(); ++i)
       options.cache_dirs.push_back((dir_ / ("disk" + std::to_string(i))).string());
     stores_.assign(Disks(), nullptr);
-    options.engine = "slab";
+    for (size_t i = 0; i < Disks(); ++i)
+      ios_.push_back(std::make_shared<FailingLseIo>());
+    options.engine = "log";
     options.engine_factory = [this](const std::string& dir,
                                     uint64_t) -> std::unique_ptr<StoreEngine> {
-      DiskSlabStore::Options o;
+      size_t i = 0;
+      while (dir != (dir_ / ("disk" + std::to_string(i))).string()) ++i;
+      LogStore::Options o;
       o.dir = dir;
-      o.trust_token_dir = (dir_ / "tokens").string();
-      o.capacity_bytes = 4 << 20;
-      o.extent_bytes = 1 << 20;
-      o.slot_granularity = 4096;
-      o.table_sync_ms = 0;
-      o.reclaim_interval_ms = 0;
-      auto store = std::make_unique<DiskSlabStore>(o);
-      for (size_t i = 0; i < Disks(); ++i)
-        if (dir == (dir_ / ("disk" + std::to_string(i))).string())
-          stores_[i] = store.get();
+      o.capacity_bytes = 32ull << 20;
+      o.defer_activation = true;
+      o.io = ios_[i];
+      auto store = std::make_unique<LogStore>(o);
+      stores_[i] = store.get();
       return store;
     };
     srv_ = KvNodeServerWiringTestPeer::Create(std::move(options));
     ASSERT_TRUE(srv_->Healthy());
-    for (DiskSlabStore* store : stores_) ASSERT_NE(store, nullptr);
-    store_ = stores_[0];
+    for (StoreEngine* store : stores_) ASSERT_NE(store, nullptr);
   }
 
   virtual size_t Disks() const { return 1; }
@@ -189,23 +181,23 @@ class NodeHealthMembership : public ::testing::Test {
                                       value.size(), &out);
   }
 
-  // slots.tbl stops taking writes: the store fails for good.
+  // The disk stops taking writes: the store fails for good.
   void FailDiskStore() {
-    DiskSlabStoreTestPeer::SetRecordWriteHook(store_, [] { return false; });
+    ios_[0]->Arm(true);
     EXPECT_EQ(Put(100), Status::kIOError);
-    DiskSlabStoreTestPeer::SetRecordWriteHook(store_, {});
+    ios_[0]->Arm(false);
     // The device taking writes again changes nothing.
     EXPECT_EQ(Put(101), Status::kIOError);
     EXPECT_FALSE(srv_->DisksHealthy());
   }
 
   const std::string kGroup = "g";
-  const std::string kInfo = "ver=test,engine=slab";
+  const std::string kInfo = "ver=test,engine=log";
   fs::path dir_;
   FakeEtcd etcd_;
   MdsServer mds_{etcd_.ep()};
-  DiskSlabStore* store_ = nullptr;
-  std::vector<DiskSlabStore*> stores_;
+  std::vector<StoreEngine*> stores_;
+  std::vector<std::shared_ptr<FailingLseIo>> ios_;
   std::unique_ptr<KvNodeServer> srv_;
 };
 
@@ -296,11 +288,11 @@ TEST_F(TwoDiskNodeHealthMembership, OneFailedDiskOfTwoKeepsTheNodeInPlacement) {
   ASSERT_TRUE(registrar->RegisterOnce());
   for (uint64_t id = 1; id <= 32; ++id) ASSERT_EQ(Put(id), Status::kOk);
 
-  DiskSlabStoreTestPeer::SetRecordWriteHook(stores_[0], [] { return false; });
+  ios_[0]->Arm(true);
   uint64_t failed_key = 0;
   for (uint64_t id = 1000; id < 1100 && failed_key == 0; ++id)
     if (Put(id) == Status::kIOError) failed_key = id;
-  DiskSlabStoreTestPeer::SetRecordWriteHook(stores_[0], {});
+  ios_[0]->Arm(false);
   ASSERT_NE(failed_key, 0u) << "no key went to the first disk";
   ASSERT_FALSE(stores_[0]->Healthy());
   EXPECT_TRUE(srv_->DisksHealthy());
@@ -334,11 +326,11 @@ class TwoDiskNoDegradation : public TwoDiskNodeHealthMembership {
 TEST_F(TwoDiskNoDegradation, OneFailedDiskTakesTheNodeOut) {
   auto registrar = Registrar(/*rails=*/{});
   ASSERT_TRUE(registrar->RegisterOnce());
-  DiskSlabStoreTestPeer::SetRecordWriteHook(stores_[1], [] { return false; });
+  ios_[1]->Arm(true);
   bool failed = false;
   for (uint64_t id = 1000; id < 1100 && !failed; ++id)
     failed = Put(id) == Status::kIOError;
-  DiskSlabStoreTestPeer::SetRecordWriteHook(stores_[1], {});
+  ios_[1]->Arm(false);
   ASSERT_TRUE(failed) << "no key went to the second disk";
   EXPECT_FALSE(srv_->DisksHealthy());
   EXPECT_FALSE(srv_->DisksDegraded());

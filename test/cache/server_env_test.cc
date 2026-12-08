@@ -11,7 +11,6 @@
 #include <string>
 
 #include "cache/disk_cache_group.h"
-#include "cache/disk_slab_store.h"
 #include "cache/kv_node_server.h"
 #include "cache/rdma_server_env.h"
 #include "utils/env_parse.h"
@@ -27,17 +26,8 @@ class KvNodeServerWiringTestPeer {
     fs::remove_all(dir);
     fs::create_directories(dir);
     std::unique_ptr<KvNodeServer> server(new KvNodeServer(
-        DiskCacheGroup::Options{{dir}, 1ull << 30, "file"}));
+        DiskCacheGroup::Options{{dir}, 1ull << 30, "log"}));
     return server->coalesce_enabled_;
-  }
-};
-class DiskSlabStoreTestPeer {
- public:
-  static bool UringWrite(const DiskSlabStore& store) {
-    return store.uring_write_enabled_;
-  }
-  static uint64_t EvictHighBytes(const DiskSlabStore& store) {
-    return store.evict_high_bytes_;
   }
 };
 }  // namespace dfkv
@@ -144,78 +134,6 @@ TEST(ServerEnv, ReadCoalesceIsOffForALeadingZero) {
               kStartsWithZero,
               sizeof(kStartsWithZero) / sizeof(kStartsWithZero[0]));
   fs::remove_all(dir);
-}
-
-class SlabEnv : public ::testing::Test {
- protected:
-  void SetUp() override {
-    dir_ = fs::temp_directory_path() /
-           ("dfkv_slab_env_" + std::to_string(::getpid()));
-    fs::remove_all(dir_);
-  }
-  void TearDown() override { fs::remove_all(dir_); }
-  DiskSlabStore::Options Opts() {
-    fs::remove_all(dir_);
-    fs::create_directories(dir_ / "tokens");
-    DiskSlabStore::Options o;
-    o.dir = (dir_ / "store").string();
-    o.trust_token_dir = (dir_ / "tokens").string();
-    o.capacity_bytes = 100 << 20;
-    o.extent_bytes = 1 << 20;
-    o.slot_granularity = 4096;
-    o.table_sync_ms = 0;
-    o.reclaim_interval_ms = 0;
-    return o;
-  }
-  fs::path dir_;
-};
-
-TEST_F(SlabEnv, UringWriteIsOffForALeadingZero) {
-  {
-    ::unsetenv("DFKV_SLAB_URING_WRITE");
-    bool ok = false;
-    DiskSlabStore store(Opts(), &ok);
-    ASSERT_TRUE(ok) << store.StartupError();
-    if (!DiskSlabStoreTestPeer::UringWrite(store))
-      GTEST_SKIP() << "built without io_uring";
-  }
-  SwitchCase cases[sizeof(kStartsWithZero) / sizeof(kStartsWithZero[0])];
-  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-    cases[i] = kStartsWithZero[i];
-    if (cases[i].value == nullptr || *cases[i].value == '\0') cases[i].on = true;
-  }
-  CheckSwitch("DFKV_SLAB_URING_WRITE",
-              [&] {
-                bool ok = false;
-                DiskSlabStore store(Opts(), &ok);
-                EXPECT_TRUE(ok) << store.StartupError();
-                return DiskSlabStoreTestPeer::UringWrite(store);
-              },
-              cases, sizeof(cases) / sizeof(cases[0]));
-}
-
-// DFKV_SLAB_EVICT_HIGH_PCT, read with an unchecked strtol: 0 switches the
-// watermark eviction off, and so does a value that is not a number.
-TEST_F(SlabEnv, EvictHighPercentKeepsItsReading) {
-  struct Case { const char* value; uint64_t pct; bool reported; };
-  const Case cases[] = {{nullptr, 92, false}, {"", 92, false}, {"80", 80, false},
-                        {"0", 0, false},      {"abc", 0, true}, {"80%", 80, true},
-                        {"-5", 92, true},     {"101", 92, true},
-                        {" 80", 80, false},   {"+80", 80, true}};
-  for (const Case& c : cases) {
-    const char* shown = c.value ? c.value : "(unset)";
-    uint64_t high = 1;
-    const std::string log = LogOf("DFKV_SLAB_EVICT_HIGH_PCT", c.value, [&] {
-      bool ok = false;
-      DiskSlabStore store(Opts(), &ok);
-      EXPECT_TRUE(ok) << store.StartupError();
-      high = DiskSlabStoreTestPeer::EvictHighBytes(store);
-    });
-    EXPECT_EQ(high, (100ull << 20) / 100 * c.pct) << shown;
-    EXPECT_EQ(Names(log, "DFKV_SLAB_EVICT_HIGH_PCT", c.value ? c.value : ""),
-              c.reported)
-        << shown << ": " << log;
-  }
 }
 
 // DFKV_RDMA_IDLE_MS, read with an unchecked strtol: everything it read as

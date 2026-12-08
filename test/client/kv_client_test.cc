@@ -256,32 +256,15 @@ TEST_F(KVClientTest, RawPayloadRoundTripAddsNoEnvelope) {
   const std::string value(bytes, sizeof(bytes));
   ASSERT_TRUE(c.Put("raw/object", value.data(), value.size()));
 
+  // The node stores exactly the bytes given: no envelope around them.
   const BlockKey key = ToBlockKey(SelfHdr(), "raw/object");
-  const fs::path stored = nodes_[0]->dir / key.StoreKey();
-  ASSERT_TRUE(fs::exists(stored));
-  EXPECT_EQ(fs::file_size(stored), value.size());
+  ValueMetadata stored;
+  ASSERT_EQ(nodes_[0]->srv->LookupForKey(key, &stored), Status::kOk);
+  EXPECT_EQ(stored.value_len, value.size());
 
   std::string output(value.size(), '\0');
   ASSERT_TRUE(c.Get("raw/object", output.data(), output.size()));
   EXPECT_EQ(output, value);
-}
-
-TEST_F(KVClientTest, RawPayloadCorruptionIsReturned) {
-  // Values are deliberately opaque raw bytes. Transport/disk integrity is below
-  // this API; the client does not prepend or validate a checksum envelope.
-  nodes_.push_back(StartNode("a4"));
-  KVClient c({{ "a", nodes_[0]->addr }}, SelfHdr());
-  std::string v(1024, 'y');
-  ASSERT_TRUE(c.Put("k_crc", v.data(), v.size()));
-  // Corrupt one raw payload byte on disk.
-  BlockKey bk = ToBlockKey(SelfHdr(), "k_crc");
-  fs::path f = nodes_[0]->dir / bk.StoreKey();
-  ASSERT_TRUE(fs::exists(f));
-  { std::fstream io(f, std::ios::in | std::ios::out | std::ios::binary);
-    io.seekp(100); char b = '!'; io.write(&b, 1); }
-  std::string out(v.size(), '\0');
-  EXPECT_TRUE(c.Get("k_crc", &out[0], out.size()));  // no checksum -> still a hit
-  EXPECT_EQ(out[100], '!');                           // the corrupted byte is returned
 }
 
 TEST_F(KVClientTest, ScatterGatherMultiWindowSemanticsMatchTcp) {
@@ -390,13 +373,7 @@ TEST_F(KVClientTest, TwoNodeConsistentHashCrossNodeRead) {
 // kRetain end to end over TCP: SET protects, REFRESH renews and doubles as an
 // existence check, limits and precheck reflect the node's reply trailer.
 TEST_F(KVClientTest, RetainSetRefreshLimitsAndPrecheck) {
-  // Retention lives in the slab engine; unit tests default to the file one.
-  const char* prev = std::getenv("DFKV_STORE_ENGINE");
-  const std::string saved = prev ? prev : "";
-  ::setenv("DFKV_STORE_ENGINE", "slab", 1);
   nodes_.push_back(StartNode("ret1"));
-  if (prev) ::setenv("DFKV_STORE_ENGINE", saved.c_str(), 1);
-  else ::unsetenv("DFKV_STORE_ENGINE");
   KVClient c({{"a", nodes_[0]->addr}}, SelfHdr());
   int supported = -2;
   uint32_t max_ttl = 0;
@@ -483,17 +460,12 @@ TEST_F(KVClientTest, RetainAgainstNodeWithoutRetentionFallsBack) {
 
 namespace {
 
-// A node with retention (the slab engine), optionally with its TTL cap.
+// A node with retention, optionally with its TTL cap.
 std::unique_ptr<Node> StartRetainNode(const std::string& tag,
                                       const char* max_ttl_s = nullptr) {
-  const char* prev = std::getenv("DFKV_STORE_ENGINE");
-  const std::string saved = prev ? prev : "";
-  ::setenv("DFKV_STORE_ENGINE", "slab", 1);
   if (max_ttl_s) ::setenv("DFKV_RETAIN_MAX_TTL_S", max_ttl_s, 1);
   auto n = StartNode(tag);
   ::unsetenv("DFKV_RETAIN_MAX_TTL_S");
-  if (prev) ::setenv("DFKV_STORE_ENGINE", saved.c_str(), 1);
-  else ::unsetenv("DFKV_STORE_ENGINE");
   return n;
 }
 

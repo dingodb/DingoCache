@@ -156,14 +156,6 @@ groups:
         annotations:
           summary: "dfkv server rejected TCP connections"
           description: "{{ $labels.instance }} reached its handler admission limit."
-      - alert: DfkvSlabDirectIoFallback
-        expr: increase(dfkv_slab_dio_write_fallback_total[5m]) > 0 or increase(dfkv_slab_dio_read_fallback_total[5m]) > 0
-        for: 1m
-        labels:
-          severity: warning
-        annotations:
-          summary: "dfkv slab direct I/O fell back to buffered I/O"
-          description: "{{ $labels.instance }} is no longer using the configured direct path for every request."
       # Values that a client was told were stored and that were then dropped
       # because the disk would not take them. Every one is a later GET miss.
       - alert: DfkvRamAcknowledgedDataLost

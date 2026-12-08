@@ -487,8 +487,7 @@ bool RamTier::WaitForDrain(std::chrono::milliseconds timeout) {
   return true;
 }
 
-// One reclaimer pass over one shard (mirror of DiskSlabStore::ReclaimTick,
-// arena flavor): for every class with new inserts since the last pass, top its
+// One reclaimer pass over one shard: for every class with new inserts since the last pass, top its
 // free slots up to a demand-driven watermark, in small batches per lock hold.
 // Victims are unpinned (== durable, no send in flight), so dropping them from
 // the index is the same operation Put performs for its own inline evictions.
@@ -503,7 +502,9 @@ void RamTier::ReclaimTick(Shard& s, size_t /*shard_idx*/) {
     s.reclaim_last_puts[i] = classes[i].puts;
     extents[i] = classes[i].extents;
   }
-  // -- GROW -- (mirror of DiskSlabStore::ReclaimTick; see its comment)
+  // -- GROW -- a class whose free slots fall short of its demand-driven
+  // target takes whole extents from the coldest other class (the one with
+  // the fewest new inserts per extent), a few per pass.
   // Runs even while flush-gated, ON PURPOSE: a cold donor's extents hold
   // DURABLE residents, so moving them to the hot class frees admission
   // capacity precisely when the flusher can't -- the shard's pinned mass is

@@ -369,7 +369,7 @@ void LogStore::ApplyEnvironment(Options* o) {
       static_cast<uint32_t>(env("DFKV_LSE_PIN_WAIT_MS", o->pin_wait_ms, 0, 600000));
   o->relocate_pct =
       static_cast<uint32_t>(env("DFKV_LSE_RELOCATE_PCT", o->relocate_pct, 0, 100));
-  // The retention settings slab reads, with slab's defaults and bounds.
+  // The retention settings (DFKV_RETAIN_*), with their defaults and bounds.
   o->retain_enabled = env("DFKV_RETAIN_ENABLE", 1, 0, 1) == 1;
   o->retain_max_ttl_s =
       static_cast<uint32_t>(env("DFKV_RETAIN_MAX_TTL_S", 3600, 1, 7 * 86400));
@@ -626,7 +626,7 @@ bool LogStore::OpenSegmentFile(uint32_t i, bool create) {
   if (opt_.direct_writes) {
     s.dio_fd = io_->Open(path, O_RDWR | O_DIRECT, 0);
     if (s.dio_fd < 0 && errno == EINVAL) {
-      // The filesystem takes no O_DIRECT (tmpfs): buffered, as slab does.
+      // The filesystem takes no O_DIRECT (tmpfs): buffered.
       DFKV_LOG_WARN("lse: " + opt_.dir +
                     ": O_DIRECT not supported here; writing buffered");
       opt_.direct_writes = false;
@@ -985,7 +985,7 @@ bool LogStore::OpenStore() {
     }
     k_open_ = OpenSegmentCount();  // the retention budget leaves them out
     // Retention from the journal, matched on key and generation (§8.3 step
-    // 5), re-clamped to the configured cap as slab does.
+    // 5), re-clamped to the configured cap.
     const uint32_t now = Now();
     retain_now_s_ = now;
     for (const auto& kv : recovered_retains_) {
@@ -2734,7 +2734,7 @@ uint8_t LogStore::Retain(const BlockKey& key, uint32_t ttl_s, uint8_t mode,
   if (!was_protected) {
     m.retain_until = new_until;
     ProtectLocked(&m);
-    // Only a new protection goes on the wheel (as slab).
+    // Only a new protection goes on the wheel.
     wheel_[new_until / kWheelTickS].push_back({key, m.generation});
     ++wheel_entries_;
   }

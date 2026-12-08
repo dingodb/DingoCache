@@ -363,7 +363,7 @@ class ChurnRun:
             data.mkdir(parents=True)
             argv = [
                 str(self.args.server), "--dir", str(data), "--port", str(selected_port),
-                "--cap", str(CAP_BYTES), "--store-engine", "file",
+                "--cap", str(CAP_BYTES),
                 "--mds", self.mds_endpoint, "--group", self.group,
                 "--id", node_id, "--advertise", f"127.0.0.1:{selected_port}",
                 "--metrics-port", "0", "--metrics-bind", "127.0.0.1",

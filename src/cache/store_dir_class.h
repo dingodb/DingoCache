@@ -1,8 +1,8 @@
 /* Which storage engine a cache directory belongs to, judged by the names
  * directly inside it (docs/design/log-structured-engine.md §10.1). Used to
- * resolve DFKV_STORE_ENGINE=auto per directory and to refuse an engine that
- * does not own what a directory holds. Advisory: the engine that opens the
- * directory checks its own files again under its own lock. */
+ * refuse a directory the log engine does not own: one holding data of the
+ * slab or file engine (both removed in 2.50), or anything foreign. Advisory:
+ * the log engine checks its own files again under its own lock. */
 #ifndef DFKV_STORE_DIR_CLASS_H_
 #define DFKV_STORE_DIR_CLASS_H_
 
@@ -28,9 +28,8 @@ struct StoreDirClassification {
   // few unrecognised names), for the refusal message.
   std::vector<std::string> deciding;
   // lost+found holds something, or cannot be listed: a file system check
-  // put files there. It does not change the class (the slab and file engines
-  // ignore lost+found as they always did); the log engine refuses such a
-  // directory, as it does foreign content.
+  // put files there. It does not change the class; the log engine refuses
+  // such a directory, as it does foreign content.
   bool lost_found_in_use = false;
 };
 

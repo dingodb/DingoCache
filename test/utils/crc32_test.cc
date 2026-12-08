@@ -12,7 +12,7 @@
 
 namespace {
 
-// The loop DiskSlabStore used through release 2.37.0.
+// The loop the (since removed) slab store used through release 2.37.0.
 uint32_t BitwiseCrc32(const uint8_t* p, size_t n) {
   uint32_t crc = 0xFFFFFFFFu;
   for (size_t i = 0; i < n; ++i) {

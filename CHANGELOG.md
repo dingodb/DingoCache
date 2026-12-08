@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Server (breaking): the slab and file disk engines are removed; the
+  log-structured engine (LSE) is the only one. Every production ring already
+  runs it. `--store-engine` / `DFKV_STORE_ENGINE` accept only `auto` and `log`;
+  `slab` and `file` refuse to start and say why. A cache directory that holds
+  data of either removed engine (or slab and log data, or anything foreign)
+  also refuses to start, changing nothing: empty it to start that disk afresh
+  on LSE. Removed with them: the flags `--slab-granularity`,
+  `--slab-table-sync-ms` and `--slab-reclaim-ms`; the variables
+  `DFKV_SLAB_GRANULARITY`, `DFKV_SLAB_TABLE_SYNC_MS`, `DFKV_SLAB_RECLAIM_MS`,
+  `DFKV_SLAB_WARM_RESTART`, `DFKV_SLAB_PAYLOAD_CRC`, `DFKV_SLAB_BALANCE`,
+  `DFKV_SLAB_EVICT_*`, `DFKV_SLAB_COLD_STEAL_WINDOW` and
+  `DFKV_SLAB_URING_WRITE` (now ignored); every `dfkv_slab_*` metric except
+  `dfkv_slab_extents_pinned_by_retention`, which the log engine fills (log
+  segments holding a protected record); the `dfkv_slab_migrate` tool; and the
+  slab dashboard panels and the `DfkvSlabDirectIoFallback` alert.
+  `--slab-write` / `DFKV_SLAB_WRITE` stay, with the same meaning, as the log
+  engine's segment I/O mode. `dfkv_build_info{write_mode}` and the
+  per-disk startup line now describe the log engine: `write_mode` is the
+  configured `direct`/`buffered` (it read `n/a` on log nodes), and each disk
+  logs `log <dir>: opened in N s, K objects`. The `wr=` field of the node
+  INFO, only ever sent by slab nodes, is gone.
+
 ## 2.49.0 — 2026-12-07
 
 - RAM tier: the default arena extent (`DFKV_RAM_TIER_EXTENT_BYTES`) is 64 MiB,

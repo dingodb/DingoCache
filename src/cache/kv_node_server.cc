@@ -505,7 +505,7 @@ std::future<std::unique_ptr<RamTier>> KvNodeServer::StartRamTier() {
   };
   return std::async(std::launch::async, [this, o] {
     // Flusher persists a RAM slot to the disk group. CacheDirect (not Cache):
-    // the arena slot is 4 KiB-aligned with cap slack, so a direct-mode slab
+    // the arena slot is 4 KiB-aligned with cap slack, so a direct-mode disk
     // lands it via O_DIRECT -- a buffered flush would route the RAM tier's
     // entire write volume back through the page cache, defeating the tier's
     // purpose of keeping memory use bounded and explicit on GPU nodes.
@@ -564,7 +564,9 @@ void KvNodeServer::AdoptRamTier(std::unique_ptr<RamTier> tier) {
 
 Status KvNodeServer::Start(int port) {
   if (!Healthy()) {
-    DFKV_LOG_ERROR("refusing startup: local storage initialization failed");
+    const std::string& why = group_.StartupError();
+    DFKV_LOG_ERROR("refusing startup: local storage initialization failed" +
+                   (why.empty() ? std::string() : ": " + why));
     return Status::kIOError;
   }
   InitTcpListenerConfig();
@@ -783,8 +785,7 @@ std::string KvNodeServer::MetricsText() const {
   s += std::string("dfkv_build_info{version=\"") + DFKV_VERSION +
        "\",transport=\"" DFKV_BUILD_TRANSPORT "\",engine=\"" +
        PromLabelEscape(group_.EngineName()) + "\",write_mode=\"" +
-       PromLabelEscape(group_.WriteMode().empty() ? "n/a" :
-                                                group_.WriteMode()) + "\"";
+       PromLabelEscape(group_.WriteMode()) + "\"";
   if (!node_id_.empty() || !node_group_.empty())
     s += ",node=\"" + PromLabelEscape(node_id_) + "\",group=\"" +
          PromLabelEscape(node_group_) + "\"";
@@ -856,7 +857,8 @@ std::string KvNodeServer::MetricsText() const {
            "Eviction candidates skipped because they are protected",
            rs.evict_skipped);
     metric("dfkv_slab_extents_pinned_by_retention", "gauge",
-           "Extents holding at least one protected resident", rs.extents_pinned);
+           "Log segments holding at least one protected record (the name is "
+           "the removed slab engine's)", rs.extents_pinned);
     metric("dfkv_retain_wheel_entries", "gauge",
            "Expiry-wheel entries: one per protected resident, plus those of "
            "protected residents that were removed, until their bucket expires",
@@ -1090,252 +1092,6 @@ std::string KvNodeServer::MetricsText() const {
     s += get_lat_.RenderBody("dfkv_op_latency_seconds", get_lbl);
     s += put_lat_.RenderBody("dfkv_op_latency_seconds", put_lbl);
     s += exist_lat_.RenderBody("dfkv_op_latency_seconds", exist_lbl);
-  }
-  // Slab engine internals, emitted only for slab so a file-engine scrape is
-  // unchanged. The dio_*_fallback counters are the "page cache silently crept
-  // back in" alarm for direct-mode deployments.
-  if (group_.HasSlabDisks()) {
-    // Per-disk observations must not conflate independent high-water crossings.
-    auto header = [&](const char* name, const char* type, const char* help) {
-      s += "# HELP "; s += name; s += " "; s += help; s += "\n";
-      s += "# TYPE "; s += name; s += " "; s += type; s += "\n";
-    };
-    header("dfkv_slab_disk_run_epoch", "gauge", "Dirty run epoch for this store instance");
-    header("dfkv_slab_disk_capacity_bytes", "gauge", "Physical capacity for this store");
-    header("dfkv_slab_disk_watermark_high_bytes", "gauge", "Resolved strict high threshold");
-    header("dfkv_slab_disk_watermark_low_bytes", "gauge", "Resolved drain threshold");
-    header("dfkv_slab_disk_reclaim_interval_ms", "gauge", "Resolved background reclaim cadence");
-    header("dfkv_slab_disk_watermark_active", "gauge", "Current high-to-low drain latch");
-    header("dfkv_slab_disk_watermark_high_observations_total", "counter", "Reclaimer samples directly satisfying used greater than high; not eviction counts");
-    header("dfkv_slab_disk_watermark_last_high_bytes", "gauge", "Latest direct above-high predicate input before eviction");
-    header("dfkv_slab_disk_watermark_peak_high_bytes", "gauge", "Lifetime maximum of sampled above-high inputs; never phase qualification alone");
-    for (size_t i = 0; i < group_.DiskCount(); ++i) {
-      // On a node whose disks run different engines, only slab disks have
-      // these: no zero samples for the others.
-      if (group_.DiskEngineName(i) != "slab") continue;
-      const auto st = group_.DiskWatermarkObservation(i);
-      const std::string labels =
-          "disk=\"" + PromLabelEscape(group_.DiskPath(i)) +
-          "\",disk_index=\"" + std::to_string(i) + "\"";
-      const std::string disk_labels = braces(labels);
-      auto sample = [&](const char* name, uint64_t value) {
-        s += name; s += disk_labels; s += " ";
-        s += std::to_string(value); s += "\n";
-      };
-      sample("dfkv_slab_disk_run_epoch", st.run_epoch);
-      sample("dfkv_slab_disk_capacity_bytes", st.capacity_bytes);
-      sample("dfkv_slab_disk_watermark_high_bytes", st.watermark_high_bytes);
-      sample("dfkv_slab_disk_watermark_low_bytes", st.watermark_low_bytes);
-      sample("dfkv_slab_disk_reclaim_interval_ms", st.reclaim_interval_ms);
-      sample("dfkv_slab_disk_watermark_active", st.watermark_active);
-      sample("dfkv_slab_disk_watermark_high_observations_total", st.watermark_high_observations);
-      sample("dfkv_slab_disk_watermark_last_high_bytes", st.watermark_last_high_bytes);
-      sample("dfkv_slab_disk_watermark_peak_high_bytes", st.watermark_peak_high_bytes);
-    }
-    const auto ss = group_.SlabStats();
-    metric("dfkv_slab_dio_write_fallback_total", "counter",
-           "Direct-mode PUTs that fell back to a buffered write", ss.dio_write_fallbacks);
-    metric("dfkv_slab_dio_read_fallback_total", "counter",
-           "Direct-mode aligned GETs that fell back to a buffered read", ss.dio_read_fallbacks);
-    metric("dfkv_slab_put_no_slot_total", "counter",
-           "Disk PUTs (client PUTs and RAM-tier flush attempts, retries "
-           "included) refused with kCacheFull for want of a slot",
-           ss.put_no_slot);
-    metric("dfkv_slab_put_busy_total", "counter",
-           "Disk PUTs refused with kCacheFull because the key could not be "
-           "taken yet (a slot still held by an unfinished operation, or a "
-           "deferred removal past its wait bound)",
-           ss.put_busy);
-    metric("dfkv_slab_table_sync_total", "counter",
-           "slots.tbl fdatasync cycles performed", ss.table_syncs);
-    metric("dfkv_slab_extent_steals_total", "counter",
-           "Cross-class extent steals (class capacity churn)", ss.steals);
-    metric("dfkv_slab_cold_steals_total", "counter",
-           "Steals of globally-cold cross-class extents (full-ring self-thrash guard)",
-           ss.cold_steals);
-    metric("dfkv_slab_watermark_evictions_total", "counter",
-           "Objects removed by proactive watermark reclamation",
-           ss.watermark_evictions);
-    metric("dfkv_slab_watermark_extent_clears_total", "counter",
-           "Successful whole-extent metadata pwrite callbacks; NOT fdatasync durability",
-           ss.watermark_extent_clears);
-    metric("dfkv_slab_watermark_slot_removals_total", "counter",
-           "Committed global allocator slot removals including last-resident extent callback cases",
-           ss.watermark_slot_removals);
-    metric("dfkv_slab_watermark_slot_record_clears_total", "counter",
-           "Successful global partial 64-byte metadata pwrite tombstones; NOT fdatasync durability",
-           ss.watermark_slot_record_clears);
-    metric("dfkv_slab_watermark_record_clear_bytes_total", "counter",
-           "Successful global partial and whole-extent metadata pwrite bytes; NOT durability or exclusive recycling cost",
-           ss.watermark_record_clear_bytes);
-    metric("dfkv_slab_watermark_freed_slot_bytes_total", "counter",
-           "Allocated slot bytes actually removed by global selector calls",
-           ss.watermark_freed_slot_bytes);
-    metric("dfkv_slab_watermark_scan_visits_total", "counter",
-           "Allocator global reclamation scan visits",
-           ss.watermark_scan_visits);
-    metric("dfkv_slab_watermark_max_victims_per_tick", "gauge",
-           "Configured per-disk slot-removal cap per tick",
-           ss.watermark_max_victims_per_tick);
-    metric("dfkv_slab_watermark_max_visits_per_tick", "gauge",
-           "Configured per-disk scan-visit cap per tick, four times slot-removal cap",
-           ss.watermark_max_visits_per_tick);
-    metric("dfkv_slab_watermark_ticks_total", "counter",
-           "Bounded watermark eviction ticks", ss.watermark_ticks);
-    metric("dfkv_slab_watermark_active", "gauge",
-           "Whether high-water eviction remains latched until low watermark",
-           ss.watermark_active);
-    metric("dfkv_slab_watermark_last_tick_us", "gauge",
-           "Duration of the latest watermark tick in microseconds",
-           ss.watermark_last_tick_us);
-    if (group_.SlabBalance()) {
-      metric("dfkv_slab_balance_moves_total", "counter",
-             "Extents moved between size classes by their tail ages "
-             "(DFKV_SLAB_BALANCE)", ss.balance_moves);
-      metric("dfkv_slab_balance_max_hold_us", "gauge",
-             "Longest store-lock hold of a tick that moved extents between "
-             "size classes", ss.balance_max_hold_us);
-    }
-    metric("dfkv_slab_watermark_max_tick_us", "gauge",
-           "Maximum watermark tick duration in microseconds",
-           ss.watermark_max_tick_us);
-    metric("dfkv_slab_extent_returns_total", "counter",
-           "Fully-free extents returned to the shared pool", ss.extent_returns);
-    metric("dfkv_slab_deferred_removes_total", "counter",
-           "Removes deferred behind in-flight slot I/O", ss.deferred_removes);
-    metric("dfkv_slab_inflight_keys", "gauge",
-           "Keys with an unlocked read/write in flight", ss.inflight);
-    metric("dfkv_slab_prep_holds", "gauge",
-           "Outstanding async-prep slot holds", ss.prep_holds);
-    metric("dfkv_slab_reclaimed_total", "counter",
-           "Slots freed ahead of demand by the background reclaimer", ss.reclaimed_slots);
-    metric("dfkv_slab_batched_writes_total", "counter",
-           "Payload writes that rode a batched store visit", ss.batched_writes);
-    metric("dfkv_slab_uring_write_batches_total", "counter",
-           "io_uring one-submit rounds on the batched write path", ss.uring_write_batches);
-    metric("dfkv_slab_rebalanced_total", "counter",
-           "Extents moved from cold classes to hot ones by the reclaimer", ss.rebalanced_extents);
-    metric("dfkv_slab_bind_wipes_total", "counter",
-           "Extent slot-grid wipes completed before publishing a new class",
-           ss.bind_wipes);
-    metric("dfkv_slab_payload_crc_failures_total", "counter",
-           "Whole-value reads whose payload failed its CRC32C (served as a miss)",
-           ss.payload_crc_failures);
-    metric("dfkv_slab_metadata_io_errors_total", "counter",
-           "Failed slots.tbl or epoch-state durability operations",
-           ss.metadata_io_errors);
-    metric("dfkv_slab_unclean_resets_total", "counter",
-           "Dirty prior epochs discarded during cold recovery",
-           ss.unclean_resets);
-    metric("dfkv_slab_warm_restarts_total", "counter",
-           "Dirty prior epochs whose table was kept (DFKV_SLAB_WARM_RESTART)",
-           ss.warm_restarts);
-    metric("dfkv_slab_trust_tokens_held", "gauge",
-           "Slab stores holding their trust token: an unclean exit right now "
-           "could keep their cache",
-           ss.trust_tokens_held);
-    metric("dfkv_slab_eviction_record_clears_total", "counter",
-           "Slot records durably cleared before allocator reuse",
-           ss.eviction_record_clears);
-    metric("dfkv_slab_record_writes_total", "counter",
-           "Committed slots.tbl record writes", ss.record_writes);
-    metric("dfkv_slab_table_rebuilt_objects", "gauge",
-           "Committed objects restored from slots.tbl at startup",
-           ss.table_rebuilt);
-    metric("dfkv_slab_rebuild_corrupt_records_total", "counter",
-           "Non-empty malformed or checksum-invalid startup records",
-           ss.rebuild_corrupt_records);
-    metric("dfkv_slab_rebuild_rejected_records_total", "counter",
-           "Valid records rejected and cleared for unsafe geometry or conflict",
-           ss.rebuild_rejected_records);
-    metric("dfkv_slab_rebuild_scanned_bytes", "gauge",
-           "slots.tbl bytes read during the last startup rebuild",
-           ss.rebuild_scanned_bytes);
-    metric("dfkv_slab_rebuild_scan_chunks", "gauge",
-           "Bounded chunks visited by the last startup rebuild",
-           ss.rebuild_scan_chunks);
-    metric("dfkv_slab_rebuild_sparse_ranges", "gauge",
-           "Allocated sparse ranges visited by the last startup rebuild",
-           ss.rebuild_sparse_ranges);
-    metric("dfkv_slab_rebuild_sequential_fallbacks_total", "counter",
-           "Startup rebuilds that fell back from sparse seek to sequential scan",
-           ss.rebuild_sequential_fallbacks);
-    metric("dfkv_slab_rebuild_mmap_scans", "gauge",
-           "Slab tables mapped for the last startup rebuild",
-           ss.rebuild_mmap_scans);
-    metric("dfkv_slab_capacity_bytes", "gauge",
-           "Configured physical slab payload capacity", ss.capacity_bytes);
-    metric("dfkv_slab_allocated_bytes", "gauge",
-           "Slot bytes occupied by allocator residents", ss.allocated_bytes);
-    metric("dfkv_slab_payload_bytes", "gauge",
-           "Logical committed payload bytes", ss.payload_bytes);
-    metric("dfkv_slab_internal_fragmentation_bytes", "gauge",
-           "Allocated slot bytes not carrying logical payload",
-           ss.allocated_bytes >= ss.payload_bytes
-               ? ss.allocated_bytes - ss.payload_bytes
-               : 0);
-    metric("dfkv_slab_allocator_objects", "gauge",
-           "Allocator residents including uncommitted writes",
-           ss.allocator_objects);
-    metric("dfkv_slab_committed_objects", "gauge",
-           "Reader-visible committed slab objects", ss.committed_objects);
-    metric("dfkv_slab_classes", "gauge", "Active slab size classes",
-           ss.class_count);
-    metric("dfkv_slab_bound_extents", "gauge",
-           "Extents assigned to active slab classes", ss.bound_extents);
-    metric("dfkv_slab_pool_extents", "gauge",
-           "Unbound extents available to new classes", ss.pool_extents);
-    const auto classes = group_.SlabClasses();
-    auto class_metric = [&](const char* name, const char* type,
-                            const char* help, auto value) {
-      s += "# HELP "; s += name; s += " "; s += help; s += "\n";
-      s += "# TYPE "; s += name; s += " "; s += type; s += "\n";
-      for (const auto& cls : classes) {
-        const std::string labels =
-            braces("slot_size=\"" + std::to_string(cls.slot_size) + "\"");
-        s += name; s += labels; s += " ";
-        s += std::to_string(value(cls)); s += "\n";
-      }
-    };
-    class_metric("dfkv_slab_class_extents", "gauge",
-                 "Bound extents in this live slab size class",
-                 [](const auto& cls) { return cls.extents; });
-    class_metric("dfkv_slab_class_resident_objects", "gauge",
-                 "Resident objects in this live slab size class",
-                 [](const auto& cls) { return cls.resident; });
-    class_metric("dfkv_slab_class_free_slots", "gauge",
-                 "Immediately allocatable slots in this live slab size class",
-                 [](const auto& cls) { return cls.free_slots; });
-    class_metric("dfkv_slab_class_allocated_bytes", "gauge",
-                 "Occupied slot bytes in this live slab size class",
-                 [](const auto& cls) { return cls.allocated_bytes; });
-    class_metric("dfkv_slab_class_useful_bytes", "gauge",
-                 "Caller payload bytes in this live slab size class",
-                 [](const auto& cls) { return cls.useful_bytes; });
-    class_metric("dfkv_slab_class_fragmentation_bytes", "gauge",
-                 "Occupied slot bytes not carrying caller payload",
-                 [](const auto& cls) {
-                   return cls.allocated_bytes >= cls.useful_bytes
-                              ? cls.allocated_bytes - cls.useful_bytes
-                              : 0;
-                 });
-    if (group_.SlabBalance())
-      class_metric("dfkv_slab_class_tail_age", "gauge",
-                   "Allocator operations since the value this size class "
-                   "would evict next was written or read (the oldest across "
-                   "disks)",
-                   [](const auto& cls) { return cls.tail_age; });
-    class_metric("dfkv_slab_class_read_heat", "gauge",
-                 "Operation-decayed read heat for this live slab size class",
-                 [](const auto& cls) { return cls.read_heat; });
-    class_metric("dfkv_slab_class_put_total", "counter",
-                 "Cumulative puts admitted to this slab size class",
-                 [](const auto& cls) { return cls.puts; });
-    metric("dfkv_slab_failed_disks", "gauge",
-           "Slab disks in fail-closed state", ss.failed_disks);
-    metric("dfkv_slab_healthy", "gauge",
-           "Whether all configured slab disks are healthy",
-           ss.failed ? 0 : 1);
   }
   if (put_busy_limit_ > 0)
     metric("dfkv_put_busy_total", "counter",

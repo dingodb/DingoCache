@@ -107,93 +107,7 @@ TEST(Metrics, TenantQuotaSeriesAreBoundedToConfiguredHashes) {
   fs::remove(quota_file);
 }
 
-TEST(Metrics, SlabCapacityAndCorrectnessSeriesReflectCommittedState) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "slab");
-  ScopedEnv write_mode("DFKV_SLAB_WRITE", "buffered");
-  ScopedEnv granularity("DFKV_SLAB_GRANULARITY", "4096");
-  ScopedEnv reclaim("DFKV_SLAB_RECLAIM_MS", "0");
-  std::string addr;
-  auto dir = fs::temp_directory_path() / "dfkv_metrics_slab";
-  auto s = Start(dir, &addr);
-  TcpTransport t;
-  std::string value(3000, 's');
-  ASSERT_EQ(t.Cache(addr, ToBlockKey("test/model", "slab-key"), value.data(), value.size()),
-            Status::kOk);
-
-  const std::string text = s->MetricsText();
-  EXPECT_NE(text.find("dfkv_slab_capacity_bytes 1073741824"),
-            std::string::npos)
-      << text;
-  EXPECT_NE(text.find("dfkv_slab_allocated_bytes 4096"),
-            std::string::npos)
-      << text;
-  EXPECT_NE(text.find("dfkv_slab_payload_bytes 3000"), std::string::npos)
-      << text;
-  EXPECT_NE(text.find("dfkv_slab_internal_fragmentation_bytes 1096"),
-            std::string::npos)
-      << text;
-  EXPECT_NE(text.find("dfkv_slab_allocator_objects 1"), std::string::npos)
-      << text;
-  EXPECT_NE(text.find("dfkv_slab_committed_objects 1"), std::string::npos)
-      << text;
-  EXPECT_NE(text.find("dfkv_slab_record_writes_total 1"), std::string::npos)
-      << text;
-  EXPECT_NE(text.find("dfkv_slab_bound_extents 1"), std::string::npos)
-      << text;
-  EXPECT_NE(text.find("dfkv_slab_pool_extents 0"), std::string::npos)
-      << text;
-  EXPECT_NE(text.find(
-                "dfkv_slab_class_extents{slot_size=\"4096\"} 1"),
-            std::string::npos)
-      << text;
-  EXPECT_NE(text.find(
-                "dfkv_slab_class_resident_objects{slot_size=\"4096\"} 1"),
-            std::string::npos)
-      << text;
-  EXPECT_NE(text.find(
-                "dfkv_slab_class_fragmentation_bytes{slot_size=\"4096\"} 1096"),
-            std::string::npos)
-      << text;
-  EXPECT_NE(text.find("dfkv_slab_failed_disks 0"), std::string::npos)
-      << text;
-  EXPECT_NE(text.find("dfkv_slab_healthy 1"), std::string::npos) << text;
-  EXPECT_NE(text.find("dfkv_storage_healthy 1"), std::string::npos) << text;
-  s->Stop();
-  s.reset();
-  fs::remove_all(dir);
-}
-
-// STO-35: with DFKV_SLAB_BALANCE off (the default) /metrics is as it was;
-// with it on, the balancer's three families appear.
-TEST(Metrics, SlabBalanceFamiliesOnlyWithTheSwitch) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "slab");
-  ScopedEnv write_mode("DFKV_SLAB_WRITE", "buffered");
-  ScopedEnv granularity("DFKV_SLAB_GRANULARITY", "4096");
-  ScopedEnv reclaim("DFKV_SLAB_RECLAIM_MS", "0");
-  for (const bool on : {false, true}) {
-    ScopedEnv balance("DFKV_SLAB_BALANCE", on ? "1" : "0");
-    std::string addr;
-    auto dir = fs::temp_directory_path() / "dfkv_metrics_balance";
-    fs::remove_all(dir);
-    auto s = Start(dir, &addr);
-    TcpTransport t;
-    const std::string value(3000, 's');
-    ASSERT_EQ(t.Cache(addr, ToBlockKey("test/model", "k"), value.data(),
-                      value.size()),
-              Status::kOk);
-    const std::string text = s->MetricsText();
-    for (const char* family :
-         {"dfkv_slab_balance_moves_total", "dfkv_slab_balance_max_hold_us",
-          "dfkv_slab_class_tail_age"})
-      EXPECT_EQ(text.find(family) != std::string::npos, on) << family;
-    s->Stop();
-    s.reset();
-    fs::remove_all(dir);
-  }
-}
-
 TEST(Metrics, PrometheusFormatAndIdentity) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "slab");
   std::string addr;
   auto dir = fs::temp_directory_path() / "dfkv_metrics_c";
   auto s = Start(dir, &addr);
@@ -207,25 +121,11 @@ TEST(Metrics, PrometheusFormatAndIdentity) {
   // build_info + uptime present
   EXPECT_NE(text.find("dfkv_build_info{"), std::string::npos) << text;
   EXPECT_NE(text.find("version=\""), std::string::npos) << text;
-  EXPECT_NE(text.find(",engine=\"slab\",write_mode=\""),
-            std::string::npos) << text;
-  EXPECT_EQ(text.find(",engine=\"file\""), std::string::npos) << text;
-  EXPECT_NE(text.find("dfkv_uptime_seconds"), std::string::npos) << text;
-  s->Stop();
-}
-
-TEST(Metrics, BuildInfoReportsExplicitFileDiagnosticBackend) {
-  ScopedEnv engine("DFKV_STORE_ENGINE", "file");
-  std::string addr;
-  auto dir = fs::temp_directory_path() / "dfkv_metrics_file";
-  auto server = Start(dir, &addr);
-  const std::string text = server->MetricsText();
-  EXPECT_NE(text.find(",engine=\"file\",write_mode=\"n/a\""),
+  EXPECT_NE(text.find(",engine=\"log\",write_mode=\"buffered\""),
             std::string::npos) << text;
   EXPECT_EQ(text.find("dfkv_slab_capacity_bytes"), std::string::npos) << text;
-  server->Stop();
-  server.reset();
-  fs::remove_all(dir);
+  EXPECT_NE(text.find("dfkv_uptime_seconds"), std::string::npos) << text;
+  s->Stop();
 }
 
 TEST(Metrics, LabelValuesAreEscaped) {

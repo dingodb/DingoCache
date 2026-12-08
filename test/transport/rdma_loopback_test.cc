@@ -10920,7 +10920,6 @@ static void ExerciseDepthOneReplyCredits(bool use_uring) {
   ScopedEnv reserve("DFKV_RAM_TIER_LARGE_RESERVE_BYTES", "0");
   ScopedEnv shards("DFKV_RAM_TIER_SHARDS", "4");
   ScopedEnv ram_reclaim("DFKV_RAM_RECLAIM_MS", "0");
-  ScopedEnv granularity("DFKV_SLAB_GRANULARITY", "4096");
   RdmaNode node(use_uring ? "reply-credit-uring" : "reply-credit-sync",
                 kMaxMsg, false, use_uring);
   ASSERT_EQ(node.rsrv->UseUringPath(), use_uring);

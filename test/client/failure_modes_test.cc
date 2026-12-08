@@ -22,22 +22,11 @@ struct Node {
   fs::path dir; std::unique_ptr<KvNodeServer> srv; std::string addr;
 };
 std::unique_ptr<Node> Start(const std::string& tag,
-                            uint64_t cap = (1ull << 30),
-                            const char* engine = nullptr) {
+                            uint64_t cap = (1ull << 30)) {
   auto n = std::make_unique<Node>();
   n->dir = fs::temp_directory_path() / ("dfkv_fm_" + tag);
   fs::remove_all(n->dir); fs::create_directories(n->dir);
-  const char* prior = ::getenv("DFKV_STORE_ENGINE");
-  const bool had_prior = prior != nullptr;
-  const std::string prior_value = had_prior ? prior : "";
-  if (engine != nullptr) ::setenv("DFKV_STORE_ENGINE", engine, 1);
   n->srv = std::make_unique<KvNodeServer>(n->dir.string(), cap);
-  if (engine != nullptr) {
-    if (had_prior)
-      ::setenv("DFKV_STORE_ENGINE", prior_value.c_str(), 1);
-    else
-      ::unsetenv("DFKV_STORE_ENGINE");
-  }
   EXPECT_EQ(n->srv->Start(0), Status::kOk);
   n->addr = "127.0.0.1:" + std::to_string(n->srv->port());
   return n;
@@ -96,15 +85,17 @@ TEST(FailureModes, ZeroLengthValueIsRejectedWithoutAllocation) {
 }
 
 TEST(FailureModes, ServerCapacityBoundsUsage) {
-  // tiny cap: server evicts; usage stays bounded, recent key survives.
-  auto n = Start("cap", /*cap=*/size_t{3000}, /*engine=*/"file");
+  // the smallest cap (8 segments of 4 MiB): the server evicts; usage stays
+  // bounded, the recent key survives.
+  constexpr uint64_t kCap = 32ull << 20;
+  auto n = Start("cap", kCap);
   KVClient c({{"a", n->addr}}, KeyNamespace());
-  std::string v(1000, 'x');
-  for (int i = 0; i < 20; ++i) {
-    ASSERT_TRUE(c.Put("k" + std::to_string(i), v.data(), v.size()));
+  std::string v(1 << 20, 'x');
+  for (int i = 0; i < 96; ++i) {
+    ASSERT_TRUE(c.Put("k" + std::to_string(i), v.data(), v.size())) << i;
   }
-  EXPECT_LE(n->srv->UsedBytes(), uint64_t{3000});
-  std::string out(1000, '\0');
-  EXPECT_TRUE(c.Get("k19", &out[0], out.size()));  // most-recent survives
+  EXPECT_LE(n->srv->UsedBytes(), kCap);
+  std::string out(v.size(), '\0');
+  EXPECT_TRUE(c.Get("k95", &out[0], out.size()));  // most-recent survives
   n->srv->Stop();
 }

@@ -1,9 +1,9 @@
 /* DiskCacheGroup — one cache node spanning multiple NVMe SSDs, mirroring
  * dingo-cache's intra-node layout (--cache_dir=d1,d2,d3). Each disk is an
- * independent KVStore (own LRU); a block is routed to one disk by a second-level
- * Ketama hash on BlockKey.Filename(). Total capacity is split evenly across
- * disks. A single-disk group degenerates to one KVStore. A disk that fails
- * while serving hands its keys to the others (see Healthy). */
+ * independent log-structured store (LogStore); a block is routed to one disk
+ * by a second-level Ketama hash on BlockKey.Filename(). Total capacity is
+ * split evenly across disks. A disk that fails while serving hands its keys to
+ * the others (see Healthy). */
 #ifndef DFKV_DISK_CACHE_GROUP_H_
 #define DFKV_DISK_CACHE_GROUP_H_
 
@@ -23,8 +23,7 @@
 
 #include "utils/con_hash.h"
 #include "cache/disk_ring_record.h"
-#include "cache/disk_slab_store.h"
-#include "cache/kv_store.h"
+#include "cache/retention_stats.h"
 #include "cache/store_engine.h"
 #include "common/kv_types.h"
 
@@ -35,14 +34,14 @@ class DiskCacheGroup {
   struct Options {
     std::vector<std::string> cache_dirs;   // one per NVMe SSD
     uint64_t capacity_bytes = (1ull << 30);  // TOTAL, split evenly across disks
-    // Empty reads DFKV_STORE_ENGINE, then selects "auto". "auto" chooses each
-    // directory by what it holds: an empty directory gets log, while existing
-    // file/slab/log stores keep their engine. Explicit file/slab/log stays
-    // explicit; a conflicting or foreign directory refuses to start. See
+    // Empty reads DFKV_STORE_ENGINE, then selects "auto". "auto" and "log"
+    // both run the log-structured engine, the only one left; "slab" and
+    // "file" (removed in 2.50) refuse to start, and so does a directory that
+    // holds their data, or conflicting or foreign data. See
     // docs/design/log-structured-engine.md §10.
     std::string engine{};
     // Dependency injection for focused concurrency tests. Production leaves
-    // this empty and constructs the selected file/slab/log engine normally.
+    // this empty and constructs a LogStore per directory.
     // A factory deliberately takes over engine construction and directory
     // classification. Called once per directory, from one thread per directory
     // at the same time. An exception it throws is reported as that directory's
@@ -173,50 +172,31 @@ class DiskCacheGroup {
                  uint32_t now_s);
   uint32_t RetainHeadroomPct() const;  // minimum across disks
   uint32_t RetainMaxTtl() const;       // minimum across disks
-  SlabAllocator::RetentionStats RetentionStats() const;  // summed
+  dfkv::RetentionStats RetentionStats() const;  // summed
 
   uint64_t UsedBytes() const;   // summed across disks
   size_t Count() const;         // summed across disks
   size_t DiskCount() const { return disks_.size(); }
   uint64_t Evictions() const;     // summed across disks
   uint64_t EvictedBytes() const;  // summed across disks
-  // The storage backend actually constructed ("file" | "slab" | "log") --
-  // the RESOLVED choice (Options.engine / DFKV_STORE_ENGINE / default auto),
-  // not the flag intent. "mixed" when auto chose different engines by disk.
+  // The storage backend: "log", the only one.
   const std::string& EngineName() const { return engine_; }
-  // Whether slab metrics apply: the slab engine was selected, or "auto" chose
-  // it for at least one disk.
-  bool HasSlabDisks() const { return has_slab_; }
-  // DFKV_SLAB_BALANCE: the slab disks move extents between size classes.
-  bool SlabBalance() const { return slab_balance_; }
   // The engine disk i runs (its StoreEngine::EngineName).
   std::string DiskEngineName(size_t i) const { return disks_[i]->EngineName(); }
   void DiskEngineMetrics(size_t i,
                          std::vector<StoreEngine::EngineMetric>* out) const {
     disks_[i]->EngineMetrics(out);
   }
-  // Slab I/O mode actually in effect ("direct" | "buffered"; empty for file
-  // engine). Direct is the deployment default; a filesystem that rejects
-  // O_DIRECT (tmpfs) resolves to buffered regardless of the env.
+  // The configured segment I/O mode, DFKV_SLAB_WRITE ("direct" |
+  // "buffered"). Direct is the deployment default; a store whose filesystem
+  // rejects O_DIRECT (tmpfs) writes buffered all the same.
   const std::string& WriteMode() const { return write_mode_; }
-  // Summed slab runtime counters across the slab disks (all-zero without).
-  DiskSlabStore::Stats SlabStats() const;
-  // Live size-class layout, aggregated by slot size across all slab disks.
-  std::vector<SlabAllocator::ClassStat> SlabClasses() const;
   // Per-disk views for fine-grained metrics (i in [0, DiskCount)).
   const std::string& DiskPath(size_t i) const { return disks_[i]->Dir(); }
   uint64_t DiskUsedBytes(size_t i) const { return disks_[i]->UsedBytes(); }
   size_t DiskObjects(size_t i) const { return disks_[i]->Count(); }
   bool DiskHealthy(size_t i) const {
     return disks_[i]->Healthy() && !ring_write_failed_[i];
-  }
-  // Slab-only, indexed identically to DiskPath; one coherent observation view.
-  // A store that an engine_factory built is not in the typed view: it has
-  // no observation here, whatever its type.
-  DiskSlabStore::WatermarkObservation DiskWatermarkObservation(size_t i) const {
-    return i < slab_of_disk_.size() && slab_of_disk_[i] != nullptr
-               ? slab_of_disk_[i]->GetWatermarkObservation()
-               : DiskSlabStore::WatermarkObservation{};
   }
   uint64_t TenantUsedBytes(uint64_t tenant_hash) const;
   uint64_t TenantDefaultQuotaBytes() const { return tenant_default_quota_bytes_; }
@@ -323,15 +303,9 @@ class DiskCacheGroup {
   bool closed_ = false;
   bool activated_ = false;
   std::string startup_error_;
-  std::string engine_;      // resolved backend name (see EngineName)
-  std::string write_mode_;  // resolved slab I/O mode (see WriteMode)
+  std::string engine_;      // backend name (see EngineName)
+  std::string write_mode_;  // configured segment I/O mode (see WriteMode)
   std::vector<std::unique_ptr<StoreEngine>> disks_;
-  std::vector<const DiskSlabStore*> slabs_;  // typed view of the slab disks
-  // The same by disk index: nullptr for a disk that is not a slab store the
-  // group built (another engine, or one an engine_factory made).
-  std::vector<const DiskSlabStore*> slab_of_disk_;
-  bool has_slab_ = false;
-  bool slab_balance_ = false;  // DFKV_SLAB_BALANCE
   bool tracks_eviction_ghost_ = false;
   std::unordered_map<std::string, size_t> by_id_;  // disk id -> stable index
   std::vector<std::string> ids_;                   // stable index -> disk id

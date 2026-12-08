@@ -1,5 +1,9 @@
 # Log-structured storage engine (`log`): design
 
+> Since 2.50 this is the only storage engine: the slab and file engines were
+> removed, and a directory holding their data refuses startup. What follows
+> about choosing between engines, coexistence and migration is history.
+
 Status: design, revision 3 (after review rounds 1 and 2). No code exists yet. Nothing
 here changes the behaviour of a released binary until the stages in §14 land,
 and the default engine changes only after the acceptance measurements in §13.

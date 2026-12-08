@@ -21,7 +21,6 @@
 
 #include "utils/env_parse.h"
 #include "utils/args.h"
-#include "cache/disk_slab_store.h"
 #include "cache/kv_node_server.h"
 #include "cache/node_member_report.h"
 #include "utils/wire_limits.h"
@@ -120,22 +119,6 @@ static int EndCancelledStart(KvNodeServer& srv, const char* stage,
   return exit_code;
 }
 
-// A crash of the server itself: have every slab store take back its trust
-// token before the process dies, so the next start resets those caches
-// instead of keeping tables a misbehaving process wrote. SIGKILL (OOM, stop
-// timeout) never gets here, and does not need to. A stack overflow does not
-// either (no alternate stack) and is then treated like a kill.
-static struct sigaction g_previous_fatal[NSIG];
-static void OnFatalSignal(int sig, siginfo_t* info, void*) {
-  dfkv::DiskSlabStore::RevokeAllTrustForCrash();
-  // Hand the signal back to whoever had it before (the default action, or a
-  // sanitizer's reporter). A fault raised by the kernel re-triggers at the
-  // same instruction once this returns, with its real address; one that was
-  // sent to the process has to be sent again.
-  ::sigaction(sig, &g_previous_fatal[sig], nullptr);
-  if (info == nullptr || info->si_code <= 0) ::raise(sig);
-}
-
 int main(int argc, char** argv) {
   const auto process_started = std::chrono::steady_clock::now();
   if (dfkv::WantsVersion(argc, argv)) { std::printf("dfkv_server %s\n", dfkv::Version()); return 0; }
@@ -158,15 +141,14 @@ int main(int argc, char** argv) {
       "  --weight <n>         consistent-hash weight (default 1)\n"
       "  --metrics-port <p>   enable Prometheus /metrics (omit = off); --metrics-bind <addr>\n"
       "  --mds-registration-timeout-ms <n>  first MDS registration deadline (default 60000; env DFKV_MDS_REGISTRATION_TIMEOUT_MS)\n"
-      "  --store-engine <e>   slab | file | auto | log (default auto: empty=log, existing kept)\n"
-      "  --slab-write <m>     slab I/O mode: direct | buffered (default direct)\n"
+      "  --store-engine <e>   auto | log, the log-structured engine (slab and file were removed)\n"
+      "  --slab-write <m>     segment I/O mode: direct | buffered (default direct)\n"
       "  --ram-tier <on|off>  RAM hot tier + RDMA zero-copy GET (default off)\n"
       "  --ram-tier-bytes <n> RAM arena size in bytes (default 16 GiB; pre-faulted and locked in\n"
       "                       memory at startup, DFKV_RAM_TIER_LOCK=off leaves it unlocked;\n"
       "                       on transparent huge pages where the kernel gives them,\n"
       "                       DFKV_RAM_TIER_HUGEPAGES=off does not ask for them)\n"
       "  --ram-write-mode <m> RAM PUT policy: writeback | writearound (default writeback)\n"
-      "  --slab-granularity <n>  slab slot quantum bytes (default 1 MiB; existing mismatched geometry fails startup)\n"
       "  --put-inflight-limit <n>  cap concurrent disk PUTs; excess fast-fail kCacheFull (0 = off)\n"
       "  --tcp-max-conns <n> cap cache TCP handlers (default 512, hard max 4096)\n"
       "  --tcp-io-timeout-s <n>  per-socket TCP read/write timeout seconds (default 60, hard max 3600)\n"
@@ -179,8 +161,6 @@ int main(int argc, char** argv) {
       "  --ram-flush-threads <n>   RAM tier flush thread count (env DFKV_RAM_FLUSH_THREADS)\n"
       "  --ram-tier-numa <m>  RAM arena policy: interleave | off (env DFKV_RAM_TIER_NUMA)\n"
       "  --ram-tier-shards <n>  RAM tier lock shards, 1-64 (env DFKV_RAM_TIER_SHARDS; default 8)\n"
-      "  --slab-table-sync-ms <n>  slab table sync cadence ms (env DFKV_SLAB_TABLE_SYNC_MS)\n"
-      "  --slab-reclaim-ms <n>  slab background free-slot reclaimer cadence ms, 0 = off (env DFKV_SLAB_RECLAIM_MS)\n"
       "  --ram-reclaim-ms <n>   RAM tier background reclaimer cadence ms, 0 = off (env DFKV_RAM_RECLAIM_MS)\n"
       "  --rdma-recv-segment-size <n>  RDMA receive-pool hard budget (default 128 GiB; env DFKV_RDMA_RECV_SEGMENT_SIZE)\n"
       "  --rdma-recv-chunk-bytes <n>  lazy receive-pool chunk bytes (default 256 MiB; env DFKV_RDMA_RECV_CHUNK_BYTES)\n"
@@ -202,13 +182,13 @@ int main(int argc, char** argv) {
                    "--id", "--advertise", "--weight",
                    "--metrics-port", "--metrics-bind", "--store-engine",
                    "--slab-write", "--ram-tier", "--ram-tier-bytes", "--ram-write-mode",
-                   "--slab-granularity", "--put-inflight-limit",
+                   "--put-inflight-limit",
                    "--tcp-max-conns", "--tcp-io-timeout-s",
                    "--rdma-depth", "--rdma-numa", "--rdma-idle-ms",
                    "--rdma-op-timeout-ms", "--server-uring",
                    "--server-uring-depth", "--ram-flush-threads",
-                   "--ram-tier-numa", "--ram-tier-shards", "--slab-table-sync-ms",
-                   "--slab-reclaim-ms", "--ram-reclaim-ms", "--log",
+                   "--ram-tier-numa", "--ram-tier-shards",
+                   "--ram-reclaim-ms", "--log",
                    "--mds-registration-timeout-ms", "--max-msg",
                    "--rdma-recv-segment-size", "--rdma-recv-chunk-bytes",
                    "--disk-hash-weight", "--read-coalesce",
@@ -231,15 +211,16 @@ int main(int argc, char** argv) {
   (void)max_msg;  // the hard payload ceiling of the RDMA server
   // A nonempty explicit flag wins over DFKV_STORE_ENGINE. An explicitly empty
   // value resets that environment override too; an absent flag leaves the
-  // environment alone. Automatic resolution uses log for an empty directory
-  // and retains the engine indicated by an existing directory's format.
+  // environment alone. Only the log-structured engine remains ("auto" or
+  // "log"); the disk group refuses "slab" and "file" and their directories.
   const std::string store_engine = args.Get("--store-engine", "");
   if (!store_engine.empty()) {
     ::setenv("DFKV_STORE_ENGINE", store_engine.c_str(), 1);
   } else if (args.Has("--store-engine")) {
     ::unsetenv("DFKV_STORE_ENGINE");
   }
-  // Slab write mode: "direct" (default; page-cache-free) | "buffered" opt-out.
+  // Segment write mode: "direct" (default; page-cache-free) | "buffered"
+  // opt-out. The name is the one it had when the slab engine read it too.
   std::string slab_write = args.Get("--slab-write", "");
   if (!slab_write.empty()) ::setenv("DFKV_SLAB_WRITE", slab_write.c_str(), 1);
   // RAM hot tier facade flags. Same layering trick as --store-engine: the tier
@@ -256,10 +237,6 @@ int main(int argc, char** argv) {
   std::string ram_write_mode = args.Get("--ram-write-mode", "");
   if (!ram_write_mode.empty())
     ::setenv("DFKV_RAM_WRITE_MODE", ram_write_mode.c_str(), 1);
-  // Slot quantum is persistent geometry. An existing store with a different
-  // value is rejected fail-closed; operators must explicitly use an empty dir.
-  std::string slab_gran = args.Get("--slab-granularity", "");
-  if (!slab_gran.empty()) ::setenv("DFKV_SLAB_GRANULARITY", slab_gran.c_str(), 1);
   // PUT admission gate: cap concurrent foreground PUTs before RAM admission
   // or disk I/O. Excess requests fail with kCacheFull without joining a
   // pending write; background flush remains ungated. 0 = off (default).
@@ -329,14 +306,7 @@ int main(int argc, char** argv) {
         args.Get("--eviction-ghost-capacity-per-disk", "");
     ::setenv("DFKV_EVICTION_GHOST_CAPACITY_PER_DISK", ghost_cap.c_str(), 1);
   }
-  // Slab table sync cadence (ms).
-  std::string slab_table_sync_ms = args.Get("--slab-table-sync-ms", "");
-  if (!slab_table_sync_ms.empty())
-    ::setenv("DFKV_SLAB_TABLE_SYNC_MS", slab_table_sync_ms.c_str(), 1);
-  // Background free-slot reclaimer cadences (ms; 0 disables).
-  std::string slab_reclaim_ms = args.Get("--slab-reclaim-ms", "");
-  if (!slab_reclaim_ms.empty())
-    ::setenv("DFKV_SLAB_RECLAIM_MS", slab_reclaim_ms.c_str(), 1);
+  // Background RAM-tier reclaimer cadence (ms; 0 disables).
   std::string ram_reclaim_ms = args.Get("--ram-reclaim-ms", "");
   if (!ram_reclaim_ms.empty())
     ::setenv("DFKV_RAM_RECLAIM_MS", ram_reclaim_ms.c_str(), 1);
@@ -451,14 +421,6 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, OnSig);
   std::signal(SIGTERM, OnSig);
   std::signal(SIGHUP, OnHup);  // reload the tenant quotas file
-  {
-    struct sigaction fatal {};
-    fatal.sa_sigaction = OnFatalSignal;
-    fatal.sa_flags = SA_SIGINFO | SA_NODEFER;  // the handler may re-raise
-    sigemptyset(&fatal.sa_mask);
-    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT})
-      ::sigaction(sig, &fatal, &g_previous_fatal[sig]);
-  }
 
   // split --dir on commas into one entry per NVMe SSD
   std::vector<std::string> dirs;
@@ -732,11 +694,6 @@ int main(int argc, char** argv) {
     {
       std::string info = std::string("ver=") + dfkv::Version();
       info += ",engine=" + srv.engine_name();
-      // Resolved I/O mode (not env intent): tmpfs-style O_DIRECT rejection
-      // demotes to buffered, and the fleet audit must see that.
-      if ((srv.engine_name() == "slab" || srv.engine_name() == "mixed") &&
-          !srv.write_mode().empty())
-        info += ",wr=" + srv.write_mode();
       info += ",disks=" + std::to_string(srv.DiskCount());
       info += ",cap=" + std::to_string(cap);
       info += ",ram=" + (srv.ram_enabled()
@@ -786,7 +743,6 @@ int main(int argc, char** argv) {
       st.puts_total = srv.m_cache_put();
       st.uptime_seconds = srv.UptimeSeconds();
       st.put_busy_total = srv.PutBusyTotal();
-      st.dio_write_fallbacks = srv.DioWriteFallbacks();
       st.ram_used_bytes = srv.RamUsedBytes();
       st.ram_hits_total = srv.RamHits();
       return st;

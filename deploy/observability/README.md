@@ -134,9 +134,8 @@ Fed by the `dfkv_server` / `dfkv_mds` Prometheus scrape jobs (start daemons with
   health, MDS registration/heartbeat health, hit ratio, request latency and
   throughput, capacity/objects/evictions, open/rejected connections, and node
   version/uptime inventory.
-- **Disk/RAM/slab** — physical/logical slab occupancy, per-class reserved vs
-  used capacity, reclaim progress, watermarks, failed disks, io_uring batches
-  and fallback/errors, RAM admission/promotion/flush backlog.
+- **Disk/RAM** — disk health and failed disks, RAM admission/promotion/flush
+  backlog.
 - **RDMA** — active connections, completions and errors per rail, receive
   segment registered/free bytes and evictions, one-sided PUT/GET payload rates,
   and io_uring read/fallback counters.

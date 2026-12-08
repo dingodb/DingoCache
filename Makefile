@@ -8,7 +8,7 @@ PYTHON ?= python3
 JOBS ?= $(shell nproc)
 
 CMAKE_ARGS ?= -DDFKV_BUILD_TESTS=ON -DDFKV_WITH_RDMA=ON -DDFKV_WITH_URING=ON
-PY_TEST_ENV = PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$(CURDIR)/integration/common/src DFKV_BUILD=$(CURDIR)/$(BUILD_DIR) DFKV_LIB=$(CURDIR)/$(BUILD_DIR)/libdfkv.so DFKV_STORE_ENGINE=file DFKV_SLAB_WRITE=buffered
+PY_TEST_ENV = PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$(CURDIR)/integration/common/src DFKV_BUILD=$(CURDIR)/$(BUILD_DIR) DFKV_LIB=$(CURDIR)/$(BUILD_DIR)/libdfkv.so DFKV_SLAB_WRITE=buffered
 
 .PHONY: all configure build test test-cpp test-python test-tools sanitize-test ci clean
 

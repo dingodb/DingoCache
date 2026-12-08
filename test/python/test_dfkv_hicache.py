@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import shutil
 import socket
@@ -220,10 +221,10 @@ def _unused_tcp_port():
         return sock.getsockname()[1]
 
 
-def _spawn_node(tag, engine_args=("--store-engine", "file"), env=None,
+def _spawn_node(tag, engine_args=(), env=None,
                 directory=None, metrics_port=None):
     # Supplying a directory is only for reopening a test-owned node; the
-    # default keeps its original fresh-file-engine behavior and metrics off.
+    # default is a fresh directory with metrics off.
     d = (tempfile.mkdtemp(prefix=f"dfkv_py_{tag}_") if directory is None
          else directory)
     argv = [SERVER_BIN, "--dir", d, "--port", "0", "--cap", str(1 << 30),
@@ -240,11 +241,16 @@ def _spawn_node(tag, engine_args=("--store-engine", "file"), env=None,
     return p, d, port
 
 
-def _count_objects(node_dir):
-    n = 0
-    for root, _dirs, files in os.walk(os.path.join(node_dir, "blocks")):
-        n += sum(1 for f in files if not f.endswith(".tmp"))
-    return n
+def _count_objects(port):
+    """The node's dfkv_objects gauge (values it holds), read with dfkvctl."""
+    out = subprocess.run(
+        [os.path.join(BUILD, "dfkvctl"), "stat", f"127.0.0.1:{port}"],
+        check=True, capture_output=True, text=True).stdout
+    values = [line.split()[-1] for line in out.splitlines()
+              if re.match(r"dfkv_objects(\{[^}]*\})? ", line)]
+    if len(values) != 1:
+        raise AssertionError(f"expected one dfkv_objects gauge, got {values}")
+    return int(values[0])
 
 
 def _server_used_bytes(port):
@@ -292,7 +298,7 @@ class DingoFSHiCacheTest(unittest.TestCase):
         for d in cls.dirs:
             shutil.rmtree(d, ignore_errors=True)
 
-    def _node(self, tag, engine_args=("--store-engine", "file"), env=None,
+    def _node(self, tag, engine_args=(), env=None,
               metrics_port=None):
         p, d, port = _spawn_node(tag, engine_args, env,
                                  metrics_port=metrics_port)
@@ -722,16 +728,14 @@ class DingoFSHiCacheTest(unittest.TestCase):
         for i in range(3):
             self.assertEqual(pool.page_bytes_at(i), expected[i])
 
-    # Every store a node can run. A PUT of a present key keeps the stored
-    # value on each of them, so a key stored with another length is healed
+    # The store with and without the RAM tier. A PUT of a present key keeps
+    # the stored value on each, so a key stored with another length is healed
     # by REMOVE + PUT.
     ENGINES = {
-        "file": (("--store-engine", "file"), None),
-        "slab": (("--store-engine", "slab"), None),
-        "slab+ram": (("--store-engine", "slab", "--ram-tier", "on",
-                      "--ram-tier-bytes", str(64 << 20)),
-                     {"DFKV_RAM_TIER_LOCK": "off"}),
-        "log": (("--store-engine", "log"), {"DFKV_LSE_EXPERIMENTAL": "1"}),
+        "log": (("--store-engine", "log"), None),
+        "log+ram": (("--store-engine", "log", "--ram-tier", "on",
+                     "--ram-tier-bytes", str(64 << 20)),
+                    {"DFKV_RAM_TIER_LOCK": "off"}),
     }
 
     def test_a_key_stored_with_another_length_is_rewritten_once(self):
@@ -1187,22 +1191,22 @@ class DingoFSHiCacheTest(unittest.TestCase):
                 seen.add(k)
 
     def test_mla_writes_single_object_per_page(self):
-        members, port, ndir = self._node("mla")
+        members, port, _ = self._node("mla")
         pool = FakeMlaPool(2, self.PAGE_BYTES, self.PAGE_SIZE)
         st = self._plugin(self._cfg(members), pool)
         keys = ["q0", "q1"]
         st.batch_set_v1(keys, list(range(2 * self.PAGE_SIZE)))
         # one object per page (MLA), not two (no _k/_v split)
-        self.assertEqual(_count_objects(ndir), 2)
+        self.assertEqual(_count_objects(port), 2)
 
     def test_backup_skip_nonzero_tp_rank_does_not_write(self):
-        members, port, ndir = self._node("skip")
+        members, port, _ = self._node("skip")
         pool = FakeMlaPool(2, self.PAGE_BYTES, self.PAGE_SIZE)
         st = self._plugin(self._cfg(members, tp_rank=3), pool)  # MLA + rank!=0
         keys = ["r0", "r1"]
         self.assertEqual(st.batch_set_v1(keys, list(range(2 * self.PAGE_SIZE))),
                          [True, True])  # reported success...
-        self.assertEqual(_count_objects(ndir), 0)  # ...but nothing written (backup_skip)
+        self.assertEqual(_count_objects(port), 0)  # ...but nothing written (backup_skip)
 
     def test_batch_exists_longest_prefix(self):
         members, _, _ = self._node("exist")
@@ -1370,14 +1374,14 @@ class DingoFSHiCacheTest(unittest.TestCase):
         # (was: TypeError unpacking None); it writes a one-byte "kv" marker per page
         # so batch_exists can find the primary prefix and batch_get_v1 reads
         # those markers before the hybrid controller loads real side pools.
-        members, _, ndir = self._node("anchor")
+        members, port, _ = self._node("anchor")
         st = self._plugin(self._cfg(members, model="glm-5.2"),
                           FakeLogicalAnchorPool(self.PAGE_SIZE))
         keys = ["kv0", "kv1", "kv2"]
         hi = list(range(3 * self.PAGE_SIZE))
         self.assertEqual(st.batch_set_v1(keys, hi), [True, True, True])
         # markers were written (MLA: one object per page) and are discoverable
-        self.assertEqual(_count_objects(ndir), 3)
+        self.assertEqual(_count_objects(port), 3)
         self.assertEqual(st.batch_exists(keys), 3)
         self.assertEqual(st.batch_exists(keys + ["kv3"]), 3)  # absent page stops prefix
         # Anchor load reads markers through native GET.
@@ -1388,13 +1392,13 @@ class DingoFSHiCacheTest(unittest.TestCase):
         # SGLang v0.5.17+ (DeepSeekV4PagedHostPool) declares the logical anchor
         # as a tuple containing None instead of None itself. Same marker
         # semantics as the None contract; must not crash or hard-miss.
-        members, _, ndir = self._node("anchor17")
+        members, port, _ = self._node("anchor17")
         st = self._plugin(self._cfg(members, model="glm-5.2"),
                           FakeTupleNoneAnchorPool(self.PAGE_SIZE))
         keys = ["t0", "t1"]
         hi = list(range(2 * self.PAGE_SIZE))
         self.assertEqual(st.batch_set_v1(keys, hi), [True, True])
-        self.assertEqual(_count_objects(ndir), 2)
+        self.assertEqual(_count_objects(port), 2)
         self.assertEqual(st.batch_exists(keys), 2)
         self.assertEqual(st.batch_get_v1(keys, hi), [True, True])
         self.assertTrue(st._anchor_notice_printed)
@@ -1405,7 +1409,7 @@ class DingoFSHiCacheTest(unittest.TestCase):
         # must register marker-only instead of raising (was: RuntimeError
         # "pool component probe returned no layout" crashing the scheduler).
         from sglang.srt.mem_cache.hicache_storage import PoolTransfer
-        members, _, ndir = self._node("regv2anchor")
+        members, port, _ = self._node("regv2anchor")
         cfg = self._cfg(members, model="glm-5.2")
         st = dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
         st.register_mem_host_pool_v2(FakeLogicalAnchorPool(self.PAGE_SIZE), "kv")
@@ -1420,7 +1424,7 @@ class DingoFSHiCacheTest(unittest.TestCase):
         res = st.batch_set_v2(
             [PoolTransfer(name="kv", host_indices=hi, keys=keys)])
         self.assertEqual(res["kv"], [True, True, True])
-        self.assertEqual(_count_objects(ndir), 3)
+        self.assertEqual(_count_objects(port), 3)
         self.assertEqual(st.batch_exists(keys), 3)
         res = st.batch_get_v2(
             [PoolTransfer(name="kv", host_indices=hi, keys=keys)])
@@ -1648,159 +1652,6 @@ class DingoFSHiCacheTest(unittest.TestCase):
                 self.assertEqual(restored["side"], [True, True, True, False])
                 for i in range(3):
                     self.assertEqual(side2.page_bytes_at(i), expected_side[i])
-
-    def test_sto14_migrates_real_slab_anchor_variants_to_lse(self):
-        """Native writers, ordinary migration, and genuine connector reopen.
-
-        No-layout is a connector contract only. The source values remain opaque
-        to migration: exact tenant/digest tuples and marker/side/reference bytes
-        are copied without marker classification or lineage reconstruction.
-        """
-        from sglang.srt.mem_cache.hicache_storage import PoolTransfer
-
-        repack_bin = os.path.join(BUILD, "dfkv_slab_fixture_repack")
-        migrate_bin = os.path.join(BUILD, "dfkv_slab_migrate")
-
-        def hashes(root):
-            result = {}
-            for base, dirs, files in os.walk(root):
-                dirs.sort()
-                for name in sorted(files):
-                    path = os.path.join(base, name)
-                    with open(path, "rb") as source:
-                        result[os.path.relpath(path, root)] = hashlib.sha256(
-                            source.read()).hexdigest()
-            return result
-
-        for pool_type in (FakeLogicalAnchorPool, FakeTupleNoneAnchorPool):
-            with self.subTest(pool=pool_type.__name__):
-                tag = "sto14_" + pool_type.__name__
-                members, _, original = self._node(
-                    tag, engine_args=("--store-engine", "slab"),
-                    env={"DFKV_SLAB_WRITE": "buffered"})
-                st = self._plugin(self._cfg(members, model="glm-5.2"),
-                                  pool_type(self.PAGE_SIZE))
-                side = FakeMlaPool(4, self.PAGE_BYTES, self.PAGE_SIZE)
-                st.register_mem_host_pool_v2(side, "side")
-
-                def markers(keys):
-                    self.assertEqual(
-                        st.batch_set_v1(keys, list(range(len(keys) * self.PAGE_SIZE))),
-                        [True] * len(keys))
-
-                def side_put(keys, indices, salt):
-                    for index, value in zip(indices, salt):
-                        side.fill_page(index, value)
-                    transfer = PoolTransfer(
-                        name="side",
-                        host_indices=[i for i in range((max(indices) + 1) * self.PAGE_SIZE)],
-                        keys=keys)
-                    self.assertEqual(st.batch_set_v2([transfer])["side"],
-                                     [True] * len(keys))
-
-                full = ["full0", "full1", "full2", "full3"]
-                no_anchor = ["noanchor0", "noanchor1", "noanchor2", "noanchor3"]
-                no_side = ["noside0", "noside1", "noside2", "noside3"]
-                markers(full)
-                side_put(full, list(range(4)), [41, 42, 43, 44])
-                markers(no_anchor[:3])
-                side_put(no_anchor, list(range(4)), [51, 52, 53, 54])
-                markers(no_side)
-                side_put(no_side[:3], list(range(3)), [61, 62, 63])
-                # A genuine ordinary one-byte PUT stays 0x7f and is not promoted
-                # into an anchor by value length, byte value, or key proximity.
-                self.assertTrue(st.set("native_reference_7f", b"\x7f"))
-
-                st.__del__()
-                original_process = self.procs[-1]
-                original_process.terminate()
-                original_process.wait(timeout=10)
-
-                workspace = tempfile.mkdtemp(prefix="dfkv_sto14_migrate_")
-                self.dirs.append(workspace)
-                small = os.path.join(workspace, "small-slab")
-                candidate = os.path.join(workspace, "candidate")
-                report_path = os.path.join(workspace, "migration.json")
-                # Preserve connector output in actual 1 MiB native extents; this
-                # shrinks geometry only and does not construct or interpret keys.
-                repack = subprocess.run(
-                    [repack_bin, original, small], text=True,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
-                self.assertEqual(repack.returncode, 0,
-                                 msg=repack.stdout + repack.stderr)
-                self.assertIn("repacked_values=23", repack.stdout)
-                before = hashes(small)
-                migrated = subprocess.run(
-                    [migrate_bin, small, candidate, report_path], text=True,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
-                self.assertEqual(migrated.returncode, 0,
-                                 msg=migrated.stdout + migrated.stderr)
-                self.assertEqual(hashes(small), before)
-                with open(report_path, encoding="utf-8") as source:
-                    report = json.load(source)
-                self.assertTrue(report["ok"])
-                self.assertTrue(report["published"])
-                self.assertTrue(report["source_unchanged"])
-                self.assertEqual(report["record_count"], 23)
-                self.assertEqual(report["source_slot_charge"], 23 * (1 << 20))
-                self.assertFalse(os.path.exists(candidate + ".sto14-staging"))
-                self.assertIn(hashlib.sha256(b"\x7f").hexdigest(),
-                              [r["value_sha256"] for r in report["records"]])
-                for record in report["records"]:
-                    self.assertEqual(record["header_len"], 88)
-                    self.assertGreater(record["generation"], 0)
-                    self.assertGreaterEqual(record["write_lsn"], record["generation"])
-                    if record["value_len"] == 1:
-                        self.assertEqual(record["flags"] & 1, 1)
-                        self.assertEqual(record["footprint"], 4096)
-                    elif record["value_len"] == 4096:
-                        self.assertEqual(record["footprint"], 8192)
-
-                process = subprocess.Popen(
-                    [SERVER_BIN, "--dir", candidate, "--port", "0",
-                     "--cap", str(report["capacity_bytes"]),
-                     "--store-engine", "log"],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                self.procs.append(process)
-                greeting = process.stdout.readline().strip()
-                self.assertTrue(greeting.startswith("PORT "), msg=greeting)
-                port = int(greeting.split()[1])
-                migrated_members = f"{tag}=127.0.0.1:{port}"
-                st2 = self._plugin(self._cfg(migrated_members, model="glm-5.2"),
-                                   pool_type(self.PAGE_SIZE))
-                side2 = FakeMlaPool(4, self.PAGE_BYTES, self.PAGE_SIZE)
-                st2.register_mem_host_pool_v2(side2, "side")
-
-                def usable(keys):
-                    transfer = PoolTransfer(
-                        name="side", host_indices=list(range(4 * self.PAGE_SIZE)),
-                        keys=keys)
-                    return st2.batch_exists_v2(keys, [transfer]).kv_hit_pages
-
-                self.assertEqual(st2.batch_exists(full), 4)
-                self.assertEqual(usable(full), 4)
-                # The orphan fourth side payload cannot create a fourth anchor.
-                self.assertEqual(st2.batch_exists(no_anchor), 3)
-                self.assertEqual(usable(no_anchor), 3)
-                # Complete primary markers remain primary=4 while the absent
-                # fourth side payload narrows the usable prefix to 3.
-                self.assertEqual(st2.batch_exists(no_side), 4)
-                self.assertEqual(usable(no_side), 3)
-
-                transfer = PoolTransfer(
-                    name="side", host_indices=list(range(4 * self.PAGE_SIZE)),
-                    keys=full)
-                readback = st2.batch_get_v2([transfer])
-                self.assertEqual(readback["side"], [True] * 4)
-                for index, value in enumerate([41, 42, 43, 44]):
-                    self.assertEqual(side2.page_bytes_at(index),
-                                     bytes([value]) * self.PAGE_BYTES)
-                reference = FlatBuf(1)
-                self.assertIs(st2.get("native_reference_7f", reference), reference)
-                self.assertEqual(reference.arr.tobytes(), b"\x7f")
-                st2.__del__()
-                process.terminate()
-                process.wait(timeout=10)
 
     def test_v2_exists_trailing_pool_sliding_window(self):
         # TRAILING_PAGES (SWA / Mamba state): only the last N pages of a prefix

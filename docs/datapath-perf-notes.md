@@ -91,8 +91,8 @@ Empirical (multi-rail IB testbed, a few nodes, 1 MiB PUT, single writer thread, 
 The depth-flat and multi-connection results above were collected before the
 one-sided cutover. Under the v2 shared-segment PUT the server no longer receives
 the payload inline in its serve loop (it lands directly in the leased slot via
-`WRITE_WITH_IMM`), and the slab store commits through the async/io_uring write
-path — the mechanism premise behind those numbers has changed. They remain
+`WRITE_WITH_IMM`), and the then-current slab store (removed in 2.50) committed
+through its async/io_uring write path — the mechanism premise behind those numbers has changed. They remain
 useful topology guidance, but absolute throughput and latency claims for
 current v2 require a new hardware run.
 
@@ -144,8 +144,8 @@ The following dimensions remain outside this warm-RAM comparison:
   paths, scalar vs depth-windowed string batches. Compare against a retained
   fixed-arena baseline; record registration/release cost without implying
   removed responder-WRITE or fixed-pull paths remain configurable.
-- **Commit granularity**: per-slot store batches vs depth on the slab
-  io_uring write path (`dfkv_slab_uring_write_batches_total`).
+- **Commit granularity**: store batches vs depth on the log store's write
+  path.
 - **Depth curve under v2**: re-prove or refute depth-flatness on the one-sided
   plane (`qd = min(client, server)`; audit the runtime value via `dfkvctl ring`
   INFO `qd=`).

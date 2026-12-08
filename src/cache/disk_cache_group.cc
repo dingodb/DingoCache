@@ -22,7 +22,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "cache/disk_slab_store.h"
 #include "cache/log_store.h"
 #include "cache/store_dir_class.h"
 #include "common/config_dump.h"
@@ -183,15 +182,19 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
     const char* value = std::getenv("DFKV_STORE_ENGINE");
     engine = (value && *value) ? value : "auto";
   }
-  if (engine != "file" && engine != "slab" && engine != "auto" &&
-      engine != "log") {
-    fail("DFKV_STORE_ENGINE must be 'file', 'slab', 'auto' or 'log'");
+  if (engine == "slab" || engine == "file") {
+    fail("DFKV_STORE_ENGINE=" + engine + ": the slab and file engines were "
+         "removed in 2.50; only the log-structured engine ('log' or 'auto') "
+         "remains");
     return;
   }
-  // The engine of each disk, decided per directory before any engine opens
-  // it (docs/design/log-structured-engine.md §10.1). A custom factory
-  // deliberately owns construction and classification, as it did before.
-  std::vector<std::string> disk_engine(opt.cache_dirs.size(), engine);
+  if (engine != "auto" && engine != "log") {
+    fail("DFKV_STORE_ENGINE must be 'auto' or 'log'");
+    return;
+  }
+  // What each directory holds, checked before the engine opens it
+  // (docs/design/log-structured-engine.md §10.1). A custom factory
+  // deliberately owns construction and classification.
   if (!opt.engine_factory) {
     for (size_t i = 0; i < opt.cache_dirs.size(); ++i) {
       const std::string& dir = opt.cache_dirs[i];
@@ -208,44 +211,24 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
       const std::string why =
           dir + " holds " + StoreDirClassName(found.cls) + " data (" +
           names + ")";
-      const auto explicit_mismatch = [&] {
-        fail("DFKV_STORE_ENGINE=" + engine + ", but " + why +
-             "; empty the directory or use another one");
-      };
       switch (found.cls) {
         case StoreDirClass::kEmpty:
-          // Stage 10: auto selects log for a new/empty directory. Explicit
-          // file/slab/log retain their meaning.
-          if (engine == "auto") disk_engine[i] = "log";
+        case StoreDirClass::kLog:
           break;
         case StoreDirClass::kSlab:
-          if (engine == "log" || engine == "file") {
-            explicit_mismatch();
-            return;
-          }
-          disk_engine[i] = "slab";
-          break;
-        case StoreDirClass::kLog:
-          if (engine == "slab" || engine == "file") {
-            explicit_mismatch();
-            return;
-          }
-          disk_engine[i] = "log";
-          break;
         case StoreDirClass::kFile:
-          if (engine == "log" || engine == "slab") {
-            explicit_mismatch();
-            return;
-          }
-          disk_engine[i] = "file";
-          break;
+          fail(why + ", but the " + StoreDirClassName(found.cls) +
+               " engine was removed in 2.50 and only the log-structured "
+               "engine remains; empty the directory to start it afresh with "
+               "the log engine, nothing was changed");
+          return;
         case StoreDirClass::kConflict:
         case StoreDirClass::kForeign:
-          fail("DFKV_STORE_ENGINE=" + engine + " cannot open " + why +
-               "; inspect the files, nothing was changed");
+          fail("cannot open " + why + "; inspect the files, nothing was "
+               "changed");
           return;
       }
-      if (disk_engine[i] == "log" && found.lost_found_in_use) {
+      if (found.lost_found_in_use) {
         fail("cannot open " + dir + " with the log-structured engine: its "
              "lost+found holds files (or cannot be listed); inspect them, "
              "nothing was changed");
@@ -253,13 +236,7 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
       }
     }
   }
-  engine_ = disk_engine.empty() ? engine : disk_engine.front();
-  for (const auto& name : disk_engine)
-    if (name != engine_) engine_ = "mixed";
-  has_slab_ = std::find(disk_engine.begin(), disk_engine.end(), "slab") !=
-              disk_engine.end();
-  // Whether slab settings are read and checked: some disk may be slab.
-  const bool use_slab = has_slab_;
+  engine_ = "log";
 
   int disk_weight = 1;
   if (!ResolveDiskHashWeight(&disk_weight)) {
@@ -294,123 +271,16 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
   config_dump::RecordResolved("DFKV_DEGRADED_MIN_DISKS",
                               std::to_string(min_healthy_disks_));
 
-  bool slab_direct = true;
+  // DFKV_SLAB_WRITE keeps the name it had when the slab engine read it too.
+  bool direct_writes = true;
   if (const char* mode = std::getenv("DFKV_SLAB_WRITE")) {
     if (std::strcmp(mode, "direct") == 0) {
-      slab_direct = true;
+      direct_writes = true;
     } else if (std::strcmp(mode, "buffered") == 0) {
-      slab_direct = false;
-    } else if (use_slab ||
-               std::find(disk_engine.begin(), disk_engine.end(), "log") !=
-                   disk_engine.end()) {
-      // The log engine takes the same setting.
+      direct_writes = false;
+    } else {
       fail("DFKV_SLAB_WRITE must be 'direct' or 'buffered'");
       return;
-    }
-  }
-  // After an unclean exit: always reset the slab table (off, the default), or
-  // keep it when the previous process provably died under the same boot and
-  // mount (auto; boot also accepts runs without a unique mount id). See
-  // DiskSlabStore::Options::WarmRestart.
-  using SlabWarmRestart = DiskSlabStore::Options::WarmRestart;
-  SlabWarmRestart slab_warm = SlabWarmRestart::kOff;
-  if (const char* mode = std::getenv("DFKV_SLAB_WARM_RESTART");
-      mode != nullptr && *mode != '\0') {
-    if (std::strcmp(mode, "auto") == 0) {
-      slab_warm = SlabWarmRestart::kAuto;
-    } else if (std::strcmp(mode, "boot") == 0) {
-      slab_warm = SlabWarmRestart::kBootOnly;
-    } else if (std::strcmp(mode, "off") == 0) {
-      slab_warm = SlabWarmRestart::kOff;
-    } else if (use_slab) {
-      fail("DFKV_SLAB_WARM_RESTART must be 'auto', 'boot' or 'off'");
-      return;
-    }
-  }
-  // STO-15: a PUT records its value's CRC32C and a whole-value read checks
-  // it. 0 writes records without it and checks none (one CRC pass per PUT
-  // and per GET saved); records written meanwhile stay unchecked for good.
-  bool slab_payload_crc = true;
-  if (const char* mode = std::getenv("DFKV_SLAB_PAYLOAD_CRC");
-      mode != nullptr && *mode != '\0') {
-    if (std::strcmp(mode, "1") == 0) {
-      slab_payload_crc = true;
-    } else if (std::strcmp(mode, "0") == 0) {
-      slab_payload_crc = false;
-    } else if (use_slab) {
-      fail("DFKV_SLAB_PAYLOAD_CRC must be 0 or 1");
-      return;
-    }
-  }
-  if (use_slab)
-    config_dump::RecordResolved("DFKV_SLAB_PAYLOAD_CRC",
-                                slab_payload_crc ? "1" : "0");
-  if (use_slab)
-    config_dump::RecordResolved(
-        "DFKV_SLAB_WARM_RESTART",
-        slab_warm == SlabWarmRestart::kAuto
-            ? "auto"
-            : slab_warm == SlabWarmRestart::kBootOnly ? "boot" : "off");
-  uint64_t slab_gran = 0;
-  if (const char* value = std::getenv("DFKV_SLAB_GRANULARITY")) {
-    if (!ParseUnsigned(value, std::numeric_limits<uint32_t>::max(),
-                       &slab_gran) ||
-        slab_gran == 0) {
-      if (use_slab) {
-        fail("DFKV_SLAB_GRANULARITY must be a positive uint32");
-        return;
-      }
-      slab_gran = 0;
-    }
-  }
-  uint64_t parsed = 0;
-  // The periodic fdatasync of slots.tbl contributes to recovery only under
-  // `boot`: there, for a run without a unique mount id, it bounds what a
-  // filesystem that died and was mounted again without a reboot can have
-  // lost from the table (and a sync in progress takes the trust token back),
-  // so it runs every 100 ms. `off` resets the table after every unclean exit,
-  // and `auto` keeps it only when the kernel, the mount and with them the
-  // page cache survived, which holds every record write whether synced or
-  // not. Under `auto` a slow sync (5 s) remains to find a background
-  // writeback error of the table during the run, rather than only at the
-  // next sync of a stop or a restart. Clean stops and extent rebinds sync
-  // the table themselves. DFKV_SLAB_TABLE_SYNC_MS still sets it explicitly.
-  uint32_t sync_ms = slab_warm == SlabWarmRestart::kBootOnly ? 100
-                     : slab_warm == SlabWarmRestart::kAuto  ? 5000
-                                                            : 0;
-  if (const char* value = std::getenv("DFKV_SLAB_TABLE_SYNC_MS")) {
-    if (!ParseUnsigned(value, std::numeric_limits<uint32_t>::max(), &parsed)) {
-      if (use_slab) {
-        fail("DFKV_SLAB_TABLE_SYNC_MS must be a uint32");
-        return;
-      }
-    } else {
-      sync_ms = static_cast<uint32_t>(parsed);
-    }
-  }
-  // STO-35: move extents between size classes by their tail ages.
-  bool slab_balance = false;
-  if (const char* mode = std::getenv("DFKV_SLAB_BALANCE");
-      mode != nullptr && *mode != '\0') {
-    if (std::strcmp(mode, "1") == 0) {
-      slab_balance = true;
-    } else if (std::strcmp(mode, "0") != 0 && use_slab) {
-      fail("DFKV_SLAB_BALANCE must be 0 or 1");
-      return;
-    }
-  }
-  if (use_slab)
-    config_dump::RecordResolved("DFKV_SLAB_BALANCE", slab_balance ? "1" : "0");
-  slab_balance_ = slab_balance && use_slab;
-  uint32_t reclaim_ms = 50;
-  if (const char* value = std::getenv("DFKV_SLAB_RECLAIM_MS")) {
-    if (!ParseUnsigned(value, std::numeric_limits<uint32_t>::max(), &parsed)) {
-      if (use_slab) {
-        fail("DFKV_SLAB_RECLAIM_MS must be a uint32");
-        return;
-      }
-    } else {
-      reclaim_ms = static_cast<uint32_t>(parsed);
     }
   }
 
@@ -418,27 +288,18 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
   config_dump::RecordResolved("DFKV_DISK_HASH_WEIGHT",
                               std::to_string(disk_weight));
   config_dump::RecordResolved("DFKV_SLAB_WRITE",
-                              slab_direct ? "direct" : "buffered");
-  config_dump::RecordResolved(
-      "DFKV_SLAB_GRANULARITY",
-      slab_gran ? std::to_string(slab_gran) : std::string("1048576"));
-  config_dump::RecordResolved("DFKV_SLAB_TABLE_SYNC_MS",
-                              std::to_string(sync_ms));
-  config_dump::RecordResolved("DFKV_SLAB_RECLAIM_MS",
-                              std::to_string(reclaim_ms));
+                              direct_writes ? "direct" : "buffered");
 
   const size_t n = opt.cache_dirs.size();
   const uint64_t base_capacity = opt.capacity_bytes / n;
   const uint64_t capacity_remainder = opt.capacity_bytes % n;
-  write_mode_ = use_slab ? "direct" : "";
-  // Every disk is opened on its own thread. A slab store reads its whole table
-  // back before it can serve (seconds per disk with millions of objects), and
-  // the stores share nothing but the synchronized process-wide registries
-  // (resolved configuration, crash slots, the logger); one after the other,
-  // startup grew with the number of disks.
+  write_mode_ = direct_writes ? "direct" : "buffered";
+  // Every disk is opened on its own thread. A log store replays its journal
+  // before it can serve, and the stores share nothing but the synchronized
+  // process-wide registries (resolved configuration, crash slots, the
+  // logger); one after the other, startup grew with the number of disks.
   struct Opened {
     std::unique_ptr<StoreEngine> store;
-    DiskSlabStore* slab = nullptr;
     std::string error;  // what the engine threw while opening, if anything
     bool threw = false;
     double seconds = 0;
@@ -452,40 +313,21 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
     try {
       if (opt.engine_factory) {
         opened[i].store = opt.engine_factory(dir, disk_capacity);
-      } else if (disk_engine[i] == "log") {
-        // Writes are direct or buffered as DFKV_SLAB_WRITE says, as for slab.
+      } else {
         LogStore::Options lo;
         lo.dir = dir;
         lo.capacity_bytes = disk_capacity;
-        lo.direct_writes = slab_direct;
+        lo.direct_writes = direct_writes;
+        // Activated by Activate(), with the other disks, not by its own open.
         lo.defer_activation = true;
         lo.eviction_ghost_capacity = opt.eviction_ghost_capacity_per_disk;
         LogStore::ApplyEnvironment(&lo);
         opened[i].store = std::make_unique<LogStore>(lo);
-      } else if (disk_engine[i] == "slab") {
-        DiskSlabStore::Options so;
-        so.dir = dir;
-        so.capacity_bytes = disk_capacity;
-        so.direct_writes = slab_direct;
-        if (slab_gran) so.slot_granularity = slab_gran;
-        so.table_sync_ms = sync_ms;
-        so.reclaim_interval_ms = reclaim_ms;
-        so.balance = slab_balance;
-        so.warm_restart = slab_warm;
-        so.payload_crc = slab_payload_crc;
-        // Activated by Activate(), with the other disks, not by its own open.
-        so.defer_activation = true;
-        auto slab = std::make_unique<DiskSlabStore>(so);
-        opened[i].slab = slab.get();
-        opened[i].store = std::move(slab);
-      } else {
-        opened[i].store =
-            std::make_unique<KVStore>(KVStore::Options{dir, disk_capacity});
       }
-      // Slab and log now hold their directory locks; file has rechecked its
-      // complete root layout. Recheck mixed ownership so a directory changed
-      // after the advisory classification cannot be accepted as both slab and
-      // log. Other format mismatches are rejected by the selected engine.
+      // The log store now holds its directory lock. Recheck mixed ownership
+      // so a directory changed after the advisory classification cannot be
+      // accepted while it also holds slab data. Other format mismatches are
+      // rejected by the log engine itself.
       if (!opt.engine_factory && opened[i].store &&
           opened[i].store->Healthy()) {
         StoreDirClassification current;
@@ -511,6 +353,14 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
     }
     opened[i].seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - started).count();
+    if (!opened[i].threw && opened[i].store && opened[i].store->Healthy()) {
+      char text[64];
+      std::snprintf(text, sizeof(text), ": opened in %.2f s, ",
+                    opened[i].seconds);
+      DFKV_LOG_INFO(std::string(opened[i].store->EngineName()) + " " + dir +
+                    text + std::to_string(opened[i].store->Count()) +
+                    " objects");
+    }
   };
   const auto open_started = std::chrono::steady_clock::now();
   {
@@ -552,11 +402,6 @@ DiskCacheGroup::DiskCacheGroup(Options opt) {
       return;
     }
     std::unique_ptr<StoreEngine> store = std::move(opened[i].store);
-    slab_of_disk_.push_back(opened[i].slab);
-    if (opened[i].slab) {
-      slabs_.push_back(opened[i].slab);
-      if (!opened[i].slab->DirectWritesActive()) write_mode_ = "buffered";
-    }
     if (!store) {
       fail(dir + ": engine factory returned null");
       return;
@@ -994,8 +839,6 @@ bool DiskCacheGroup::PrepareRingHistory() {
 
   uint64_t newest = 0;
   std::vector<bool> ring_reset(n, false);
-  std::vector<bool> slab_moved(n, false);
-  bool any_slab_moved = false;
   if (any_record && !have_node) {
     // A tie, or "none" outnumbering every id, proves no disk's absence history.
     for (size_t i = 0; i < n; ++i)
@@ -1045,27 +888,6 @@ bool DiskCacheGroup::PrepareRingHistory() {
           }
         }
       }
-      if (records[i].valid && records[i].node_id == node_id_ &&
-          std::strcmp(disks_[i]->EngineName(), "slab") == 0 &&
-          records[i].slab_epoch != disks_[i]->OpenRunEpoch()) {
-        slab_moved[i] = true;
-        any_slab_moved = true;
-      }
-    }
-    if (any_slab_moved) {
-      // There is no cross-disk activation transaction. A newer record on one
-      // disk cannot distinguish an isolated kill between two record writes
-      // from a subsequent older-release run on another subset. Epoch distance
-      // cannot prove otherwise either: mixed old/new histories may have
-      // arbitrary legitimate activation counts. Every slab with data may
-      // therefore have missed a serving activation. Reset those ambiguous
-      // slabs, including disks whose own epoch moved; never trade an unproven
-      // no-reset optimization for return-to-origin resurrection.
-      for (size_t i = 0; i < n; ++i) {
-        if (opened_counts_[i] != 0 &&
-            std::strcmp(disks_[i]->EngineName(), "slab") == 0)
-          ring_reset[i] = true;
-      }
     }
 
     // An incomplete pass under another placement cannot be repaired merely by
@@ -1084,8 +906,8 @@ bool DiskCacheGroup::PrepareRingHistory() {
     }
   }
 
-  ring_pass_required_ = records_found_ || any_slab_moved;
-  ring_history_changed_ = any_slab_moved;
+  ring_pass_required_ = records_found_;
+  ring_history_changed_ = false;
   for (size_t i = 0; i < n; ++i) {
     const auto& record = records[i];
     const bool changed = !record.valid || record.weight !=
@@ -1142,8 +964,6 @@ bool DiskCacheGroup::PublishRingHistory() {
     record.weight = static_cast<uint32_t>(disk_weight_);
     record.pass_incomplete = open_drop_incomplete_;
     record.members = canonical_ids_;
-    if (std::strcmp(disks_[i]->EngineName(), "slab") == 0)
-      record.slab_epoch = disks_[i]->CurrentRunEpoch();
     std::string error;
     const bool written = ring_record_write_for_test_
                              ? ring_record_write_for_test_(i, record)
@@ -1412,8 +1232,8 @@ uint32_t DiskCacheGroup::RetainMaxTtl() const {
   return disks_.empty() ? 0 : ttl;
 }
 
-SlabAllocator::RetentionStats DiskCacheGroup::RetentionStats() const {
-  SlabAllocator::RetentionStats sum;
+RetentionStats DiskCacheGroup::RetentionStats() const {
+  dfkv::RetentionStats sum;
   bool first = true;
   // With disks that keep retention on the node, theirs: an engine without
   // it (file) would report it disabled with no TTL.
@@ -1673,107 +1493,6 @@ std::vector<Status> DiskCacheGroup::CacheDirectBatch(
               });
   return out;
 }
-
-DiskSlabStore::Stats DiskCacheGroup::SlabStats() const {
-  DiskSlabStore::Stats sum;
-  for (const auto* d : slabs_) {
-    const auto st = d->GetStats();
-    sum.dio_write_fallbacks += st.dio_write_fallbacks;
-    sum.put_no_slot += st.put_no_slot;
-    sum.put_busy += st.put_busy;
-    sum.dio_read_fallbacks += st.dio_read_fallbacks;
-    sum.table_syncs += st.table_syncs;
-    sum.bind_wipes += st.bind_wipes;
-    sum.payload_crc_failures += st.payload_crc_failures;
-    sum.steals += st.steals;
-    sum.cold_steals += st.cold_steals;
-    sum.watermark_evictions += st.watermark_evictions;
-    sum.watermark_extent_clears += st.watermark_extent_clears;
-    sum.watermark_slot_removals += st.watermark_slot_removals;
-    sum.watermark_slot_record_clears += st.watermark_slot_record_clears;
-    sum.watermark_record_clear_bytes += st.watermark_record_clear_bytes;
-    sum.watermark_freed_slot_bytes += st.watermark_freed_slot_bytes;
-    sum.watermark_scan_visits += st.watermark_scan_visits;
-    sum.watermark_max_victims_per_tick =
-        std::max(sum.watermark_max_victims_per_tick,
-                 st.watermark_max_victims_per_tick);
-    sum.watermark_max_visits_per_tick =
-        std::max(sum.watermark_max_visits_per_tick,
-                 st.watermark_max_visits_per_tick);
-    sum.watermark_ticks += st.watermark_ticks;
-    sum.watermark_active =
-        std::max(sum.watermark_active, st.watermark_active);
-    sum.watermark_last_tick_us =
-        std::max(sum.watermark_last_tick_us, st.watermark_last_tick_us);
-    sum.watermark_max_tick_us =
-        std::max(sum.watermark_max_tick_us, st.watermark_max_tick_us);
-    sum.balance_moves += st.balance_moves;
-    sum.balance_max_hold_us =
-        std::max(sum.balance_max_hold_us, st.balance_max_hold_us);
-    sum.extent_returns += st.extent_returns;
-    sum.deferred_removes += st.deferred_removes;
-    sum.inflight += st.inflight;
-    sum.prep_holds += st.prep_holds;
-    sum.reclaimed_slots += st.reclaimed_slots;
-    // Keep every backend counter in this aggregation. Omitting
-    // rebalanced_extents once made dfkv_slab_rebalanced_total read zero
-    // fleet-wide despite observed extent movement.
-    sum.rebalanced_extents += st.rebalanced_extents;
-    sum.batched_writes += st.batched_writes;
-    sum.uring_write_batches += st.uring_write_batches;
-    sum.metadata_io_errors += st.metadata_io_errors;
-    sum.unclean_resets += st.unclean_resets;
-    sum.warm_restarts += st.warm_restarts;
-    sum.trust_tokens_held += st.trust_tokens_held;
-    sum.eviction_record_clears += st.eviction_record_clears;
-    sum.record_writes += st.record_writes;
-    sum.table_rebuilt += st.table_rebuilt;
-    sum.rebuild_corrupt_records += st.rebuild_corrupt_records;
-    sum.rebuild_rejected_records += st.rebuild_rejected_records;
-    sum.rebuild_scanned_bytes += st.rebuild_scanned_bytes;
-    sum.rebuild_scan_chunks += st.rebuild_scan_chunks;
-    sum.rebuild_sparse_ranges += st.rebuild_sparse_ranges;
-    sum.rebuild_sequential_fallbacks += st.rebuild_sequential_fallbacks;
-    sum.rebuild_mmap_scans += st.rebuild_mmap_scans;
-    sum.capacity_bytes += st.capacity_bytes;
-    sum.allocated_bytes += st.allocated_bytes;
-    sum.payload_bytes += st.payload_bytes;
-    sum.allocator_objects += st.allocator_objects;
-    sum.committed_objects += st.committed_objects;
-    sum.class_count += st.class_count;
-    sum.bound_extents += st.bound_extents;
-    sum.pool_extents += st.pool_extents;
-    sum.failed_disks += st.failed_disks;
-    sum.failed = sum.failed || st.failed;
-  }
-  return sum;
-}
-
-std::vector<SlabAllocator::ClassStat> DiskCacheGroup::SlabClasses() const {
-  std::map<uint32_t, SlabAllocator::ClassStat> by_size;
-  for (const auto* disk : slabs_) {
-    for (const auto& cls : disk->ClassStats()) {
-      auto& sum = by_size[cls.slot_size];
-      sum.slot_size = cls.slot_size;
-      sum.free_slots += cls.free_slots;
-      sum.resident += cls.resident;
-      sum.puts += cls.puts;
-      sum.extents += cls.extents;
-      sum.slots_per_extent =
-          std::max(sum.slots_per_extent, cls.slots_per_extent);
-      sum.useful_bytes += cls.useful_bytes;
-      sum.allocated_bytes += cls.allocated_bytes;
-      sum.read_touches += cls.read_touches;
-      sum.read_heat += cls.read_heat;
-      sum.tail_age = std::max(sum.tail_age, cls.tail_age);  // the oldest disk
-    }
-  }
-  std::vector<SlabAllocator::ClassStat> out;
-  out.reserve(by_size.size());
-  for (auto& entry : by_size) out.push_back(entry.second);
-  return out;
-}
-
 
 bool DiskCacheGroup::IsCached(const BlockKey& key) const {
   StoreEngine* d = Route(key);

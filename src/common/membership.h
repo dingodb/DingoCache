@@ -20,7 +20,7 @@ namespace dfkv {
 // must never rebuild client rings.
 struct MemberStats {
   uint64_t capacity_bytes = 0;        // configured cap (static; binary twin of info cap=)
-  uint64_t used_bytes = 0;            // engine-reported (slab: slot bytes; file: payload bytes)
+  uint64_t used_bytes = 0;            // engine-reported
   uint64_t objects = 0;
   uint64_t hits_total = 0;
   uint64_t misses_total = 0;
