@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## 2.51.0 — 2026-12-09
+
+- Server (fix): a batched disk write (every RAM-tier flush) routed each item
+  twice, once for admission and once to group the items by disk, and used the
+  second answer as an index. A disk failing between the two left an item with
+  no disk and indexed past the end. Each item is now routed once.
+- Server (CPU): routing a key to its disk formats the key's name on the stack
+  and looks the disk up by ring position, instead of three string
+  allocations, a copy of the disk id and a hash-map lookup per operation; a
+  key's disk is unchanged. Without per-tenant quotas
+  (`DFKV_TENANT_QUOTAS_FILE`) the quota check of every PUT no longer takes
+  the quotas' shared lock.
+- Server (LSE): sealing a segment sorts its summary after releasing the
+  store's mutex, and the journal's compaction check counts the live kills
+  before it gathers the retained entries, which walks the whole index under
+  that mutex; it only walks when the kills alone do not already rule
+  compaction out.
+- RDMA: `DFKV_TRN14_QP_DIAG` is read once per process instead of on every
+  timed-out completion wait.
+- RAM tier: moving a read hit kept its `allocated_bytes` behind (latent: no
+  caller moved one before reading it).
+- `dfkv_server --help` lists `--max-msg`; `--cap` no longer says "LRU".
+  DEPLOY.md documents `DFKV_LSE_SYNC_MS`, `DFKV_LSE_OPEN_SEGMENTS`,
+  `DFKV_LSE_PIN_WAIT_MS`, `DFKV_LSE_RELOCATE_PCT`, `DFKV_RETAIN_ENABLE`,
+  `DFKV_RETAIN_MAX_TTL_S`, `DFKV_RETAIN_MAX_PCT`,
+  `DFKV_RETAIN_PERSIST_MIN_DELTA_S` and `DFKV_RAM_WRITE_MODE` in its server
+  reference table.
+
 ## 2.50.0 — 2026-12-08
 
 - Server (breaking): the slab and file disk engines are removed; the
