@@ -1,12 +1,12 @@
 // TDD R7 — DiskCacheGroup: one cache node spanning multiple NVMe SSDs, mirroring
 // dingo-cache's intra-node Ketama across --cache_dir=d1,d2,d3 (each disk an
-// independent KVStore with its own LRU; total capacity split across disks).
+// independent log store; total capacity split across disks).
 #include "cache/disk_cache_group.h"
-#include "cache/disk_slab_store.h"
 #include "cache/log_store.h"
 #include "cache/lse_format.h"
 #include "cache/lse_io.h"
 #include "cache/store_dir_class.h"
+#include "../support/failing_lse_io.h"
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -238,32 +238,24 @@ class DiskGroupTest : public ::testing::Test {
     }
     return v;
   }
-  size_t CountIn(const std::string& dir) {
-    size_t c = 0;
-    auto blocks = fs::path(dir) / "blocks";
-    if (!fs::exists(blocks)) return 0;
-    for (auto it = fs::recursive_directory_iterator(blocks);
-         it != fs::recursive_directory_iterator(); ++it)
-      if (it->is_regular_file()) ++c;
-    return c;
-  }
   fs::path base_;
 };
 
 TEST_F(DiskGroupTest, SpreadsBlocksAcrossAllDisks) {
   auto dirs = Dirs(3);
-  DiskCacheGroup g({dirs, 1ull << 30, "file"});
+  DiskCacheGroup g({dirs, 1ull << 30, "log"});
   EXPECT_EQ(g.DiskCount(), 3u);
   std::string v(500, 'x');
   for (int i = 0; i < 300; ++i)
     ASSERT_EQ(g.Cache(BlockKey{(uint64_t)i, 0}, v.data(), v.size()), Status::kOk);
-  for (auto& d : dirs) EXPECT_GT(CountIn(d), 0u) << d;  // every disk used
+  for (size_t i = 0; i < g.DiskCount(); ++i)
+    EXPECT_GT(g.DiskObjects(i), 0u) << dirs[i];  // every disk used
   EXPECT_EQ(g.Count(), 300u);
 }
 
 TEST_F(DiskGroupTest, PutGetRoundTripAcrossDisks) {
   auto dirs = Dirs(3);
-  DiskCacheGroup g({dirs, 1ull << 30, "file"});
+  DiskCacheGroup g({dirs, 1ull << 30, "log"});
   for (int i = 0; i < 100; ++i) {
     std::string v = "val_" + std::to_string(i);
     ASSERT_EQ(g.Cache(BlockKey{(uint64_t)i, 0}, v.data(), v.size()), Status::kOk);
@@ -277,18 +269,18 @@ TEST_F(DiskGroupTest, PutGetRoundTripAcrossDisks) {
 
 TEST_F(DiskGroupTest, DeterministicRoutingSameKeySameDisk) {
   auto dirs = Dirs(3);
-  DiskCacheGroup g({dirs, 1ull << 30, "file"});
+  DiskCacheGroup g({dirs, 1ull << 30, "log"});
   std::string v(10, 'a');
   ASSERT_EQ(g.Cache(BlockKey{77, 0}, v.data(), v.size()), Status::kOk);
   ASSERT_EQ(g.Cache(BlockKey{77, 0}, v.data(), v.size()), Status::kOk);  // idempotent, same disk
   size_t total = 0;
-  for (auto& d : dirs) total += CountIn(d);
+  for (size_t i = 0; i < g.DiskCount(); ++i) total += g.DiskObjects(i);
   EXPECT_EQ(total, 1u);  // exactly one disk holds it, not duplicated
 }
 
 TEST_F(DiskGroupTest, MissReturnsNotFound) {
   auto dirs = Dirs(2);
-  DiskCacheGroup g({dirs, 1ull << 30, "file"});
+  DiskCacheGroup g({dirs, 1ull << 30, "log"});
   std::string out;
   EXPECT_EQ(g.Range(BlockKey{404, 0}, 0, 8, &out), Status::kNotFound);
   EXPECT_FALSE(g.IsCached(BlockKey{404, 0}));
@@ -296,24 +288,29 @@ TEST_F(DiskGroupTest, MissReturnsNotFound) {
 
 TEST_F(DiskGroupTest, PerDiskCapacityKeepsTotalBounded) {
   auto dirs = Dirs(3);
-  // total cap split evenly -> ~ (cap/3) per disk; write far more than capacity
-  const uint64_t cap = 3 * 20 * 1000;  // ~20 objs/disk of 1000B
-  DiskCacheGroup g({dirs, cap, "file"});
-  std::string v(1000, 'y');
-  for (int i = 0; i < 500; ++i)
-    ASSERT_EQ(g.Cache(BlockKey{(uint64_t)i, 0}, v.data(), v.size()), Status::kOk);
-  EXPECT_LE(g.UsedBytes(), cap);  // LRU per disk keeps total under the cap
+  // total cap split evenly -> the log engine's minimum (8 segments of 4 MiB)
+  // per disk; write far more than capacity
+  const uint64_t cap = 3 * (32ull << 20);
+  DiskCacheGroup g({dirs, cap, "log"});
+  ASSERT_TRUE(g.Healthy()) << g.StartupError();
+  std::string v(512 << 10, 'y');
+  size_t stored = 0;
+  for (int i = 0; i < 600; ++i)
+    if (g.Cache(BlockKey{(uint64_t)i, 0}, v.data(), v.size()) == Status::kOk)
+      ++stored;
+  EXPECT_GT(stored, 300u);
+  EXPECT_LE(g.UsedBytes(), cap);  // eviction per disk keeps total under the cap
   EXPECT_GT(g.Count(), 0u);
 }
 
 TEST_F(DiskGroupTest, ReloadFromDisksRebuilds) {
   auto dirs = Dirs(3);
   {
-    DiskCacheGroup g({dirs, 1ull << 30, "file"});
+    DiskCacheGroup g({dirs, 1ull << 30, "log"});
     std::string v = "persisted";
     ASSERT_EQ(g.Cache(BlockKey{55, 0}, v.data(), v.size()), Status::kOk);
   }
-  DiskCacheGroup g2({dirs, 1ull << 30, "file"});  // same disks, fresh instance
+  DiskCacheGroup g2({dirs, 1ull << 30, "log"});  // same disks, fresh instance
   EXPECT_TRUE(g2.IsCached(BlockKey{55, 0}));
   std::string out;
   ASSERT_EQ(g2.Range(BlockKey{55, 0}, 0, 9, &out), Status::kOk);
@@ -352,17 +349,17 @@ TEST_F(DiskGroupTest, DirectoryAliasesDoNotResurrectARemovedValue) {
 
   const std::string value = "removed-through-alias";
   {
-    DiskCacheGroup group({dirs, 32ull << 20, "file"});
+    DiskCacheGroup group({dirs, 64ull << 20, "log"});
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
     ASSERT_EQ(group.Cache(key, value.data(), value.size()), Status::kOk);
   }
   {
-    DiskCacheGroup group({aliases, 32ull << 20, "file"});
+    DiskCacheGroup group({aliases, 64ull << 20, "log"});
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
     EXPECT_EQ(group.Remove(key), Status::kOk);
   }
   {
-    DiskCacheGroup group({dirs, 32ull << 20, "file"});
+    DiskCacheGroup group({dirs, 64ull << 20, "log"});
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
     std::string out;
     EXPECT_EQ(group.Range(key, 0, value.size(), &out), Status::kNotFound)
@@ -372,7 +369,7 @@ TEST_F(DiskGroupTest, DirectoryAliasesDoNotResurrectARemovedValue) {
 
 TEST_F(DiskGroupTest, ZeroLengthWritesNeverAllocateObjects) {
   auto dirs = Dirs(1);
-  DiskCacheGroup group({dirs, 1ull << 30, "file"});
+  DiskCacheGroup group({dirs, 1ull << 30, "log"});
   ASSERT_TRUE(group.Healthy());
   char marker = 0;
 
@@ -396,7 +393,7 @@ TEST_F(DiskGroupTest, CacheDirectBatchOverlapsDisksAndPreservesOrder) {
   DiskCacheGroup::Options options;
   options.cache_dirs = dirs;
   options.capacity_bytes = 1ull << 30;
-  options.engine = "file";
+  options.engine = "log";
   options.engine_factory =
       [probe, dirs](const std::string& dir, uint64_t) {
         const size_t disk =
@@ -434,7 +431,7 @@ TEST_F(DiskGroupTest, SingleDiskBatchRunsInline) {
   DiskCacheGroup::Options options;
   options.cache_dirs = dirs;
   options.capacity_bytes = 1ull << 30;
-  options.engine = "file";
+  options.engine = "log";
   options.engine_factory =
       [probe](const std::string& dir, uint64_t) {
         return std::make_unique<ProbeEngine>(dir, 0, probe);
@@ -463,7 +460,7 @@ size_t SameTenantBatchOverlap(const std::string& dir,
   DiskCacheGroup::Options options;
   options.cache_dirs = {dir};
   options.capacity_bytes = 1ull << 30;
-  options.engine = "file";
+  options.engine = "log";
   options.engine_factory = [probe](const std::string& path, uint64_t) {
     return std::make_unique<ProbeEngine>(path, 0, probe);
   };
@@ -503,7 +500,7 @@ TEST_F(DiskGroupTest, UnlimitedTenantScalarWritesOverlap) {
   DiskCacheGroup::Options options;
   options.cache_dirs = Dirs(1);
   options.capacity_bytes = 1ull << 30;
-  options.engine = "file";
+  options.engine = "log";
   options.engine_factory = [probe](const std::string& path, uint64_t) {
     return std::make_unique<ProbeEngine>(path, 0, probe);
   };
@@ -535,7 +532,7 @@ TEST_F(DiskGroupTest, QuotaAdmissionSupportsBatchAndRemovalReuse) {
                         << "0000000000001111 10\n";
   ScopedEnv quota_file("DFKV_TENANT_QUOTAS_FILE", quotas.string());
   ScopedEnv default_quota("DFKV_TENANT_DEFAULT_QUOTA_BYTES", "10");
-  DiskCacheGroup group({dirs, 1ull << 30, "file"});
+  DiskCacheGroup group({dirs, 1ull << 30, "log"});
   ASSERT_TRUE(group.Healthy()) << group.StartupError();
 
   void* raw = std::aligned_alloc(4096, 4096);
@@ -574,7 +571,7 @@ TEST_F(DiskGroupTest, QuotaAdmissionSupportsBatchAndRemovalReuse) {
 TEST_F(DiskGroupTest, ConcurrentQuotaAdmissionCannotOversubscribe) {
   ScopedEnv default_quota("DFKV_TENANT_DEFAULT_QUOTA_BYTES", "10");
   ScopedEnv quota_file("DFKV_TENANT_QUOTAS_FILE", "");
-  DiskCacheGroup group({Dirs(1), 1ull << 30, "file"});
+  DiskCacheGroup group({Dirs(1), 1ull << 30, "log"});
   ASSERT_TRUE(group.Healthy()) << group.StartupError();
   std::array<Status, 2> statuses{Status::kInvalid, Status::kInvalid};
   std::thread first([&] {
@@ -593,16 +590,24 @@ TEST_F(DiskGroupTest, ConcurrentQuotaAdmissionCannotOversubscribe) {
                        Status::kQuotaExceeded), 1);
   EXPECT_EQ(group.TenantUsedBytes(0x3333), 6u);
 }
-TEST_F(DiskGroupTest, StoreEvictionReleasesTenantQuotaImmediately) {
-  ScopedEnv default_quota("DFKV_TENANT_DEFAULT_QUOTA_BYTES", "10");
-  ScopedEnv quota_file("DFKV_TENANT_QUOTAS_FILE", "");
-  DiskCacheGroup group({Dirs(1), 10, "file"});
+// The group charges a tenant what its disk holds now: a value the store
+// evicted no longer counts against the quota.
+TEST_F(DiskGroupTest, StoreEvictionReleasesTenantQuota) {
+  const auto dirs = Dirs(1);
+  const fs::path quotas = base_ / "quotas-evict";
+  std::ofstream(quotas) << "0000000000001111 10\n";
+  ScopedEnv default_quota("DFKV_TENANT_DEFAULT_QUOTA_BYTES", "0");
+  ScopedEnv quota_file("DFKV_TENANT_QUOTAS_FILE", quotas.string());
+  DiskCacheGroup group({dirs, 32ull << 20, "log"});
   ASSERT_TRUE(group.Healthy()) << group.StartupError();
-  ASSERT_EQ(group.Cache(BlockKey{1, 0, 0x1111}, "123456", 6),
-            Status::kOk);
-  ASSERT_EQ(group.Cache(BlockKey{2, 0, 0x2222}, "123456", 6),
-            Status::kOk);
-  EXPECT_EQ(group.TenantUsedBytes(0x1111), 0u);
+  ASSERT_EQ(group.Cache(BlockKey{1, 0, 0x1111}, "123456", 6), Status::kOk);
+  EXPECT_EQ(group.Cache(BlockKey{3, 0, 0x1111}, "1234567890", 10),
+            Status::kQuotaExceeded);
+  // An unlimited tenant's writes fill the store until it evicts the value.
+  const std::string fill(1 << 20, 'f');
+  for (uint64_t i = 0; i < 4096 && group.TenantUsedBytes(0x1111) != 0; ++i)
+    (void)group.Cache(BlockKey{100 + i, 0, 0x2222}, fill.data(), fill.size());
+  ASSERT_EQ(group.TenantUsedBytes(0x1111), 0u);
   EXPECT_EQ(group.Cache(BlockKey{3, 0, 0x1111}, "1234567890", 10),
             Status::kOk);
   EXPECT_EQ(group.TenantUsedBytes(0x1111), 10u);
@@ -612,7 +617,7 @@ TEST_F(DiskGroupTest, ConfiguredQuotaFileFailsClosed) {
   const fs::path missing = base_ / "missing";
   {
     ScopedEnv quota_file("DFKV_TENANT_QUOTAS_FILE", missing.string());
-    DiskCacheGroup group({Dirs(1), 1ull << 30, "file"});
+    DiskCacheGroup group({Dirs(1), 1ull << 30, "log"});
     EXPECT_FALSE(group.Healthy());
     EXPECT_NE(group.StartupError().find("cannot open"), std::string::npos);
   }
@@ -620,7 +625,7 @@ TEST_F(DiskGroupTest, ConfiguredQuotaFileFailsClosed) {
   std::ofstream(malformed) << "ABCDEF0123456789 10\n";
   {
     ScopedEnv quota_file("DFKV_TENANT_QUOTAS_FILE", malformed.string());
-    DiskCacheGroup group({Dirs(1), 1ull << 30, "file"});
+    DiskCacheGroup group({Dirs(1), 1ull << 30, "log"});
     EXPECT_FALSE(group.Healthy());
     EXPECT_NE(group.StartupError().find("malformed"), std::string::npos);
   }
@@ -637,7 +642,7 @@ TEST_F(DiskGroupTest, CloseRunsOnAllDisksAtOnceAndReportsEachOne) {
   DiskCacheGroup::Options options;
   options.cache_dirs = dirs;
   options.capacity_bytes = 1ull << 30;
-  options.engine = "file";
+  options.engine = "log";
   options.engine_factory = [probe, dirs](const std::string& dir, uint64_t) {
     const size_t disk = static_cast<size_t>(
         std::find(dirs.begin(), dirs.end(), dir) - dirs.begin());
@@ -673,7 +678,7 @@ TEST_F(DiskGroupTest, DestructionClosesDisksThatNobodyClosed) {
   DiskCacheGroup::Options options;
   options.cache_dirs = dirs;
   options.capacity_bytes = 1ull << 30;
-  options.engine = "file";
+  options.engine = "log";
   options.engine_factory = [probe](const std::string& dir, uint64_t) {
     return std::make_unique<ProbeEngine>(dir, 0, probe);
   };
@@ -684,8 +689,8 @@ TEST_F(DiskGroupTest, DestructionClosesDisksThatNobodyClosed) {
 }
 
 
-// A slab store reads its whole table back when it is opened. With the disks
-// opened one after the other, startup grew by seconds per disk.
+// A store replays its metadata when it is opened. With the disks opened one
+// after the other, startup grew with the number of disks.
 TEST_F(DiskGroupTest, OpensAllDisksAtOnceAndKeepsTheirOrder) {
   const auto dirs = Dirs(4);
   auto probe = std::make_shared<BatchProbe>();
@@ -693,7 +698,7 @@ TEST_F(DiskGroupTest, OpensAllDisksAtOnceAndKeepsTheirOrder) {
   DiskCacheGroup::Options options;
   options.cache_dirs = dirs;
   options.capacity_bytes = 1ull << 30;
-  options.engine = "file";
+  options.engine = "log";
   options.engine_factory = [probe, dirs](const std::string& dir, uint64_t) {
     const size_t disk = static_cast<size_t>(
         std::find(dirs.begin(), dirs.end(), dir) - dirs.begin());
@@ -727,7 +732,7 @@ TEST_F(DiskGroupTest, AnEngineThatThrowsWhileOpeningIsAStartupFailure) {
     DiskCacheGroup::Options options;
     options.cache_dirs = dirs;
     options.capacity_bytes = 1ull << 30;
-    options.engine = "file";
+    options.engine = "log";
     options.engine_factory =
         [probe, dirs, throwers](const std::string& dir,
                                 uint64_t) -> std::unique_ptr<StoreEngine> {
@@ -748,14 +753,14 @@ TEST_F(DiskGroupTest, AnEngineThatThrowsWhileOpeningIsAStartupFailure) {
 }
 
 // The reason a throw is not rethrown: the stores that did open must be closed
-// in order. Real slab stores with data; one directory's engine throws; the
-// next start must find the others clean and complete, whichever disk failed.
+// in order. Real log stores with data; one directory's engine throws; the
+// next start must find the others complete, whichever disk failed.
 TEST_F(DiskGroupTest, ADiskThatThrowsDoesNotCostTheOthersTheirCache) {
   const auto dirs = Dirs(3);
-  const uint64_t kCapacity = 3ull << 30;
+  const uint64_t kCapacity = 3 * (32ull << 20);
   const std::string value(4096, 't');
   {
-    DiskCacheGroup group({dirs, kCapacity, "slab"});
+    DiskCacheGroup group({dirs, kCapacity, "log"});
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
     for (uint64_t i = 0; i < 64; ++i)
       ASSERT_EQ(group.Cache(BlockKey{9100 + i, 0}, value.data(), value.size()),
@@ -766,58 +771,53 @@ TEST_F(DiskGroupTest, ADiskThatThrowsDoesNotCostTheOthersTheirCache) {
       DiskCacheGroup::Options options;
       options.cache_dirs = dirs;
       options.capacity_bytes = kCapacity;
-      options.engine = "slab";
       options.engine_factory =
           [&dirs, thrower](const std::string& dir,
                            uint64_t capacity) -> std::unique_ptr<StoreEngine> {
         if (dir == dirs[thrower]) {
-          // Give the other disks time to open and mark themselves dirty.
+          // Give the other disks time to open.
           std::this_thread::sleep_for(std::chrono::milliseconds(50));
           throw std::runtime_error("cannot open");
         }
-        DiskSlabStore::Options so;
-        so.dir = dir;
-        so.capacity_bytes = capacity;
-        // Match DiskCacheGroup's own open path: merely opening these healthy
-        // disks must not activate an unrecorded slab epoch when another disk
-        // throws. The group owns activation only after every disk has opened.
-        so.defer_activation = true;
-        return std::make_unique<DiskSlabStore>(so);
+        LogStore::Options o;
+        o.dir = dir;
+        o.capacity_bytes = capacity;
+        // As DiskCacheGroup's own open path: the group activates the disks
+        // only after every one of them opened.
+        o.defer_activation = true;
+        return std::make_unique<LogStore>(o);
       };
       DiskCacheGroup group(std::move(options));
       EXPECT_FALSE(group.Healthy());
     }
-    DiskCacheGroup reopened({dirs, kCapacity, "slab"});
+    DiskCacheGroup reopened({dirs, kCapacity, "log"});
     ASSERT_TRUE(reopened.Healthy()) << reopened.StartupError();
-    EXPECT_EQ(reopened.SlabStats().unclean_resets, 0u) << "thrower " << thrower;
     EXPECT_EQ(reopened.Count(), 64u) << "thrower " << thrower;
   }
 }
 
-// Two names for one directory: whichever store gets the directory lock, the
-// other fails, and the node refuses to start. Decided by a race now, not by
-// order, so only the outcome is asserted.
+// Two names for one directory: refused before any store opens it.
 TEST_F(DiskGroupTest, OneDirectoryUnderTwoNamesStillRefusesToStart) {
   const auto dirs = Dirs(1);
   const std::string alias = (base_ / "alias").string();
   fs::create_directory_symlink(dirs[0], alias);
-  DiskCacheGroup group({{dirs[0], alias}, 2ull << 30, "slab"});
+  DiskCacheGroup group({{dirs[0], alias}, 2 * (32ull << 20), "log"});
   EXPECT_FALSE(group.Healthy());
   EXPECT_NE(group.StartupError().find("after canonicalization"), std::string::npos)
       << group.StartupError();
 }
 
-TEST_F(DiskGroupTest, RealSlabDisksOpenedTogetherKeepTheirData) {
+TEST_F(DiskGroupTest, DisksOpenedTogetherKeepTheirData) {
   const auto dirs = Dirs(3);
   const std::string value(4096, 'p');
   {
-    DiskCacheGroup group({dirs, 3ull << 30, "slab"});
+    DiskCacheGroup group({dirs, 3 * (32ull << 20), "log"});
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
     for (uint64_t i = 0; i < 64; ++i)
       ASSERT_EQ(group.Cache(BlockKey{9000 + i, 0}, value.data(), value.size()),
                 Status::kOk);
   }
-  DiskCacheGroup reopened({dirs, 3ull << 30, "slab"});
+  DiskCacheGroup reopened({dirs, 3 * (32ull << 20), "log"});
   ASSERT_TRUE(reopened.Healthy()) << reopened.StartupError();
   EXPECT_EQ(reopened.Count(), 64u);
   for (size_t i = 0; i < dirs.size(); ++i) EXPECT_EQ(reopened.DiskPath(i), dirs[i]);
@@ -830,16 +830,14 @@ TEST_F(DiskGroupTest, RealSlabDisksOpenedTogetherKeepTheirData) {
   }
 }
 
-TEST_F(DiskGroupTest, ExplicitSlabRejectsMixedSlabAndLseWithoutMutation) {
+// A directory holding slab markers (of the removed engine) next to a real
+// log superblock is refused, and nothing in it changes.
+TEST_F(DiskGroupTest, MixedSlabAndLseDirectoryIsRefusedWithoutMutation) {
   const fs::path dir = Dirs(1)[0];
-  constexpr uint64_t kCapacity = 1ull << 30;
   const BlockKey key{73001, 0};
   const std::string value(4096, 'm');
-  {
-    DiskCacheGroup slab({{dir.string()}, kCapacity, "slab"});
-    ASSERT_TRUE(slab.Healthy()) << slab.StartupError();
-    ASSERT_EQ(slab.Cache(key, value.data(), value.size()), Status::kOk);
-  }
+  std::ofstream(dir / "slab_meta") << "slab meta of the removed engine";
+  std::ofstream(dir / "slots.tbl") << "slab table of the removed engine";
 
   // The marker is a byte-valid copy of a superblock written by a real LSE,
   // not a filename-only stand-in.
@@ -870,25 +868,13 @@ TEST_F(DiskGroupTest, ExplicitSlabRejectsMixedSlabAndLseWithoutMutation) {
   std::string error;
   ASSERT_TRUE(ClassifyStoreDir(dir.string(), &found, &error)) << error;
   ASSERT_EQ(found.cls, StoreDirClass::kConflict);
-  EXPECT_NE(std::find(found.deciding.begin(), found.deciding.end(),
-                      "slab_meta"),
-            found.deciding.end());
-  EXPECT_NE(std::find(found.deciding.begin(), found.deciding.end(),
-                      "lse_super"),
-            found.deciding.end());
   const auto before = RootByteSnapshot(dir);
-  ASSERT_EQ(before.count("slab_meta"), 1u);
-  ASSERT_EQ(before.count("slots.tbl"), 1u);
-  ASSERT_EQ(before.at("lse_super"), superblock);
-
-  {
-    DiskCacheGroup mixed({{dir.string()}, kCapacity, "slab"});
+  for (const char* engine : {"log", "auto"}) {
+    SCOPED_TRACE(engine);
+    DiskCacheGroup mixed({{dir.string()}, 32ull << 20, engine});
     ASSERT_FALSE(mixed.Healthy())
-        << "explicit slab accepted a directory also owned by LSE";
+        << "the log engine accepted a directory that also holds slab data";
     const std::string startup_error = mixed.StartupError();
-    EXPECT_NE(startup_error.find("DFKV_STORE_ENGINE=slab cannot open "),
-              std::string::npos)
-        << startup_error;
     EXPECT_NE(startup_error.find(" holds slab and log data ("),
               std::string::npos)
         << startup_error;
@@ -896,57 +882,28 @@ TEST_F(DiskGroupTest, ExplicitSlabRejectsMixedSlabAndLseWithoutMutation) {
         << startup_error;
   }
   EXPECT_EQ(RootByteSnapshot(dir), before)
-      << "the mixed-ownership refusal changed slab or LSE root metadata";
-}
-
-TEST_F(DiskGroupTest, ExplicitSlabReopensOrdinarySlabWithCachedData) {
-  const fs::path dir = Dirs(1)[0];
-  constexpr uint64_t kCapacity = 1ull << 30;
-  const BlockKey key{73002, 0};
-  const std::string value(4096, 'o');
-  {
-    DiskCacheGroup slab({{dir.string()}, kCapacity, "slab"});
-    ASSERT_TRUE(slab.Healthy()) << slab.StartupError();
-    ASSERT_EQ(slab.Cache(key, value.data(), value.size()), Status::kOk);
-  }
-  StoreDirClassification found;
-  std::string error;
-  ASSERT_TRUE(ClassifyStoreDir(dir.string(), &found, &error)) << error;
-  ASSERT_EQ(found.cls, StoreDirClass::kSlab);
-  ASSERT_EQ(found.deciding.end(),
-            std::find(found.deciding.begin(), found.deciding.end(),
-                      "lse_super"));
-
-  DiskCacheGroup reopened({{dir.string()}, kCapacity, "slab"});
-  ASSERT_TRUE(reopened.Healthy()) << reopened.StartupError();
-  EXPECT_EQ(reopened.EngineName(), "slab");
-  EXPECT_EQ(reopened.Count(), 1u);
-  std::string out;
-  size_t value_len = 0;
-  ASSERT_EQ(reopened.Range(key, 0, value.size(), &out, &value_len),
-            Status::kOk);
-  EXPECT_EQ(out, value);
-  EXPECT_EQ(value_len, value.size());
+      << "the mixed-ownership refusal changed root metadata";
 }
 
 // ---- Disks are opened first and activated together -------------------------
 namespace {
+// What activation changes: the log store's superblock (marked in use).
 std::string StateFile(const std::string& dir) {
-  std::ifstream in(fs::path(dir) / "slab_state", std::ios::binary);
+  std::ifstream in(fs::path(dir) / "lse_super", std::ios::binary);
   return std::string((std::istreambuf_iterator<char>(in)),
                      std::istreambuf_iterator<char>());
 }
 }  // namespace
 
 // A group told to defer activation opens its disks and changes none of them:
-// every state file is as the previous run left it and no operation is taken.
+// every superblock is as the previous run left it and no operation is taken.
 // Activate() marks all of them in use; after that the group serves.
 TEST_F(DiskGroupTest, DisksAreOpenedFirstAndActivatedTogether) {
   const auto dirs = Dirs(2);
-  const uint64_t kCapacity = 2ull << 30;
+  const uint64_t kCapacity = 2 * (32ull << 20);
   const std::string value(4096, 'a');
   {
-    DiskCacheGroup group({dirs, kCapacity, "slab"});
+    DiskCacheGroup group({dirs, kCapacity, "log"});
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
     for (uint64_t i = 0; i < 32; ++i)
       ASSERT_EQ(group.Cache(BlockKey{9300 + i, 0}, value.data(), value.size()),
@@ -954,15 +911,15 @@ TEST_F(DiskGroupTest, DisksAreOpenedFirstAndActivatedTogether) {
   }
   const std::vector<std::string> clean{StateFile(dirs[0]), StateFile(dirs[1])};
   {
-    DiskCacheGroup::Options options{dirs, kCapacity, "slab"};
+    DiskCacheGroup::Options options{dirs, kCapacity, "log"};
     options.defer_activation = true;
     DiskCacheGroup group(std::move(options));
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
     EXPECT_EQ(group.Count(), 32u);
     EXPECT_EQ(StateFile(dirs[0]), clean[0]);
     EXPECT_EQ(StateFile(dirs[1]), clean[1]);
-    EXPECT_EQ(group.Cache(BlockKey{9400, 0}, value.data(), value.size()),
-              Status::kIOError)
+    EXPECT_NE(group.Cache(BlockKey{9400, 0}, value.data(), value.size()),
+              Status::kOk)
         << "a disk that is not activated took a write";
     EXPECT_EQ(StateFile(dirs[0]), clean[0]);
     EXPECT_EQ(StateFile(dirs[1]), clean[1]);
@@ -975,9 +932,8 @@ TEST_F(DiskGroupTest, DisksAreOpenedFirstAndActivatedTogether) {
       ASSERT_EQ(group.Cache(BlockKey{9400 + i, 0}, value.data(), value.size()),
                 Status::kOk);
   }
-  DiskCacheGroup reopened({dirs, kCapacity, "slab"});
+  DiskCacheGroup reopened({dirs, kCapacity, "log"});
   ASSERT_TRUE(reopened.Healthy()) << reopened.StartupError();
-  EXPECT_EQ(reopened.SlabStats().unclean_resets, 0u);
   EXPECT_EQ(reopened.Count(), 40u);
 }
 
@@ -985,10 +941,10 @@ TEST_F(DiskGroupTest, DisksAreOpenedFirstAndActivatedTogether) {
 // closes its disks as it found them, and says they are clean.
 TEST_F(DiskGroupTest, AGroupThatIsNeverActivatedLeavesItsDisksAsFound) {
   const auto dirs = Dirs(2);
-  const uint64_t kCapacity = 2ull << 30;
+  const uint64_t kCapacity = 2 * (32ull << 20);
   const std::string value(4096, 'b');
   {
-    DiskCacheGroup group({dirs, kCapacity, "slab"});
+    DiskCacheGroup group({dirs, kCapacity, "log"});
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
     for (uint64_t i = 0; i < 32; ++i)
       ASSERT_EQ(group.Cache(BlockKey{9500 + i, 0}, value.data(), value.size()),
@@ -996,7 +952,7 @@ TEST_F(DiskGroupTest, AGroupThatIsNeverActivatedLeavesItsDisksAsFound) {
   }
   const std::vector<std::string> clean{StateFile(dirs[0]), StateFile(dirs[1])};
   {
-    DiskCacheGroup::Options options{dirs, kCapacity, "slab"};
+    DiskCacheGroup::Options options{dirs, kCapacity, "log"};
     options.defer_activation = true;
     DiskCacheGroup group(std::move(options));
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
@@ -1011,26 +967,26 @@ TEST_F(DiskGroupTest, AGroupThatIsNeverActivatedLeavesItsDisksAsFound) {
 }
 
 // With one disk that fails to open, a group does not activate the others,
-// deferred or not: their state files stay as found.
+// deferred or not: their superblocks stay as found.
 TEST_F(DiskGroupTest, ADiskThatFailsToOpenKeepsTheOthersFromBeingActivated) {
   const auto dirs = Dirs(3);
-  const uint64_t kCapacity = 3ull << 30;
+  const uint64_t kCapacity = 3 * (32ull << 20);
   const std::string value(4096, 'c');
   {
-    DiskCacheGroup group({dirs, kCapacity, "slab"});
+    DiskCacheGroup group({dirs, kCapacity, "log"});
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
     for (uint64_t i = 0; i < 48; ++i)
       ASSERT_EQ(group.Cache(BlockKey{9600 + i, 0}, value.data(), value.size()),
                 Status::kOk);
   }
+  // The third directory's superblock no longer reads: the open of that disk
+  // fails, the group is unhealthy.
+  { std::ofstream(fs::path(dirs[2]) / "lse_super", std::ios::trunc) << "x"; }
   const std::vector<std::string> clean{StateFile(dirs[0]), StateFile(dirs[1]),
                                        StateFile(dirs[2])};
-  // The third directory no longer holds what its meta file says: the open
-  // of that disk fails, the group is unhealthy.
-  fs::remove(fs::path(dirs[2]) / "slots.tbl");
   for (const bool defer : {false, true}) {
     SCOPED_TRACE(defer ? "deferred" : "activated by the constructor");
-    DiskCacheGroup::Options options{dirs, kCapacity, "slab"};
+    DiskCacheGroup::Options options{dirs, kCapacity, "log"};
     options.defer_activation = defer;
     DiskCacheGroup group(std::move(options));
     EXPECT_FALSE(group.Healthy());
@@ -1041,59 +997,32 @@ TEST_F(DiskGroupTest, ADiskThatFailsToOpenKeepsTheOthersFromBeingActivated) {
   }
 }
 
-namespace dfkv {
-// Named like the store's test peer (its friend): breaks the state file
-// descriptor, so the next write of slab_state fails.
-class DiskSlabStoreTestPeer {
- public:
-  static void BreakStateFd(DiskSlabStore* store) {
-    if (store->state_fd_ >= 0) ::close(store->state_fd_);
-    store->state_fd_ = -1;
-  }
-  // `false` fails the next slots.tbl write: the store fails for good.
-  static void SetRecordWriteHook(DiskSlabStore* store,
-                                 std::function<bool()> hook) {
-    store->record_write_hook_for_test_ = std::move(hook);
-  }
-};
-}  // namespace dfkv
-
 namespace {
-// A slab store that opens like any other and whose activation fails where a
-// failing disk would make it fail: writing the dirty state.
-class CannotBeActivated : public dfkv::DiskSlabStore {
- public:
-  using dfkv::DiskSlabStore::DiskSlabStore;
-  bool Activate() override {
-    dfkv::DiskSlabStoreTestPeer::BreakStateFd(this);
-    return dfkv::DiskSlabStore::Activate();
-  }
-};
+using FailingIo = FailingLseIo;
+
+LogStore::Options SmallLogOptions(const std::string& dir, uint64_t capacity,
+                                  std::shared_ptr<lse::IoBackend> io = {}) {
+  LogStore::Options o;
+  o.dir = dir;
+  o.capacity_bytes = capacity;
+  o.defer_activation = true;
+  o.cleaner = false;
+  o.io = std::move(io);
+  return o;
+}
 }  // namespace
 
-// The activation of the second of three disks fails. The first is in use by
-// then, the third is never reached; the group is unhealthy. Closing it closes
-// the first the ordinary way (clean), and leaves the other two with nothing
-// changed. The next start finds all three clean with their data.
+// The activation of the second of three disks fails (its superblock cannot
+// be written). The first is in use by then, the third is never reached; the
+// group is unhealthy. Closing it closes the first the ordinary way (clean),
+// and leaves the other two with nothing changed. The next start finds all
+// three with their data.
 TEST_F(DiskGroupTest, AFailedActivationStopsAtThatDisk) {
   const auto dirs = Dirs(3);
-  const uint64_t kCapacity = 3ull << 30;
+  const uint64_t kCapacity = 3 * (32ull << 20);
   const std::string value(4096, 'd');
-  auto slab_options = [](const std::string& dir, uint64_t capacity) {
-    DiskSlabStore::Options so;
-    so.dir = dir;
-    so.capacity_bytes = capacity;
-    so.defer_activation = true;
-    return so;
-  };
   {
-    DiskCacheGroup::Options options{dirs, kCapacity, "slab"};
-    options.engine_factory =
-        [&](const std::string& dir,
-            uint64_t capacity) -> std::unique_ptr<StoreEngine> {
-      return std::make_unique<DiskSlabStore>(slab_options(dir, capacity));
-    };
-    DiskCacheGroup group(std::move(options));
+    DiskCacheGroup group({dirs, kCapacity, "log"});
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
     for (uint64_t i = 0; i < 48; ++i)
       ASSERT_EQ(group.Cache(BlockKey{9700 + i, 0}, value.data(), value.size()),
@@ -1102,14 +1031,16 @@ TEST_F(DiskGroupTest, AFailedActivationStopsAtThatDisk) {
   const std::vector<std::string> clean{StateFile(dirs[0]), StateFile(dirs[1]),
                                        StateFile(dirs[2])};
   {
-    DiskCacheGroup::Options options{dirs, kCapacity, "slab"};
+    auto failing = std::make_shared<FailingIo>();
+    failing->Arm(true);
+    DiskCacheGroup::Options options{dirs, kCapacity, "log"};
     options.defer_activation = true;
     options.engine_factory =
         [&](const std::string& dir,
             uint64_t capacity) -> std::unique_ptr<StoreEngine> {
-      if (dir == dirs[1])
-        return std::make_unique<CannotBeActivated>(slab_options(dir, capacity));
-      return std::make_unique<DiskSlabStore>(slab_options(dir, capacity));
+      return std::make_unique<LogStore>(SmallLogOptions(
+          dir, capacity,
+          dir == dirs[1] ? std::shared_ptr<lse::IoBackend>(failing) : nullptr));
     };
     DiskCacheGroup group(std::move(options));
     ASSERT_TRUE(group.Healthy()) << group.StartupError();
@@ -1125,66 +1056,15 @@ TEST_F(DiskGroupTest, AFailedActivationStopsAtThatDisk) {
     const auto report = group.Close();
     ASSERT_EQ(report.size(), 3u);
     EXPECT_TRUE(report[0].clean) << "the activated disk closes clean";
-    EXPECT_FALSE(report[1].clean) << "the failed disk does not claim to be";
+    EXPECT_TRUE(report[1].clean)
+        << "the failed disk was never marked in use: it is as it was";
     EXPECT_TRUE(report[2].clean) << "the untouched disk is as it was";
   }
-  EXPECT_NE(StateFile(dirs[0]), clean[0]) << "a clean close of a new epoch";
   EXPECT_EQ(StateFile(dirs[1]), clean[1]);
   EXPECT_EQ(StateFile(dirs[2]), clean[2]);
-  DiskCacheGroup reopened({dirs, kCapacity, "slab"});
+  DiskCacheGroup reopened({dirs, kCapacity, "log"});
   ASSERT_TRUE(reopened.Healthy()) << reopened.StartupError();
-  EXPECT_EQ(reopened.SlabStats().unclean_resets, 0u);
-  EXPECT_EQ(reopened.SlabStats().warm_restarts, 0u);
   EXPECT_EQ(reopened.Count(), 48u);
-}
-
-// The periodic table sync runs by default only where a recovery can depend
-// on it: DFKV_SLAB_WARM_RESTART=boot. Elsewhere the table is synced by a
-// clean stop (and extent rebinds) only.
-TEST_F(DiskGroupTest, PeriodicTableSyncRunsOnlyWhereARecoveryUsesIt) {
-  const std::string value(4096, 's');
-  for (const char* mode : {"off", "auto", "boot"}) {
-    fs::remove_all(base_);
-    const auto dirs = Dirs(1);
-    ::setenv("DFKV_SLAB_WARM_RESTART", mode, 1);
-    ::unsetenv("DFKV_SLAB_TABLE_SYNC_MS");
-    const auto opened = std::chrono::steady_clock::now();
-    DiskCacheGroup group({dirs, 1ull << 30, "slab"});
-    ::unsetenv("DFKV_SLAB_WARM_RESTART");
-    ASSERT_TRUE(group.Healthy()) << group.StartupError();
-    for (int round = 0; round < 5; ++round) {
-      for (uint64_t i = 0; i < 8; ++i)
-        ASSERT_EQ(group.Cache(BlockKey{9500 + round * 8 + i, 0}, value.data(),
-                              value.size()),
-                  Status::kOk);
-      std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    }
-    const std::string m(mode);
-    const uint64_t syncs = group.SlabStats().table_syncs;
-    if (m == "boot") {
-      EXPECT_GT(syncs, 0u) << "boot syncs every 100 ms";
-    } else {
-      EXPECT_EQ(syncs, 0u) << mode << ": synced at the 100 ms cadence";
-    }
-    if (m == "auto") {
-      // A slow sync (5 s) to find a writeback error during the run. Its
-      // clock starts when the disk is activated, which can be well after
-      // `opened` on a slow host (738 ms under TSan): wait for the first
-      // sync instead of sleeping a fixed time. The cadence check above
-      // already showed it is not the 100 ms one.
-      const auto deadline = opened + std::chrono::seconds(15);
-      while (group.SlabStats().table_syncs == 0 &&
-             std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      const double waited_s =
-          std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                        opened)
-              .count();
-      EXPECT_GT(group.SlabStats().table_syncs, 0u)
-          << "auto: no slow sync within 15 s";
-      EXPECT_GE(waited_s, 4.9) << "auto: the first sync came before 5 s";
-    }
-  }
 }
 
 // The quotas file is read again on request (SIGHUP in the server): new
@@ -1196,7 +1076,7 @@ TEST_F(DiskGroupTest, TenantQuotasReloadFromTheirFile) {
   std::ofstream(quotas) << "0000000000003333 10\n";
   ScopedEnv quota_file("DFKV_TENANT_QUOTAS_FILE", quotas.string());
   ScopedEnv default_quota("DFKV_TENANT_DEFAULT_QUOTA_BYTES", "0");
-  DiskCacheGroup group({dirs, 1ull << 30, "file"});
+  DiskCacheGroup group({dirs, 1ull << 30, "log"});
   ASSERT_TRUE(group.Healthy()) << group.StartupError();
   EXPECT_EQ(group.TenantQuotaBytes(0x3333), 10u);
   EXPECT_EQ(group.TenantQuotaBytes(0x4444), 0u);
@@ -1237,7 +1117,7 @@ TEST_F(DiskGroupTest, TenantQuotasReloadWhileWritersAreRejected) {
   std::ofstream(quotas) << "0000000000005555 1\n";
   ScopedEnv quota_file("DFKV_TENANT_QUOTAS_FILE", quotas.string());
   ScopedEnv default_quota("DFKV_TENANT_DEFAULT_QUOTA_BYTES", "0");
-  DiskCacheGroup group({dirs, 1ull << 30, "file"});
+  DiskCacheGroup group({dirs, 1ull << 30, "log"});
   ASSERT_TRUE(group.Healthy()) << group.StartupError();
   constexpr int kThreads = 4, kWrites = 200;
   const std::string value(8, 'v');
@@ -1283,7 +1163,7 @@ TEST_F(DiskGroupTest, QuotaBatchOverManyStripesIsAdmittedPerTenant) {
   }
   ScopedEnv quota_file("DFKV_TENANT_QUOTAS_FILE", quotas.string());
   ScopedEnv default_quota("DFKV_TENANT_DEFAULT_QUOTA_BYTES", "0");
-  DiskCacheGroup group({dirs, 1ull << 30, "file"});
+  DiskCacheGroup group({dirs, 1ull << 30, "log"});
   ASSERT_TRUE(group.Healthy()) << group.StartupError();
   void* raw = std::aligned_alloc(4096, 4096);
   ASSERT_NE(raw, nullptr);
@@ -1311,28 +1191,25 @@ TEST_F(DiskGroupTest, QuotaBatchOverManyStripesIsAdmittedPerTenant) {
 }
 
 namespace {
-// Small slab disks; `stores` by directory order.
-struct SmallSlabGroup {
-  std::vector<DiskSlabStore*> stores;
+// Small log disks; `stores` by directory order, writes of each failable.
+struct SmallLogGroup {
+  std::vector<StoreEngine*> stores;
+  std::vector<std::shared_ptr<FailingIo>> ios;
   std::unique_ptr<DiskCacheGroup> group;
 
-  explicit SmallSlabGroup(const std::vector<std::string>& dirs) {
+  explicit SmallLogGroup(const std::vector<std::string>& dirs) {
     stores.assign(dirs.size(), nullptr);
-    DiskCacheGroup::Options options{dirs, dirs.size() * (4ull << 20), "slab"};
+    for (size_t i = 0; i < dirs.size(); ++i)
+      ios.push_back(std::make_shared<FailingIo>());
+    DiskCacheGroup::Options options{dirs, dirs.size() * (32ull << 20), "log"};
     options.engine_factory =
         [this, dirs](const std::string& dir,
                      uint64_t capacity) -> std::unique_ptr<StoreEngine> {
-      DiskSlabStore::Options o;
-      o.dir = dir;
-      o.capacity_bytes = capacity;
-      o.extent_bytes = 1 << 20;
-      o.slot_granularity = 4096;
-      o.table_sync_ms = 0;
-      o.reclaim_interval_ms = 0;
-      o.defer_activation = true;
-      auto store = std::make_unique<DiskSlabStore>(o);
-      for (size_t i = 0; i < dirs.size(); ++i)
-        if (dirs[i] == dir) stores[i] = store.get();
+      size_t i = 0;
+      while (dirs[i] != dir) ++i;
+      auto store =
+          std::make_unique<LogStore>(SmallLogOptions(dir, capacity, ios[i]));
+      stores[i] = store.get();
       return store;
     };
     group = std::make_unique<DiskCacheGroup>(std::move(options));
@@ -1343,10 +1220,10 @@ struct SmallSlabGroup {
     const std::string value(4096, 'f');
     uint64_t id = first_id;
     while (group->DiskIndexOf(BlockKey{id, 0}) != i) ++id;
-    DiskSlabStoreTestPeer::SetRecordWriteHook(stores[i], [] { return false; });
-    EXPECT_EQ(group->Cache(BlockKey{id, 0}, value.data(), value.size()),
-              Status::kIOError);
-    DiskSlabStoreTestPeer::SetRecordWriteHook(stores[i], {});
+    ios[i]->Arm(true);
+    EXPECT_NE(group->Cache(BlockKey{id, 0}, value.data(), value.size()),
+              Status::kOk);
+    ios[i]->Arm(false);
     EXPECT_FALSE(stores[i]->Healthy());
   }
 };
@@ -1358,8 +1235,8 @@ struct SmallSlabGroup {
 // that failed. Once every disk has failed, the group is unhealthy.
 TEST_F(DiskGroupTest, AFailedDiskHandsItsKeysToTheOthers) {
   const auto dirs = Dirs(4);
-  SmallSlabGroup slab(dirs);
-  DiskCacheGroup& group = *slab.group;
+  SmallLogGroup disks(dirs);
+  DiskCacheGroup& group = *disks.group;
   ASSERT_TRUE(group.Healthy()) << group.StartupError();
   EXPECT_EQ(group.MinHealthyDisks(), 1u);
   const std::string value(4096, 'v');
@@ -1371,10 +1248,10 @@ TEST_F(DiskGroupTest, AFailedDiskHandsItsKeysToTheOthers) {
     ASSERT_EQ(group.Cache(key, value.data(), value.size()), Status::kOk);
   }
   const uint64_t tenant_before = group.TenantUsedBytes(0x77);
-  const uint64_t on_disk1 = slab.stores[1]->TenantUsedBytes(0x77);
+  const uint64_t on_disk1 = disks.stores[1]->TenantUsedBytes(0x77);
   ASSERT_GT(on_disk1, 0u);
 
-  slab.Fail(1, 10000);
+  disks.Fail(1, 10000);
   EXPECT_EQ(group.FailedDisks(), 1u);
   EXPECT_TRUE(group.Healthy());
   EXPECT_EQ(group.TenantUsedBytes(0x77), tenant_before - on_disk1)
@@ -1404,7 +1281,7 @@ TEST_F(DiskGroupTest, AFailedDiskHandsItsKeysToTheOthers) {
   std::vector<size_t> before(kKeys);
   for (uint64_t id = 0; id < kKeys; ++id)
     before[id] = group.DiskIndexOf(BlockKey{id, 0, 0x77});
-  slab.Fail(0, 20000);
+  disks.Fail(0, 20000);
   EXPECT_EQ(group.FailedDisks(), 2u);
   EXPECT_TRUE(group.Healthy());
   for (uint64_t id = 0; id < kKeys; ++id) {
@@ -1415,8 +1292,8 @@ TEST_F(DiskGroupTest, AFailedDiskHandsItsKeysToTheOthers) {
       EXPECT_EQ(now, before[id]) << id;
   }
 
-  slab.Fail(2, 30000);
-  slab.Fail(3, 40000);
+  disks.Fail(2, 30000);
+  disks.Fail(3, 40000);
   EXPECT_EQ(group.FailedDisks(), 4u);
   EXPECT_FALSE(group.Healthy());
   EXPECT_TRUE(group.DiskFailedFor(BlockKey{1, 0, 0x77}));
@@ -1431,74 +1308,36 @@ TEST_F(DiskGroupTest, DegradedMinDisksSetsHowManyMustBeLeft) {
   const auto dirs = Dirs(3);
   {
     ScopedEnv min_disks("DFKV_DEGRADED_MIN_DISKS", "2");
-    SmallSlabGroup slab(dirs);
-    ASSERT_TRUE(slab.group->Healthy()) << slab.group->StartupError();
-    slab.Fail(0, 1000);
-    EXPECT_TRUE(slab.group->Healthy());
-    slab.Fail(1, 2000);
-    EXPECT_FALSE(slab.group->Healthy());
+    SmallLogGroup disks(dirs);
+    ASSERT_TRUE(disks.group->Healthy()) << disks.group->StartupError();
+    disks.Fail(0, 1000);
+    EXPECT_TRUE(disks.group->Healthy());
+    disks.Fail(1, 2000);
+    EXPECT_FALSE(disks.group->Healthy());
   }
   {
     ScopedEnv min_disks("DFKV_DEGRADED_MIN_DISKS", "8");
-    SmallSlabGroup slab(dirs);
-    ASSERT_TRUE(slab.group->Healthy()) << slab.group->StartupError();
-    EXPECT_EQ(slab.group->MinHealthyDisks(), 3u);
-    slab.Fail(2, 3000);
-    EXPECT_FALSE(slab.group->Healthy());
+    SmallLogGroup disks(dirs);
+    ASSERT_TRUE(disks.group->Healthy()) << disks.group->StartupError();
+    EXPECT_EQ(disks.group->MinHealthyDisks(), 3u);
+    disks.Fail(2, 3000);
+    EXPECT_FALSE(disks.group->Healthy());
   }
   for (const char* bad : {"0", "two", "-1"}) {
     ScopedEnv min_disks("DFKV_DEGRADED_MIN_DISKS", bad);
-    SmallSlabGroup slab(dirs);
-    EXPECT_FALSE(slab.group->Healthy()) << bad;
-    EXPECT_NE(slab.group->StartupError().find("DFKV_DEGRADED_MIN_DISKS"),
+    SmallLogGroup disks(dirs);
+    EXPECT_FALSE(disks.group->Healthy()) << bad;
+    EXPECT_NE(disks.group->StartupError().find("DFKV_DEGRADED_MIN_DISKS"),
               std::string::npos)
-        << slab.group->StartupError();
+        << disks.group->StartupError();
   }
 }
 
 namespace {
-// The real system calls; writes fail with EIO while `armed`.
-class FailingIo : public lse::IoBackend {
- public:
-  std::atomic<bool> armed{false};
-  int Open(const std::string& path, int flags, mode_t mode) override {
-    return sys_->Open(path, flags, mode);
-  }
-  int Close(int fd) override { return sys_->Close(fd); }
-  ssize_t Pwritev(int fd, const struct iovec* iov, int n, off_t offset,
-                  bool dsync) override {
-    if (armed.load()) {
-      errno = EIO;
-      return -1;
-    }
-    return sys_->Pwritev(fd, iov, n, offset, dsync);
-  }
-  ssize_t Pread(int fd, void* buf, size_t len, off_t offset) override {
-    return sys_->Pread(fd, buf, len, offset);
-  }
-  int Fdatasync(int fd) override { return sys_->Fdatasync(fd); }
-  int Fsync(int fd) override { return sys_->Fsync(fd); }
-  int Fallocate(int fd, off_t offset, off_t len) override {
-    return sys_->Fallocate(fd, offset, len);
-  }
-  int Ftruncate(int fd, off_t len) override { return sys_->Ftruncate(fd, len); }
-  int Rename(const std::string& from, const std::string& to) override {
-    return sys_->Rename(from, to);
-  }
-  int Mkdir(const std::string& path, mode_t mode) override {
-    return sys_->Mkdir(path, mode);
-  }
-  int Unlink(const std::string& path) override { return sys_->Unlink(path); }
 
- private:
-  std::unique_ptr<lse::IoBackend> sys_ = lse::MakeSystemIoBackend();
-};
-
-// A group of two disks of one engine that can be stopped and started again,
+// A group of log disks that can be stopped and started again,
 // and whose disks can be failed for good.
 struct RestartableGroup {
-  enum Engine { kSlab, kLog };
-  Engine engine;
   std::vector<std::string> dirs;
   std::vector<StoreEngine*> stores;
   std::vector<std::shared_ptr<FailingIo>> ios;
@@ -1515,7 +1354,7 @@ struct RestartableGroup {
     ios.clear();
     for (size_t i = 0; i < dirs.size(); ++i)
       ios.push_back(std::make_shared<FailingIo>());
-    DiskCacheGroup::Options options{names, dirs.size() * (64ull << 20), "slab"};
+    DiskCacheGroup::Options options{names, dirs.size() * (64ull << 20), "log"};
     options.record_location_for_test = record_location;
     options.misplaced_remove_for_test = misplaced_remove;
     options.sync_removals_for_test = sync_removals;
@@ -1524,26 +1363,13 @@ struct RestartableGroup {
                       uint64_t capacity) -> std::unique_ptr<StoreEngine> {
       size_t i = 0;
       while (names[i] != dir) ++i;
-      std::unique_ptr<StoreEngine> store;
-      if (engine == kSlab) {
-        DiskSlabStore::Options o;
-        o.dir = dir;
-        o.capacity_bytes = capacity;
-        o.extent_bytes = 1 << 20;
-        o.slot_granularity = 4096;
-        o.table_sync_ms = 0;
-        o.reclaim_interval_ms = 0;
-        o.defer_activation = true;
-        store = std::make_unique<DiskSlabStore>(o);
-      } else {
-        LogStore::Options o;
-        o.dir = dir;
-        o.capacity_bytes = capacity;
-        o.defer_activation = true;
-        o.cleaner = false;
-        o.io = ios[i];
-        store = std::make_unique<LogStore>(o);
-      }
+      LogStore::Options o;
+      o.dir = dir;
+      o.capacity_bytes = capacity;
+      o.defer_activation = true;
+      o.cleaner = false;
+      o.io = ios[i];
+      auto store = std::make_unique<LogStore>(o);
       stores[i] = store.get();
       return store;
     };
@@ -1558,19 +1384,11 @@ struct RestartableGroup {
   void Fail(size_t i) {
     uint64_t id = 900000;
     while (group->DiskIndexOf(BlockKey{id, 0}) != i) ++id;
-    if (engine == kSlab)
-      DiskSlabStoreTestPeer::SetRecordWriteHook(
-          static_cast<DiskSlabStore*>(stores[i]), [] { return false; });
-    else
-      ios[i]->armed = true;
+    ios[i]->Arm(true);
     const std::string value(4096, 'f');
     EXPECT_NE(group->Cache(BlockKey{id, 0}, value.data(), value.size()),
               Status::kOk);
-    if (engine == kSlab)
-      DiskSlabStoreTestPeer::SetRecordWriteHook(
-          static_cast<DiskSlabStore*>(stores[i]), {});
-    else
-      ios[i]->armed = false;
+    ios[i]->Arm(false);
     ASSERT_FALSE(stores[i]->Healthy());
   }
   // A key homed on disk `i`.
@@ -1597,20 +1415,16 @@ std::string dirs_record(const std::string& dir) {
   return DiskCacheGroup::CanonicalDiskId(dir) + ".dfkv-failed-disks";
 }
 
-const char* EngineName(RestartableGroup::Engine e) {
-  return e == RestartableGroup::kSlab ? "slab" : "log";
-}
 }  // namespace
 
 // (a) A disk that failed comes back empty: a REMOVE or an overwrite done on
 // the disk that took its keys over is not undone by its old value.
 TEST_F(DiskGroupTest, AFailedDiskComesBackEmpty) {
-  for (const auto engine : {RestartableGroup::kSlab, RestartableGroup::kLog}) {
+  {
     for (const bool overwrite : {false, true}) {
-      SCOPED_TRACE(std::string(EngineName(engine)) +
-                   (overwrite ? " overwrite" : " remove"));
+      SCOPED_TRACE(overwrite ? "overwrite" : "remove");
       fs::remove_all(base_);
-      RestartableGroup g{engine, Dirs(2)};
+      RestartableGroup g{Dirs(2)};
       ASSERT_NO_FATAL_FAILURE(g.Open());
       const BlockKey key = g.HomedOn(0);
       ASSERT_EQ(g.Put(key, '1'), Status::kOk);
@@ -1646,12 +1460,11 @@ TEST_F(DiskGroupTest, AFailedDiskComesBackEmpty) {
 // disk as before, which must not serve that old value after a REMOVE or an
 // overwrite done at home in between.
 TEST_F(DiskGroupTest, TakeoverLeftoversDoNotOutliveTheRun) {
-  for (const auto engine : {RestartableGroup::kSlab, RestartableGroup::kLog}) {
+  {
     for (const bool overwrite : {false, true}) {
-      SCOPED_TRACE(std::string(EngineName(engine)) +
-                   (overwrite ? " overwrite" : " remove"));
+      SCOPED_TRACE(overwrite ? "overwrite" : "remove");
       fs::remove_all(base_);
-      RestartableGroup g{engine, Dirs(2)};
+      RestartableGroup g{Dirs(2)};
       ASSERT_NO_FATAL_FAILURE(g.Open());
       const BlockKey key = g.HomedOn(0);
       ASSERT_NO_FATAL_FAILURE(g.Fail(0));
@@ -1675,7 +1488,7 @@ TEST_F(DiskGroupTest, TakeoverLeftoversDoNotOutliveTheRun) {
 // it and fail, as before degradation existed.
 TEST_F(DiskGroupTest, BelowTheMinimumAFailedDisksKeysDoNotMove) {
   ScopedEnv min_disks("DFKV_DEGRADED_MIN_DISKS", "2");
-  RestartableGroup g{RestartableGroup::kSlab, Dirs(2)};
+  RestartableGroup g{Dirs(2)};
   ASSERT_NO_FATAL_FAILURE(g.Open());
   const BlockKey key = g.HomedOn(0);
   ASSERT_NO_FATAL_FAILURE(g.Fail(0));
@@ -1693,7 +1506,7 @@ TEST_F(DiskGroupTest, AFailureRecordLivesOnlyOnTheDisksOwnFilesystem) {
   {
     const auto dirs = Dirs(3);
     const std::string not_here = DiskCacheGroup::CanonicalDiskId(dirs[2]);
-    RestartableGroup g{RestartableGroup::kSlab, dirs};
+    RestartableGroup g{dirs};
     g.record_location = [&](const std::string& dir) { return dir != not_here; };
     ASSERT_NO_FATAL_FAILURE(g.Open());
     const BlockKey key = g.HomedOn(0);
@@ -1705,7 +1518,7 @@ TEST_F(DiskGroupTest, AFailureRecordLivesOnlyOnTheDisksOwnFilesystem) {
   }
   fs::remove_all(base_);
   {
-    RestartableGroup g{RestartableGroup::kSlab, Dirs(2)};
+    RestartableGroup g{Dirs(2)};
     g.record_location = [](const std::string&) { return false; };
     ASSERT_NO_FATAL_FAILURE(g.Open());
     const BlockKey key = g.HomedOn(0);
@@ -1723,12 +1536,11 @@ TEST_F(DiskGroupTest, AFailureRecordLivesOnlyOnTheDisksOwnFilesystem) {
 // record path and is not a file is never removed by the node.
 TEST_F(DiskGroupTest, AnUnusableFailureRecordEmptiesEveryDisk) {
   enum Kind { kNotAFile, kEmpty, kUnknownId };
-  for (const auto engine : {RestartableGroup::kSlab, RestartableGroup::kLog}) {
+  {
     for (const Kind kind : {kNotAFile, kEmpty, kUnknownId}) {
-      SCOPED_TRACE(std::string(EngineName(engine)) + " " +
-                   std::to_string(static_cast<int>(kind)));
+      SCOPED_TRACE(static_cast<int>(kind));
       fs::remove_all(base_);
-      RestartableGroup g{engine, Dirs(2)};
+      RestartableGroup g{Dirs(2)};
       ASSERT_NO_FATAL_FAILURE(g.Open());
       const BlockKey a = g.HomedOn(0), b = g.HomedOn(1);
       ASSERT_EQ(g.Put(a, 'a'), Status::kOk);
@@ -1770,7 +1582,7 @@ TEST_F(DiskGroupTest, AnUnusableFailureRecordEmptiesEveryDisk) {
 // in this run, so a second failure of that key's home cannot route the key
 // to the stale copy. The record stays for the next start.
 TEST_F(DiskGroupTest, ADiskThatKeptAStaleTakeoverValueTakesNoKeysThisRun) {
-  RestartableGroup g{RestartableGroup::kSlab, Dirs(3)};
+  RestartableGroup g{Dirs(3)};
   ASSERT_NO_FATAL_FAILURE(g.Open());
   const BlockKey key = g.HomedOn(0);
   ASSERT_NO_FATAL_FAILURE(g.Fail(0));
@@ -1797,7 +1609,7 @@ TEST_F(DiskGroupTest, ADiskThatKeptAStaleTakeoverValueTakesNoKeysThisRun) {
 // with every healthy disk excluded, a failed disk's keys would fail while the
 // node looked healthy. It leaves placement instead.
 TEST_F(DiskGroupTest, DisksExcludedFromTakeoverDoNotCountTowardTheMinimum) {
-  RestartableGroup g{RestartableGroup::kSlab, Dirs(3)};
+  RestartableGroup g{Dirs(3)};
   ASSERT_NO_FATAL_FAILURE(g.Open());
   std::vector<BlockKey> homed_on_0;
   for (uint64_t id = 1; homed_on_0.size() < 64; ++id)
@@ -1828,13 +1640,12 @@ TEST_F(DiskGroupTest, DisksExcludedFromTakeoverDoNotCountTowardTheMinimum) {
 
 // The keys the start after a failed run drops from a disk that is not their
 // home stay dropped after a power loss only once the engine synced the
-// removal (the file engine's REMOVE renames without a directory sync). Until
-// it did, the record stays: a clean close does not clear it.
+// removal. Until it did, the record stays: a clean close does not clear it.
 TEST_F(DiskGroupTest, AnUnsyncedNotHomeRemovalKeepsTheRecord) {
   for (const bool synced : {true, false}) {
     SCOPED_TRACE(synced ? "synced" : "not synced");
     fs::remove_all(base_);
-    RestartableGroup g{RestartableGroup::kSlab, Dirs(2)};
+    RestartableGroup g{Dirs(2)};
     ASSERT_NO_FATAL_FAILURE(g.Open());
     const BlockKey key = g.HomedOn(0);
     ASSERT_NO_FATAL_FAILURE(g.Fail(0));
@@ -1858,10 +1669,9 @@ TEST_F(DiskGroupTest, AnUnsyncedNotHomeRemovalKeepsTheRecord) {
 // Ids are canonical: the same directories spelled with a trailing slash in
 // the failed run are recognized, and the failed disk is emptied.
 TEST_F(DiskGroupTest, AFailureRecordMatchesTheSameDirectorySpelledOtherwise) {
-  for (const auto engine : {RestartableGroup::kSlab, RestartableGroup::kLog}) {
-    SCOPED_TRACE(EngineName(engine));
+  {
     fs::remove_all(base_);
-    RestartableGroup g{engine, Dirs(2)};
+    RestartableGroup g{Dirs(2)};
     // A key homed on disk 0 under both spellings (the ring hashes the
     // names as given).
     ASSERT_NO_FATAL_FAILURE(g.Open());
@@ -1886,15 +1696,14 @@ TEST_F(DiskGroupTest, AFailureRecordMatchesTheSameDirectorySpelledOtherwise) {
     EXPECT_EQ(g.group->OpenUnusableKeys(), 0u) << "recognized";
     EXPECT_EQ(g.group->DiskIndexOf(key), 0u);
     EXPECT_EQ(g.Get(key), 0) << "the failed disk's old value is gone";
-    if (engine == RestartableGroup::kLog)
-      EXPECT_GE(g.group->OpenEmptiedKeys(), 1u);
+    EXPECT_GE(g.group->OpenEmptiedKeys(), 1u);
   }
 }
 
 // A record written later in a run names only that run's failures: a disk the
 // start already emptied is not emptied again.
 TEST_F(DiskGroupTest, ALaterRecordNamesOnlyThisRunsFailures) {
-  RestartableGroup g{RestartableGroup::kLog, Dirs(3)};
+  RestartableGroup g{Dirs(3)};
   ASSERT_NO_FATAL_FAILURE(g.Open());
   const BlockKey on0 = g.HomedOn(0), on1 = g.HomedOn(1);
   ASSERT_NO_FATAL_FAILURE(g.Fail(0));
@@ -1908,49 +1717,32 @@ TEST_F(DiskGroupTest, ALaterRecordNamesOnlyThisRunsFailures) {
   EXPECT_EQ(text, DiskCacheGroup::CanonicalDiskId(g.dirs[1]) + "\n");
 }
 
-// DFKV_SLAB_PAYLOAD_CRC takes 0 or 1; anything else refuses to start.
-TEST_F(DiskGroupTest, SlabPayloadCrcSettingIsZeroOrOne) {
+// DFKV_SLAB_WRITE (the log engine's segment I/O mode, under the name it
+// had when the slab engine read it too) takes direct or buffered; anything
+// else refuses to start.
+TEST_F(DiskGroupTest, SegmentWriteModeIsDirectOrBuffered) {
   const auto dirs = Dirs(1);
-  for (const char* good : {"0", "1"}) {
+  for (const char* good : {"direct", "buffered"}) {
     fs::remove_all(dirs[0]);
     fs::create_directories(dirs[0]);
-    ScopedEnv crc("DFKV_SLAB_PAYLOAD_CRC", good);
-    DiskCacheGroup group({dirs, 1ull << 30, "slab"});
+    ScopedEnv mode("DFKV_SLAB_WRITE", good);
+    DiskCacheGroup group({dirs, 1ull << 30, "log"});
     EXPECT_TRUE(group.Healthy()) << good << ": " << group.StartupError();
+    EXPECT_EQ(group.WriteMode(), good);
   }
-  for (const char* bad : {"2", "on", "off"}) {
-    ScopedEnv crc("DFKV_SLAB_PAYLOAD_CRC", bad);
-    DiskCacheGroup group({dirs, 1ull << 30, "slab"});
+  for (const char* bad : {"", "on", "Direct"}) {
+    ScopedEnv mode("DFKV_SLAB_WRITE", bad);
+    DiskCacheGroup group({dirs, 1ull << 30, "log"});
     EXPECT_FALSE(group.Healthy()) << bad;
-    EXPECT_NE(group.StartupError().find("DFKV_SLAB_PAYLOAD_CRC"),
-              std::string::npos)
-        << group.StartupError();
-  }
-}
-
-// DFKV_SLAB_BALANCE takes 0 or 1; anything else refuses to start.
-TEST_F(DiskGroupTest, SlabBalanceSettingIsZeroOrOne) {
-  const auto dirs = Dirs(1);
-  for (const char* good : {"0", "1"}) {
-    fs::remove_all(dirs[0]);
-    fs::create_directories(dirs[0]);
-    ScopedEnv balance("DFKV_SLAB_BALANCE", good);
-    DiskCacheGroup group({dirs, 1ull << 30, "slab"});
-    EXPECT_TRUE(group.Healthy()) << good << ": " << group.StartupError();
-  }
-  for (const char* bad : {"2", "on", "true"}) {
-    ScopedEnv balance("DFKV_SLAB_BALANCE", bad);
-    DiskCacheGroup group({dirs, 1ull << 30, "slab"});
-    EXPECT_FALSE(group.Healthy()) << bad;
-    EXPECT_NE(group.StartupError().find("DFKV_SLAB_BALANCE"), std::string::npos)
+    EXPECT_NE(group.StartupError().find("DFKV_SLAB_WRITE"), std::string::npos)
         << group.StartupError();
   }
 }
 
 namespace {
 
-// Stage-10 selection tests use real stores, including valid superblocks and
-// payload-bearing slab/file directories, rather than stand-in marker names.
+// Selection tests use real log stores, with valid superblocks, and the files
+// by which a directory of a removed engine (slab, file) is recognized.
 bool CreateActualStore(const fs::path& dir, const char* engine) {
   DiskCacheGroup::Options options;
   options.cache_dirs = {dir.string()};
@@ -1961,6 +1753,18 @@ bool CreateActualStore(const fs::path& dir, const char* engine) {
   return group.Healthy() &&
          group.Cache(BlockKey{0x7100, 0x7200}, value.data(), value.size()) ==
              Status::kOk;
+}
+
+// What a slab directory held at its root, with some payload behind it.
+bool WriteSlabMarkers(const fs::path& dir) {
+  fs::create_directories(dir / "extents");
+  std::ofstream(dir / "slab_meta") << "slab meta of the removed engine";
+  std::ofstream(dir / "slots.tbl") << std::string(4096, 's');
+  std::ofstream(dir / "slab_state") << "clean";
+  std::ofstream(dir / "extents" / "0") << std::string(8192, 'v');
+  // Harmless sidecar content next to it.
+  std::ofstream(dir / "operator-note.txt") << "keep this note";
+  return true;
 }
 
 bool ReadAt(int fd, void* data, size_t size, off_t offset) {
@@ -2022,7 +1826,7 @@ std::map<std::string, std::string> TreeSnapshot(const fs::path& dir) {
     if (!entry.is_regular_file()) continue;
     const uint64_t size = entry.file_size();
     std::ifstream in(entry.path(), std::ios::binary);
-    // Metadata is compared in full. Large preallocated slab/segment files are
+    // Metadata is compared in full. Large preallocated segment files are
     // compared by shape and their first/last pages, without reading GiBs into
     // a unit-test process merely to prove a failed open left them untouched.
     std::string state = std::to_string(size) + ":";
@@ -2065,19 +1869,18 @@ bool MakeActualDir(const fs::path& dir, ActualDirKind kind) {
     case ActualDirKind::kEmpty:
       return true;
     case ActualDirKind::kSlab:
-      if (!CreateActualStore(dir, "slab")) return false;
-      // Harmless legacy sidecar content must not change slab ownership.
-      std::ofstream(dir / "operator-note.txt") << "keep this note";
-      return true;
+      return WriteSlabMarkers(dir);
     case ActualDirKind::kLog:
       return CreateActualStore(dir, "log");
     case ActualDirKind::kFile:
-      return CreateActualStore(dir, "file");
+      fs::create_directories(dir / "blocks" / "7a");
+      std::ofstream(dir / "blocks" / "7a" / "7a00_0") << "a file-engine value";
+      return true;
     case ActualDirKind::kDevelopmentLog:
       return CreateActualStore(dir, "log") &&
              MarkDevelopmentSuperblocks(dir, true);
     case ActualDirKind::kConflict: {
-      if (!CreateActualStore(dir, "slab")) return false;
+      if (!WriteSlabMarkers(dir)) return false;
       const fs::path other = dir.parent_path() /
                              (dir.filename().string() + "-actual-log");
       if (!CreateActualStore(other, "log")) return false;
@@ -2091,16 +1894,6 @@ bool MakeActualDir(const fs::path& dir, ActualDirKind kind) {
       return true;
   }
   return false;
-}
-
-bool SelectedByAuto(ActualDirKind kind, std::string* resolved) {
-  switch (kind) {
-    case ActualDirKind::kEmpty:
-    case ActualDirKind::kLog: *resolved = "log"; return true;
-    case ActualDirKind::kSlab: *resolved = "slab"; return true;
-    case ActualDirKind::kFile: *resolved = "file"; return true;
-    default: return false;
-  }
 }
 
 void ExpectWholeValue(DiskCacheGroup& group, const BlockKey& key,
@@ -2136,14 +1929,13 @@ void ExpectWholeValue(DiskCacheGroup& group, const BlockKey& key,
 
 }  // namespace
 
-TEST_F(DiskGroupTest, StageTenSelectionMatrixUsesActualStoreFormats) {
+TEST_F(DiskGroupTest, SelectionMatrixUsesActualStoreFormats) {
   const ActualDirKind kinds[] = {
       ActualDirKind::kEmpty, ActualDirKind::kSlab, ActualDirKind::kLog,
       ActualDirKind::kFile, ActualDirKind::kConflict,
       ActualDirKind::kForeign, ActualDirKind::kDevelopmentLog};
-  const char* engines[] = {"auto", "slab", "log", "file"};
   for (const auto kind : kinds) {
-    for (const char* engine : engines) {
+    for (const char* engine : {"auto", "log"}) {
       SCOPED_TRACE(std::string(ActualDirKindName(kind)) + "/" + engine);
       const fs::path dir = base_ / "selection-matrix" /
                            ActualDirKindName(kind) / engine;
@@ -2154,90 +1946,45 @@ TEST_F(DiskGroupTest, StageTenSelectionMatrixUsesActualStoreFormats) {
       options.capacity_bytes = 1ull << 30;
       options.engine = engine;
       DiskCacheGroup group(options);
-
-      std::string auto_engine;
-      const bool auto_accepts = SelectedByAuto(kind, &auto_engine);
-      const bool explicit_accepts =
-          (kind == ActualDirKind::kEmpty) ||
-          (kind == ActualDirKind::kSlab && std::strcmp(engine, "slab") == 0) ||
-          (kind == ActualDirKind::kLog && std::strcmp(engine, "log") == 0) ||
-          (kind == ActualDirKind::kFile && std::strcmp(engine, "file") == 0);
-      const bool accepted =
-          std::strcmp(engine, "auto") == 0 ? auto_accepts : explicit_accepts;
-      if (!accepted) {
+      if (kind != ActualDirKind::kEmpty && kind != ActualDirKind::kLog) {
         EXPECT_FALSE(group.Healthy());
-        EXPECT_FALSE(group.StartupError().empty());
-        if (kind == ActualDirKind::kDevelopmentLog &&
-            (std::strcmp(engine, "auto") == 0 ||
-             std::strcmp(engine, "log") == 0)) {
-          EXPECT_NE(group.StartupError().find("development format"),
-                    std::string::npos)
-              << group.StartupError();
-        }
+        const std::string& error = group.StartupError();
+        EXPECT_FALSE(error.empty());
+        if (kind == ActualDirKind::kDevelopmentLog)
+          EXPECT_NE(error.find("development format"), std::string::npos)
+              << error;
+        if (kind == ActualDirKind::kSlab || kind == ActualDirKind::kFile)
+          EXPECT_NE(error.find("removed in 2.50"), std::string::npos) << error;
         EXPECT_EQ(TreeSnapshot(dir), before)
             << "failed startup changed the existing directory";
         continue;
       }
       ASSERT_TRUE(group.Healthy()) << group.StartupError();
-      const std::string expected =
-          std::strcmp(engine, "auto") == 0 ? auto_engine : engine;
-      EXPECT_EQ(group.EngineName(), expected);
-      EXPECT_EQ(group.DiskEngineName(0), expected);
-      if (kind == ActualDirKind::kSlab) {
-        EXPECT_TRUE(fs::exists(dir / "operator-note.txt"));
-      }
+      EXPECT_EQ(group.EngineName(), "log");
+      EXPECT_EQ(group.DiskEngineName(0), "log");
     }
   }
 }
 
-TEST_F(DiskGroupTest, AutoConstructsMixedSlabLogAndFileDisks) {
-  const auto dirs = Dirs(3);
-  ASSERT_TRUE(CreateActualStore(dirs[0], "slab"));
-  ASSERT_TRUE(CreateActualStore(dirs[1], "log"));
-  ASSERT_TRUE(CreateActualStore(dirs[2], "file"));
-  // These independently initialized one-disk nodes have distinct instance ids.
-  // Combining those current records must fail closed as foreign disks. This
-  // classifier test instead models an upgrade of pre-record directories, where
-  // the first combined start runs the pass without inventing a split history.
-  for (const auto& dir : dirs)
-    ASSERT_TRUE(fs::remove(fs::path(dir) / kDiskRingRecordName));
-  DiskCacheGroup::Options options;
-  options.cache_dirs = dirs;
-  options.capacity_bytes = 3ull << 30;
-  options.engine = "auto";
-  DiskCacheGroup group(options);
-  ASSERT_TRUE(group.Healthy()) << group.StartupError();
-  EXPECT_EQ(group.EngineName(), "mixed");
-  EXPECT_EQ(group.DiskEngineName(0), "slab");
-  EXPECT_EQ(group.DiskEngineName(1), "log");
-  EXPECT_EQ(group.DiskEngineName(2), "file");
-  // Each value was originally written by a one-disk node. After the upgrade
-  // pass only the value whose home is its current three-disk ring member
-  // remains; the other two are deliberately not served from their old nodes.
-  const BlockKey key{0x7100, 0x7200};
-  for (size_t i = 0; i < dirs.size(); ++i)
-    EXPECT_EQ(group.DiskObjects(i), group.DiskIndexOf(key) == i ? 1u : 0u);
-}
-
-TEST_F(DiskGroupTest, ClassificationRaceCannotHideSlabLogConflict) {
-  const auto dirs = Dirs(2);
-  ASSERT_TRUE(CreateActualStore(dirs[0], "slab"));
-  ASSERT_TRUE(CreateActualStore(dirs[1], "log"));
+// Slab data that appears after the classification, before the log store
+// takes the directory, is still refused, and nothing is removed.
+TEST_F(DiskGroupTest, ClassificationRaceCannotHideSlabData) {
+  const auto dirs = Dirs(1);
+  ASSERT_TRUE(CreateActualStore(dirs[0], "log"));
   const auto before = TreeSnapshot(dirs[0]);
   DiskCacheGroup::Options options;
   options.cache_dirs = {dirs[0]};
   options.capacity_bytes = 1ull << 30;
   options.engine = "auto";
   options.after_classify_for_test = [&](const std::string& dir) {
-    // Deterministic handoff: classification saw slab, then an actual valid
-    // LSE superblock appears before the selected engine opens the root.
+    // Deterministic handoff: classification saw log, then a slab marker
+    // appears before the log engine opens the root.
     ASSERT_EQ(dir, dirs[0]);
-    ASSERT_TRUE(fs::copy_file(dirs[1] + "/lse_super",
-                              fs::path(dir) / "lse_super"));
+    std::ofstream(fs::path(dir) / "slab_meta") << "slab meta";
   };
   DiskCacheGroup group(options);
   EXPECT_FALSE(group.Healthy());
-  EXPECT_NE(group.StartupError().find("slab and log"), std::string::npos)
+  EXPECT_NE(group.StartupError().find("slab_meta"), std::string::npos)
       << group.StartupError();
   const auto after = TreeSnapshot(dirs[0]);
   for (const auto& original : before) {
@@ -2245,13 +1992,13 @@ TEST_F(DiskGroupTest, ClassificationRaceCannotHideSlabLogConflict) {
     ASSERT_NE(found, after.end()) << original.first;
     EXPECT_EQ(found->second, original.second) << original.first;
   }
-  EXPECT_TRUE(fs::exists(dirs[0] + "/lse_super"))
-      << "the new format was not hidden or removed";
+  EXPECT_TRUE(fs::exists(dirs[0] + "/slab_meta"))
+      << "the slab marker was not hidden or removed";
 }
 
 TEST_F(DiskGroupTest, DefaultAutoPersistsEveryDirectWriteAndRemove) {
-  // This deliberately clears the unit-test-wide file default and sets the
-  // retired experiment variable to a formerly disabling value.
+  // No engine asked for, and the retired experiment variable set to a
+  // formerly disabling value.
   ScopedUnsetEnv engine("DFKV_STORE_ENGINE");
   ScopedEnv old_gate("DFKV_LSE_EXPERIMENTAL", "0");
   const auto dirs = Dirs(1);

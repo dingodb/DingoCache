@@ -12,7 +12,7 @@ struct RetentionStats {
   uint64_t budget_bytes = 0;
   uint64_t protected_bytes = 0;
   uint64_t protected_slots = 0;
-  uint64_t extents_pinned = 0;   // slab: extents holding >= 1 protected resident
+  uint64_t extents_pinned = 0;   // log: segments holding >= 1 protected record
   uint64_t expired = 0;
   uint64_t evict_skipped = 0;
   uint64_t wheel_entries = 0;

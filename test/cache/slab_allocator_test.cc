@@ -2986,7 +2986,7 @@ TEST(SlabAllocatorRetainWheel, ExpiryLockHoldBench) {
           longest_hold_ms, std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - t0)
                                .count());
-      // As the store does between batches; see DiskSlabStore::ReclaimTick.
+      // As the store does between batches; see RamTier::ReclaimTick.
       if (more) std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
     const double total_ms = std::chrono::duration<double, std::milli>(

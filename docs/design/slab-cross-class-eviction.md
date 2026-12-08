@@ -1,5 +1,8 @@
 # Slab: fair eviction across size classes (STO-35)
 
+> Historical: the slab disk engine, and with it this balancer, was removed in
+> 2.50.
+
 Status: implemented behind `DFKV_SLAB_BALANCE` (default off), for the slab
 disk store only; measured (section 10). The on-disk format does not change.
 The RAM tier shares the allocator but does not call the balancer; it is a

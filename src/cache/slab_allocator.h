@@ -1,10 +1,10 @@
-/* SlabAllocator — media-agnostic slot lifecycle manager for the slab store.
+/* SlabAllocator — media-agnostic slot lifecycle manager for the RAM tier's
+ * arena.
  *
  * It owns the LAYOUT (extent, slot and byte offset) of fixed-size slots, not
- * the bytes themselves. DiskSlabStore and RamTier map each returned SlotRef to
- * their own physical medium and perform I/O outside this class. Keeping the
- * allocator pure logic makes its lifecycle, reclaim and recovery invariants
- * hermetically testable while sharing one policy across disk and RAM.
+ * the bytes themselves. RamTier maps each returned SlotRef to its arena and
+ * performs the copies outside this class. Keeping the allocator pure logic
+ * makes its lifecycle and reclaim invariants hermetically testable.
  *
  * The pool consists of equal-size extents. Each bound extent belongs to one
  * size class and is carved into uniform slots. A value is placed in the

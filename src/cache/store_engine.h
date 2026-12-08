@@ -1,8 +1,8 @@
 /* StoreEngine — the cache-node local storage backend interface.
  *
- * DiskCacheGroup routes a block to one backend per disk and defaults to
- * extent-slab DiskSlabStore on every construction path; file-per-block KVStore
- * is an explicit diagnostic fallback. The RDMA RangeDirect path and its asynchronous
+ * DiskCacheGroup routes a block to one backend per disk, the log-structured
+ * LogStore (tests substitute their own through the group's engine factory).
+ * The RDMA RangeDirect path and its asynchronous
  * RangeDirectPrep split are part of the interface. Prepared reads return one
  * move-only lease carrying descriptor and storage-pin ownership through the
  * asynchronous transport. */
@@ -26,13 +26,11 @@
 
 namespace dfkv {
 
-class DiskSlabStore;
 class KvNodeServer;
-class KVStore;
 class LogStore;
 
 // Move-only ownership returned by the cheap prep half of RangeDirect. The lease
-// owns the opened descriptor and, for slot-based engines, the storage pin that
+// owns the opened descriptor and, where the engine has one, the storage pin that
 // prevents reuse while an asynchronous read is outstanding. Moving transfers
 // both resources; destruction closes/releases them exactly once. A lease with a
 // storage action must be destroyed before its owning StoreEngine.
@@ -74,8 +72,6 @@ class ReadLease {
   size_t value_len = 0;
 
  private:
-  friend class DiskSlabStore;
-  friend class KVStore;
   friend class LogStore;
   using ReleaseFn = void (*)(void* owner, uint64_t token) noexcept;
   // `where`: the engine's own name for the copy the lease reads (the log
@@ -376,11 +372,6 @@ class StoreEngine {
   // is open and the node is about to serve. Engines without the distinction
   // are active from construction. False if the engine cannot serve.
   virtual bool Activate() { return true; }
-  // Slab's persisted activation epoch, observed before this open could activate
-  // it, and its current value after activation. Engines without such an epoch
-  // report zero; DiskCacheGroup applies the checks only to slab engines.
-  virtual uint64_t OpenRunEpoch() const { return 0; }
-  virtual uint64_t CurrentRunEpoch() const { return 0; }
 
   virtual Status Cache(const BlockKey& key, const void* data, size_t len) = 0;
   virtual Status CacheDirect(const BlockKey& key, char* data, size_t len,
@@ -389,7 +380,7 @@ class StoreEngine {
   // engine may amortize its lock round-trips and submit the payload writes
   // together (the RAM-tier flusher's small-object drain is IOPS-bound at one
   // synchronous write per key). Default: per-item loop -- engines without a
-  // batch win (file engine) inherit correct behavior.
+  // batch win inherit correct behavior.
   struct CacheBatchItem {
     BlockKey key;
     char* data;
@@ -435,8 +426,7 @@ class StoreEngine {
   virtual Status Lookup(const BlockKey& key, ValueMetadata* out) const = 0;
   virtual Status Remove(const BlockKey& key) = 0;
   // Makes the REMOVEs returned so far durable across a power loss. The log
-  // engine's REMOVE already is; the slab store does not survive a power loss
-  // warm (its run identity resets it). False if it could not.
+  // engine's REMOVE already is. False if it could not.
   virtual bool SyncRemovals() { return true; }
   // Calls `fn` for every committed key, under the engine's own locks: `fn`
   // must not call into the engine. For a pass before the store serves.
@@ -477,8 +467,8 @@ class StoreEngine {
   virtual uint64_t MaxValueBytes() const { return UINT64_MAX; }
 
   // Engine-neutral views, so that the disk group and the metrics need not know
-  // which engine a disk runs. EngineName: "slab", "file", ...; the name the
-  // per-disk engine metric reports.
+  // which engine a disk runs. EngineName: "log", ...; the name the per-disk
+  // engine metric reports.
   virtual const char* EngineName() const { return "unknown"; }
   virtual RetentionStats GetRetentionStats() const { return {}; }
   // Metrics of this engine alone (the log engine's dfkv_lse_* family),

@@ -9,17 +9,14 @@
 // split, and a test binary run by hand gets the same environment as under
 // ctest.
 //
-// DFKV_STORE_ENGINE=file: tests that do not ask for an engine use the file
-// backend, so a full run does not create 1 GiB slab extents in /tmp.
-// DFKV_SLAB_WRITE=buffered: a slab store built through the disk group writes
-// buffered; the tests of direct writes ask for them.
+// DFKV_SLAB_WRITE=buffered: a log store built through the disk group writes
+// its segments buffered; the tests of direct writes ask for them.
 
 #include <cstdlib>
 
 namespace {
 struct UnitTestDefaults {
   UnitTestDefaults() {
-    ::setenv("DFKV_STORE_ENGINE", "file", /*overwrite=*/0);
     ::setenv("DFKV_SLAB_WRITE", "buffered", /*overwrite=*/0);
   }
 };

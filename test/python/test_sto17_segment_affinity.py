@@ -362,7 +362,7 @@ class Ring:
             node_data.mkdir(parents=True)
             server = self.processes.launch(node_id, [
                 str(self.args.server), "--dir", str(node_data), "--port", str(port),
-                "--cap", str(CAP_BYTES), "--store-engine", "file",
+                "--cap", str(CAP_BYTES),
                 "--mds", self.mds_endpoint, "--group", GROUP, "--id", node_id,
                 "--advertise", f"127.0.0.1:{port}", "--metrics-port", "0",
                 "--metrics-bind", "127.0.0.1", "--mds-registration-timeout-ms", "10000",

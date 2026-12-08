@@ -22,7 +22,7 @@
 **健康态**：稳态热工作集下应 ≈ 100%（实测清环 99.8%）。环级真值看 [METRICS.md](METRICS.md) §3.2 的 `dfkv_mds_group_*` 系列（每环容量/水位/`hits_sum`/`misses_sum`，来自 MDS 聚合心跳，比逐节点 scrape 更快定位整环塌陷）。
 
 **失败模式与判读**：
-- **环写满 → 命中率断崖归零**：`dfkv_used_bytes / cap > ~0.95` 且 `dfkv_evictions_total` 与写入量同步暴涨 = 满环自噬（刚写的热页被逐出）。**修**：容量水位（`DFKV_SLAB_EVICT_HIGH_PCT` 默认 92 / `DFKV_SLAB_EVICT_LOW_PCT` 默认 88，看 `dfkv_slab_watermark_evictions_total` 是否在动）+ 别让环写满。
+- **环写满 → 命中率断崖归零**：`dfkv_used_bytes / cap > ~0.95` 且 `dfkv_evictions_total` 与写入量同步暴涨 = 满环自噬（刚写的热页被逐出）。**修**：别让环写满（加容量或节点）；LSE 的回收看 `dfkv_lse_*` 的 cleaner 与 relocation 指标是否在动。
 - **identity 不一致**：环不满但命中率低 → 对齐 exact runtime model identity 和 canonical object-key 坐标；任何 namespace/key 差异都是 cold miss。
 - **identity 相同但 layout 不同**：若命中后 shape/内容异常，同一 namespace+key 被不同 dtype/page/shape/layout 复用；这是 type-safety violation。停止混写，bump source-controlled raw-layout ID，并同时发布所有 writer/reader。
 

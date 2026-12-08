@@ -12,13 +12,14 @@ for b in dfkv_server dfkv_mds dfkvctl dfkv_bench dfkv_smoke \
 done
 echo "version smoke OK"
 "$BUILD/dfkv_server" --help | grep -q \
-  'slab | file | auto | log (default auto: empty=log, existing kept)'
+  'auto | log, the log-structured engine (slab and file were removed)'
 
 D=$(mktemp -d)
 mkdir "$D/cache"
 : > "$D/srv.out"   # pre-create so the awk below can't fail on a missing file under `set -e`
-# --store-engine "" is not absence: it must clear the inherited slab override
-# and resolve auto on this fresh root. -u DFKV_LOG keeps shutdown INFO lines.
+# --store-engine "" is not absence: it must clear an inherited (removed) slab
+# selection and resolve auto on this fresh root. -u DFKV_LOG keeps shutdown
+# INFO lines.
 env -u DFKV_SLAB_WRITE -u DFKV_LOG DFKV_STORE_ENGINE=slab \
   "$BUILD/dfkv_server" --dir "$D/cache" --port 0 --cap 1073741824 \
   --store-engine "" >>"$D/srv.out" 2>&1 &
@@ -40,7 +41,7 @@ P=""
 for i in $(seq 1 100); do P=$(awk '/PORT/{print $2}' "$D/srv.out" 2>/dev/null || true); [ -n "$P" ] && break; sleep 0.05; done
 [ -n "$P" ] || { echo "server did not report PORT"; cat "$D/srv.out"; exit 1; }
 [ -f "$D/cache/lse_super" ] && [ -f "$D/cache/lse_journal" ] || {
-  echo "--store-engine empty did not reset inherited slab and create LSE metadata"
+  echo "--store-engine empty did not clear the inherited engine and create LSE metadata"
   cat "$D/srv.out"
   exit 1
 }
@@ -95,7 +96,7 @@ done_line=$(grep -n 'dfkv_server shut down cleanly' "$D/srv.out" | head -1 | cut
 : > "$D/srv2.out"
 # This start also carries environment values that are not numbers and the log
 # level as --help spells it: it must come up all the same (checked below).
-env -u DFKV_STORE_ENGINE -u DFKV_SLAB_WRITE -u DFKV_SLAB_WARM_RESTART \
+env -u DFKV_STORE_ENGINE -u DFKV_SLAB_WRITE \
   DFKV_TCP_MAX_CONNS=-3 DFKV_TCP_IO_TIMEOUT_S=60s DFKV_RAM_RECLAIM_MS=abc \
   "$BUILD/dfkv_server" \
   --dir "$D/cache" --port 0 --cap 1073741824 --log WARN >>"$D/srv2.out" 2>&1 &
@@ -165,46 +166,45 @@ mkdir "$D/unopened"
 rc=0; timeout 10s "$BUILD/dfkv_server" --dir "$D/unopened" --cap 1073741824 --port 0 \
   --mds 127.0.0.1:1 >/dev/null 2>&1 || rc=$?
 [ "$rc" = 1 ] || { echo "dfkv_server --mds without --id: expected exit 1, got $rc"; exit 1; }
-[ ! -e "$D/unopened/slots.tbl" ] || { echo "--mds without --id opened the cache directory"; exit 1; }
+[ ! -e "$D/unopened/lse_super" ] || { echo "--mds without --id opened the cache directory"; exit 1; }
 echo "strict-args smoke OK"
-# Invalid slab geometry must refuse startup, and the explicit flag must beat a
-# conflicting file environment. A hidden fallback would run until timeout 124.
-mkdir "$D/invalid-slab"
-rc=0
-DFKV_STORE_ENGINE=file timeout 3s "$BUILD/dfkv_server" \
-  --dir "$D/invalid-slab" --port 0 --cap 1073741825 \
-  --store-engine slab >/dev/null 2>&1 || rc=$?
-[ "$rc" = 1 ] || {
-  echo "invalid default slab geometry: expected exit 1, got $rc"
-  exit 1
-}
-[ ! -d "$D/invalid-slab/blocks" ] || {
-  echo "invalid slab geometry silently fell back to file"
-  exit 1
-}
-echo "slab-default fail-closed smoke OK"
+# The removed engines refuse to start, before the directory is touched; the
+# explicit flag beats an environment that asks for the log engine.
+mkdir "$D/removed-engine"
+for engine in slab file; do
+  rc=0
+  DFKV_STORE_ENGINE=log timeout 3s "$BUILD/dfkv_server" \
+    --dir "$D/removed-engine" --port 0 --cap 1073741824 \
+    --store-engine "$engine" >"$D/removed-engine.out" 2>&1 || rc=$?
+  [ "$rc" = 1 ] || {
+    echo "--store-engine $engine: expected exit 1, got $rc"
+    cat "$D/removed-engine.out"
+    exit 1
+  }
+  grep -q "removed in 2.50" "$D/removed-engine.out" || {
+    echo "--store-engine $engine: the refusal does not say why"
+    cat "$D/removed-engine.out"
+    exit 1
+  }
+  [ -z "$(ls -A "$D/removed-engine")" ] || {
+    echo "--store-engine $engine: the refused start wrote to the directory"
+    exit 1
+  }
+done
+echo "removed-engine smoke OK"
 
 # A cache node configured for MDS must exit fail-closed instead of remaining an
 # active, permanently-unready data listener when its first registration cannot
 # succeed. exit 124 would mean GNU timeout killed a hung daemon.
 mkdir "$D/unregistered"
 rc=0
-DFKV_STORE_ENGINE=file timeout 5s "$BUILD/dfkv_server" \
-  --dir "$D/unregistered" --port 0 --cap 1048576 \
+timeout 5s "$BUILD/dfkv_server" \
+  --dir "$D/unregistered" --port 0 --cap 1073741824 \
   --mds 127.0.0.1:1 --group deadline-smoke --id deadline-node \
   --advertise 127.0.0.1:28000 --mds-registration-timeout-ms 1000 \
   >"$D/unregistered.out" 2>&1 || rc=$?
 [ "$rc" = 1 ] || {
   echo "dfkv_server first-registration deadline: expected exit 1, got $rc"
-  exit 1
-}
-grep -qE 'DFKV_STORE_ENGINE[[:space:]]*= file[[:space:]]+[(]env[)]' \
-  "$D/unregistered.out" || {
-  echo "DFKV_STORE_ENGINE=file did not select the diagnostic file engine"
-  exit 1
-}
-[ ! -f "$D/unregistered/slots.tbl" ] || {
-  echo "explicit file engine unexpectedly created slab metadata"
   exit 1
 }
 echo "MDS first-registration deadline smoke OK"
@@ -415,9 +415,7 @@ echo "mds etcd-probe smoke OK"
 # pre-fault itself is given up is proven by a unit test).
 kill $PID 2>/dev/null || true
 wait $PID 2>/dev/null || true
-# These crash/cancel cases assert slab-specific markers and metrics. Keep the
-# backend explicit now that an unset selector defaults to auto on a fresh root.
-SRV_ENV=(env -u DFKV_SLAB_WRITE -u DFKV_SLAB_WARM_RESTART -u DFKV_LOG DFKV_STORE_ENGINE=slab)
+SRV_ENV=(env -u DFKV_STORE_ENGINE -u DFKV_SLAB_WRITE -u DFKV_LOG)
 mkdir "$D/c1"
 : > "$D/c1.out"
 "${SRV_ENV[@]}" "$BUILD/dfkv_server" --dir "$D/c1" --port 0 --cap 1073741824 >>"$D/c1.out" 2>&1 &
@@ -465,38 +463,34 @@ fi
 
 # A start is held in place without timing: the second directory's
 # initialization marker is a FIFO, on which the open blocks until somebody
-# opens the other end (and then fails: a FIFO is no marker). The first disk
-# is open by then.
+# opens the other end (and then fails: where its segments directory goes
+# there is a file). The first disk is open by then.
 mkdir "$D/c2"
-mkfifo "$D/c2/slab_initializing"
+mkfifo "$D/c2/lse_initializing"
+: > "$D/c2/segments"
 
 # Killed (SIGKILL) while it is held there: a disk that has been opened but is
 # not serving yet has not been marked in use, so the next start is a clean
-# one and has the data even with DFKV_SLAB_WARM_RESTART=off.
+# one and has the data.
 : > "$D/killed.out"
 "${SRV_ENV[@]}" "$BUILD/dfkv_server" --dir "$D/c1,$D/c2" --port 0 --cap 2147483648 >>"$D/killed.out" 2>&1 &
 PID=$!
 opened=""
 for i in $(seq 1 400); do
-  grep -q "slab $D/c1: opened in" "$D/killed.out" 2>/dev/null && { opened=1; break; }
+  grep -q "log $D/c1: opened in" "$D/killed.out" 2>/dev/null && { opened=1; break; }
   sleep 0.05
 done
 [ -n "$opened" ] || { echo "the first disk did not open"; cat "$D/killed.out"; exit 1; }
 kill -KILL $PID
 wait $PID 2>/dev/null || true
 : > "$D/c1k.out"
-"${SRV_ENV[@]}" DFKV_SLAB_WARM_RESTART=off "$BUILD/dfkv_server" --dir "$D/c1" --port 0 --cap 1073741824 >>"$D/c1k.out" 2>&1 &
+"${SRV_ENV[@]}" "$BUILD/dfkv_server" --dir "$D/c1" --port 0 --cap 1073741824 >>"$D/c1k.out" 2>&1 &
 PID=$!
 P=""
 for i in $(seq 1 100); do P=$(awk '/PORT/{print $2}' "$D/c1k.out" 2>/dev/null || true); [ -n "$P" ] && break; sleep 0.05; done
 [ -n "$P" ] || { echo "server did not report PORT after a killed start"; cat "$D/c1k.out"; exit 1; }
 got=$("$BUILD/dfkvctl" --members "n=127.0.0.1:$P" --namespace "dfkv/smoke" get kept || true)
 [ "$got" = "v-kept" ] || { echo "value lost by a start that was killed before it served: '$got'"; cat "$D/killed.out" "$D/c1k.out"; exit 1; }
-"$BUILD/dfkvctl" stat "127.0.0.1:$P" | grep -Eq '^dfkv_slab_unclean_resets_total(\{[^}]*\})? 0$' || {
-  echo "the start after a killed start reset the cache"
-  cat "$D/killed.out" "$D/c1k.out"
-  exit 1
-}
 kill -TERM $PID
 rc=0; wait $PID || rc=$?
 [ "$rc" = 0 ] || { echo "dfkv_server after SIGTERM: expected exit 0, got $rc"; cat "$D/c1k.out"; exit 1; }
@@ -510,12 +504,12 @@ echo "killed-start smoke OK"
 PID=$!
 opened=""
 for i in $(seq 1 400); do
-  grep -q "slab $D/c1: opened in" "$D/cancel2.out" 2>/dev/null && { opened=1; break; }
+  grep -q "log $D/c1: opened in" "$D/cancel2.out" 2>/dev/null && { opened=1; break; }
   sleep 0.05
 done
 [ -n "$opened" ] || { echo "the first disk did not open"; cat "$D/cancel2.out"; exit 1; }
 kill -TERM $PID
-timeout 10 bash -c ': > "$1"' _ "$D/c2/slab_initializing" || {
+timeout 10 bash -c 'cat "$1" >/dev/null' _ "$D/c2/lse_initializing" || {
   # Nobody was reading: the server is not where this test put it, and may be
   # blocked for good. It is killed, not waited for.
   kill -KILL $PID 2>/dev/null || true
@@ -548,13 +542,5 @@ for i in $(seq 1 100); do P=$(awk '/PORT/{print $2}' "$D/c1b.out" 2>/dev/null ||
 [ -n "$P" ] || { echo "server did not report PORT after a cancelled start"; cat "$D/c1b.out"; exit 1; }
 got=$("$BUILD/dfkvctl" --members "n=127.0.0.1:$P" --namespace "dfkv/smoke" get kept)
 [ "$got" = "v-kept" ] || { echo "value lost across a cancelled start: '$got'"; cat "$D/c1b.out"; exit 1; }
-stat_out=$("$BUILD/dfkvctl" stat "127.0.0.1:$P")
-{ echo "$stat_out" | grep -Eq '^dfkv_slab_unclean_resets_total(\{[^}]*\})? 0$' &&
-  echo "$stat_out" | grep -Eq '^dfkv_slab_warm_restarts_total(\{[^}]*\})? 0$'; } || {
-  echo "the start after a cancelled start was not a clean start"
-  echo "$stat_out" | grep -E 'unclean|warm' || true
-  cat "$D/cancel.out" "$D/cancel2.out" "$D/c1b.out"
-  exit 1
-}
 echo "cancelled-start smoke OK"
 # The server of the last check is left to the EXIT trap, like the one before.

@@ -729,7 +729,7 @@ class VariantRun4:
             env = {**os.environ, **self.server_env()}
             argv = [
                 str(self.args.server), "--dir", str(data), "--port", str(port),
-                "--cap", str(c35.CAP_BYTES), "--store-engine", "file",
+                "--cap", str(c35.CAP_BYTES),
                 "--mds", self.mds_endpoint, "--group", self.group,
                 "--id", node_id, "--advertise", f"127.0.0.1:{port}",
                 "--metrics-port", "0", "--metrics-bind", "127.0.0.1",

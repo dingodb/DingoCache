@@ -98,8 +98,8 @@ mkdir -p /mnt/disk1/dfkv /mnt/disk2/dfkv /mnt/disk3/dfkv
 **容量和盘不能在线调整。** `--cap`（总量，按盘均分）自带 LRU 自限；设保守值，确认
 `现网用量 + dfkv cap + 预留 < 物理总量`。
 
-`--cap` 与 `--dir` 列表决定每盘容量，slab 把几何写进每盘的 `slab_meta`；几何不符拒绝
-启动。改 `--cap` 仍需停服务并清空全部缓存目录。盘内环使用 `--dir` 的规范化绝对路径
+`--cap` 与 `--dir` 列表决定每盘容量。改 `--cap` 需停服务重启：log 引擎在激活时按新容量
+增减段（启动日志 `grown from` / `shrunk from`）。盘内环使用 `--dir` 的规范化绝对路径
 （解析符号链接和多余尾斜杠）；同一目录的两种拼写会按重复目录拒绝，不能再形成两个盘。
 每个缓存目录的 `.dfkv-ring` 持久保存节点实例、成员、权重和运行 epoch；它们在服务前
 完成清扫、删除持久化及原子写盘，不是可以随手清理的临时文件。
@@ -108,18 +108,12 @@ mkdir -p /mnt/disk1/dfkv /mnt/disk2/dfkv /mnt/disk3/dfkv
 并清掉不属于当前 home 的旧值，缺席过一轮的有数据盘回归时清空该盘，避免已删除或覆盖的
 值复活。有效记录即使所在盘目前为空也参与节点身份判定，外来盘不能只凭自己的数据与记录
 取得权威。已被历史成员记录命名、却缺失/损坏或版本不兼容的盘记录表明连续性不可证明，
-此时清空本次打开中有数据的盘（file/slab/log 均适用），而不是把其他盘的多数当成无事发生。
+此时清空本次打开中有数据的盘，而不是把其他盘的多数当成无事发生。
 唯一例外是从未在任何有效历史成员列表中出现、且无数据无记录的新空目录，可正常加入并清扫。
 
 升级到带记录的版本会产生一次清扫；规范绝对路径且无软链的配置不会因字符串规范化额外搬
-key。接受全量冷启动时可显式设 `DFKV_DISK_RING_CHANGE=reset`，没有 `skip`。文件引擎清扫会
-在记录发布前同步删除目录。降级到不识别记录的版本前，按有意的旧版兼容步骤先移走每份
-`.dfkv-ring` 和 `.dfkv-ring.tmp`；不要只移走部分盘后再期间改成员。若发现任一已选节点的
-slab epoch 与打开时读到的 epoch 不符，节点没有足够信息区分孤立的部分记录发布、部分激活
-和更晚的旧版服务，因此会清空本次打开中**所有有数据的 slab**，而不只移动过 epoch 的盘。
-这包括未参与后续激活的盘，也包括仅仅在两次记录发布之间中断、实际未服务请求的孤立情景；
-这是有意的保守缓存丢失，绝不承诺这种中断一定保留 warm cache。
-换一块坏盘不在成员变更之列：目录列表和 `--cap` 保持不变，把新盘挂到原路径（空目录），
+key。接受全量冷启动时可显式设 `DFKV_DISK_RING_CHANGE=reset`，没有 `skip`。降级到不识别记录的版本前，按有意的旧版兼容步骤先移走每份
+`.dfkv-ring` 和 `.dfkv-ring.tmp`；不要只移走部分盘后再期间改成员。换一块坏盘不在成员变更之列：目录列表和 `--cap` 保持不变，把新盘挂到原路径（空目录），
 重启后只有这块盘是空的，其余盘的数据保留。
 
 ## 2b. MDS 层：etcd + dfkv_mds
@@ -265,7 +259,7 @@ test -e /etc/dfkv/tenant-quotas ||
 ```
 
 
-`/etc/systemd/system/dfkv.service`（参考**一台生产节点的配置**映射到 v2.0.0 大生产参数：**v1.37 生产开了什么现阶段保留什么**；**v2 才落地的能力（SYS_URING/CONVoy 合并/监听加固/slab 水位线）设置为 drop-in 注释默认留**。更小形（单 HCA、无 RAM tier）只需对 `--rdma-dev`、`--ram-tier`/`--ram-tier-bytes` 做减法）：
+`/etc/systemd/system/dfkv.service`（参考**一台生产节点的配置**映射到 v2.0.0 大生产参数：**v1.37 生产开了什么现阶段保留什么**；**v2 才落地的能力（SYS_URING/CONVoy 合并/监听加固）设置为 drop-in 注释默认留**。更小形（单 HCA、无 RAM tier）只需对 `--rdma-dev`、`--ram-tier`/`--ram-tier-bytes` 做减法）：
 
 > **生产配置 (v1.37-1.40) → v2.0.0 映射关系**：
 > | 项 | 生产 (v1.37/1.40) | 本示例 (v2.0.0) | 变动 |
@@ -277,7 +271,6 @@ test -e /etc/dfkv/tenant-quotas ||
 > | SERVER_URING | 开，depth=32 | 默认关，经 drop-in 打开（须编 `-DDFKV_WITH_URING`） | v2 保留 |
 > | READ_COALESCE | 开 | 默认关，经 drop-in 打开（TCP 端共读 convoy） | v2 新增 |
 > | 监听加固 | — | `DFKV_TCP_FIRST_REQ_MS=30000` + `DFKV_METRICS_MAX_CONNS=64` | PR#240 新增 |
-> | slab 驱逐水位 | — | `DFKV_SLAB_EVICT_HIGH_PCT=92` / `LOW_PCT=88` | v2 新增（默认 92/88，显式解释为风控用途） |
 > | systemd Timeout | `TimeoutStartSec=600` / `TimeoutStopSec=600` | 同上 | **大 arena 的预触页在启动时占时间**（4K 页时实测 192 GiB 约 39–47 秒，启动到就绪约 54 秒；拿到透明大页时只要几秒，但大页是尽力而为的，超时仍按 4K 页的耗时来定，并留余量），systemd 默认 90s 对更大的 arena 不够，要与 arena 大小同步扩大。arena 不再整块注册到各 rail，启动和停止各少一段随 arena 大小和 rail 数增长的时间 |
 > | OOM | `OOMScoreAdjust=-500` | 保留 | 一致 |
 > | tenant quota | `DFKV_TENANT_QUOTAS_FILE` + default=0 | 保留 | 一致 |
@@ -308,22 +301,18 @@ Environment=DFKV_RDMA_NUMA=1
 # 解析结果经 `dfkv_tcp_first_req_ms` gauge 上报（METRICS.md §3.1）。
 Environment=DFKV_TCP_FIRST_REQ_MS=30000
 Environment=DFKV_METRICS_MAX_CONNS=64
-# slab 满环自噬第一道防线：水位线 92% 主动驱逐到 88% 保留 headroom（默认两行已在默认启用，
-# 本行显式解释. high=0 关）。对应)--;
-#Environment=DFKV_SLAB_EVICT_HIGH_PCT=92
-#Environment=DFKV_SLAB_EVICT_LOW_PCT=88
 # 0/unset = unlimited. If FILE is configured it must exist and parse strictly.
 Environment=DFKV_TENANT_QUOTAS_FILE=/etc/dfkv/tenant-quotas
 Environment=DFKV_TENANT_DEFAULT_QUOTA_BYTES=0
 # --port = TCP(bootstrap+TCP数据) 端口; --rdma-port = RDMA bootstrap 端口; --rdma-dev = 数据面 RDMA 设备
 # --metrics-port = 可选 Prometheus /metrics（缺省=不开端口；--id/--group 成为指标标签）;
 #   --metrics-bind <addr> 绑定监听地址（缺省 0.0.0.0）
-# 此示例不设置 --store-engine/DFKV_STORE_ENGINE：resolved 默认 auto；空目录用 log，已有目录保留原引擎。
+# 此示例不设置 --store-engine/DFKV_STORE_ENGINE：只有 log 引擎（slab 与 file 已在 2.50 移除）。
 # 两个 <size> 按本机填十进制字节数：
 #   --ram-tier-bytes：能长期锁给 dfkv 的内存（启动时整块预触页并锁住），扣掉系统、
 #     推理进程和其他服务需要的部分，并与下面的 MemoryMax、TimeoutStartSec 一起调；
-#   --cap：全部 --dir 的总容量（按盘均分），取各盘文件系统可用空间之和，减去每盘
-#     slots.tbl（约为该盘容量的 1/16384）和运维预留。
+#   --cap：全部 --dir 的总容量（按盘均分），取各盘文件系统可用空间之和，减去
+#     运维预留。
 ExecStart=/usr/local/bin/dfkv_server \
   --dir /mnt/disk1/dfkv,/mnt/disk2/dfkv,/mnt/disk3/dfkv \
   --port 28000 --rdma-port 28001 \
@@ -395,50 +384,12 @@ WantedBy=multi-user.target
 
 
 > **存储/加速开关（见 [ARCHITECTURE.md](ARCHITECTURE.md) §5–7）。解析顺序为 flag > 环境变量 > `auto`；运行时真值经 `dfkvctl ring` INFO 列（`engine=`/`wr=`/`ram=`）和 `dfkv_build_info{engine,write_mode}` 审计。**
-> - `--store-engine slab|file|auto|log`：不设置 flag/env 时所有 store/server 路径默认 `auto`，空目录创建 `log`，已有 file/slab/log 目录按真实元数据继续原引擎。显式选择与目录格式冲突、slab/log 混合或未知内容都拒绝启动，不转换、不删除、不静默 fallback；选项与环境变量仍按 flag 优先。旧 `DFKV_LSE_EXPERIMENTAL` 不再控制可用性。新建 log 目录不写 development bit；已有 development-format superblock 以不支持格式拒绝，借助真实 magic/CRC/version/feature 检查，绝不就地转换。slab = extent 池 + sparse `slots.tbl` + dirty/clean epoch。**早期格式→v3 tenant-scoped slab 必须使用空缓存目录**；容量、格式或几何不符同样拒绝。`file` 的 48 字符 tenant+object 文件名仅作显式诊断/回滚。
-> - **slab 首次初始化中断**：新版从空目录建仓前落盘 `slab_initializing`。
->   仅当该标记与请求几何一致、`slab_state` 尚不存在、`slots.tbl` 全零且
->   每个已存在的 extent 形状正确时，重启才补建缺失文件；原文件不截断。
->   已有业务数据、未知文件、无标记的半成品以及几何不符都拒绝自动恢复。
->   启动错误包含失败系统调用的 `errno`；遇到 `EMFILE` 先核进程的软
->   `RLIMIT_NOFILE`（systemd 为 `LimitNOFILE`），再复核同一 store。
->   不得仅凭“像空仓”删除旧目录，也不得用提高 FD 上限掩盖非 FD 错误。
-> - `--slab-write direct|buffered`（默认 `direct`）：slab 数据面使用 O_DIRECT；文件系统不支持时整店回退 bounded buffered，以 `wr=` 上报真值。
+> - `--store-engine auto|log`：唯一的存储引擎是 log-structured engine（LSE），不设置 flag/env 等同 `auto`。slab 与 file 引擎已在 2.50 移除：`--store-engine slab|file` 拒绝启动；目录里有 slab 或 file 引擎的数据、slab/log 混合或未知内容也拒绝启动，不转换、不删除，日志说明原因；要改用 LSE，清空该目录后重启（缓存冷启动）。旧 `DFKV_LSE_EXPERIMENTAL` 不再控制可用性。已有 development-format superblock 以不支持格式拒绝，借助真实 magic/CRC/version/feature 检查，绝不就地转换。
+> - `--slab-write direct|buffered`（默认 `direct`）：LSE 段文件使用 O_DIRECT；文件系统不支持时该盘回退 buffered。名字沿用 slab 引擎时代。
 > - `--ram-tier on`（默认关）：arena 内对象走 RDMA 零拷贝。`--ram-write-mode writeback|writearound`（默认 `writeback`）选择 PUT 先入 RAM 后落盘，或直接盘写、读时晋升。`writeback` 默认在数据进入可读且 flush-pinned 的 RAM slot 后返回 `kOk`。达到正的 `DFKV_RAM_ACK_HIGH_WATERMARK_PCT`（默认 80）时，只拒绝尚无 owner 的新 key，返回 `kCacheFull`，不转为直接盘写。已有同 key 请求仍加入首写者的完成结果；水位设为 0 保留强制 disk-ACK 语义。需要所有 PUT 都等待持久化时设置 `DFKV_PUT_ACK_MODE=disk`。`--ram-tier-bytes` 限定总预算；超 extent 对象仍受 dedicated allocation 预算约束。显式启用 RAM 后，分配或 NUMA 模式失败会拒绝启动。
 > - `--ram-tier-numa interleave|off`（默认 `interleave`）：这是当前完整 mode 集；不接受数字 node ID。arena 预触并绑策略，须核 `MemoryMax`。
 > - `--ram-flush-threads <n>` / `DFKV_RAM_FLUSH_THREADS`：请求值会提高到至少 shard 数，多盘时至少 2×shard 数；实际值由 `dfkv_ram_flush_threads` 报告（默认请求=4×盘数，上限 16）。刷盘按目标盘分队列：一个 flush 批次只含一块盘的对象，同一 shard 里一块盘同时最多占用 flush 线程数减一，一块挂住的慢盘不拖住其他盘的刷盘（每 shard 只有 2 个 flush 线程时，两块盘同时挂住仍可能占满这个 shard 的全部线程）；RAM-ACK 下一块盘的脏数据最多占脏水位的 2/盘数，到了只拒绝这块盘的新 key。
-> - 微调项（env only）：`DFKV_SLAB_TABLE_SYNC_MS` 控制运行期对 `slots.tbl` 的周期同步（0=关）。默认 `DFKV_SLAB_WARM_RESTART=boot` 时 100 ms，`auto` 时 5 s，`off` 时关：`off` 在非干净退出后一律清零，`auto` 只在内核和挂载都没变（页缓存还在）时保留表，两者的恢复都不依赖 100 ms 的同步；`auto` 留下 5 s 一次的慢同步，是为了在运行期间就发现表的后台回写错误（EIO），不必等到停止或重启时的同步才发现（错误只报一次，回写失败的页也可能随之丢掉，之后再读到的就是旧记录）。干净停止和 extent 改绑时表照常同步。
-> - 非干净退出后的处理（env only）：`DFKV_SLAB_WARM_RESTART=off|auto|boot`，默认 `off`。
->   - `off`：非干净退出后一律清零，等同 2.35。
->   - `auto`：进程被杀（停止超时、OOM）而内核没重启时保留缓存，其余情况清零。要同时满足：`slab_state` 里记录的 boot id、挂载唯一 ID（内核 6.8 起提供）和目录 inode 都没变；`/dev/shm` 里有上次运行留下的可信令牌；文件系统是 xfs、ext4 或 tmpfs；启动时对表和各 extent 的同步没有报错。
->   - `boot`：在 `auto` 的基础上，接受上次运行没有挂载唯一 ID 的情况（内核 6.8 以前）。这时"文件系统出错下线、没重启就重新挂载"只有在旧进程退出前察觉到时才拦得住（看到过 I/O 错误，或者正在同步表，两种情况令牌都已收回）；没察觉的话，最近一次表同步之后的记录写入、以及内核最近一次回写之后的带缓冲数据写入可能丢失。缓存盘出过文件系统错误后，用 `off` 启动一次再改回来。
->   - 可信令牌是 `/dev/shm`（必须是 tmpfs）里按缓存目录命名的小文件，随重启消失，不依赖缓存盘。服务端只在能为缓存担保期间持有它：恢复完成后建立；出现元数据 I/O 错误、每次同步表期间、服务端自身崩溃（SIGSEGV、SIGABRT 等）、保留缓存的启动尚未完成时都会收回。令牌不在就清零，所以 `/dev/shm` 被清理只会多清一次缓存。
->   - 进程在同步表期间被杀也会清零（令牌此时已收回）。`auto` 下默认 5 s 同步一次，被杀正好落在同步里的机会很小；`boot` 下同步每 `DFKV_SLAB_TABLE_SYNC_MS` 做一次，写入压力大或 extent 频繁改绑时占的时间比例会上升。清零的原因可以在启动日志里看到。带缓冲写过数据的运行，在关闭阶段同步 extent 期间被杀同样清零。
->   - 服务以普通用户运行且 logind 的 `RemoveIPC=yes` 时，该用户最后一个登录会话结束会清掉 `/dev/shm` 里的令牌，之后的非干净退出都会清零；用 root 或系统用户运行不受影响。`dfkv_slab_trust_tokens_held` 可以看当前有几块盘持有令牌。
->   - 容器里 `/dev/shm` 通常是容器（或 pod）私有的，容器重建后令牌消失，`auto` 和 `boot` 都等于 `off`；内核 6.8 及以上，容器每次启动或带挂载沙箱选项的 systemd 单元挂载唯一 ID 也会变。要在容器里保留缓存，需要把宿主机的 `/dev/shm` 挂进去，并且只在内核 6.8 以前用 `boot`。
->   - 一个缓存目录同时只能被一个进程打开（目录上有排他锁）。
->   - 建议先在个别节点开 `auto` 观察 `dfkv_slab_warm_restarts_total` 和启动日志，再推广。
-> - 微调项（env only）：`DFKV_SLAB_EVICT_HIGH_PCT` / `DFKV_SLAB_EVICT_LOW_PCT`
->   （默认 92 / 88；high=0 关）：越过 high 后按全局读写最近使用顺序回收 slot 到 low。
->   新键成功提交可在近期压力状态下重新触发回收；非活跃且连续 128 次无新提交观察后，历史压力失效。
->   每 tick 由 `DFKV_SLAB_EVICT_MAX_VICTIMS_PER_TICK`（默认 256，范围 1～1024）限制移除对象数，扫描上限为其 4 倍。旧 `DFKV_SLAB_EVICT_MAX_EXTENTS_PER_TICK` 不再读取，升级时须迁移配置。
->   **绝对余量（可选，默认不设）**：`DFKV_SLAB_EVICT_HEADROOM_BYTES` 设为非 0 时，high = 容量 − 余量，
->   low = high − `DFKV_SLAB_EVICT_BAND_BYTES`（默认余量的 1/4），优先于上面的百分比。下限：band 至少一个
->   extent（默认 1 GiB），余量至少两个 band（被下限抬高时打 INFO）。算出的 high 低于百分比给出的 high、
->   低于 band 或容量不够时，打 WARN 并沿用百分比（小盘上余量反而会比百分比留得多）。
->   `DFKV_SLAB_EVICT_HIGH_PCT=0`（关水位）时设了余量会重新打开水位回收，同样打 WARN。生效值记在配置快照
->   （`DFKV_SLAB_EVICT_HEADROOM_BYTES`、`DFKV_SLAB_EVICT_BAND_BYTES`，0 表示用百分比），每盘的 high/low
->   见 `dfkv_slab_disk_watermark_high_bytes` / `_low_bytes`。
->   为什么：92/88 让 8–12% 的容量常年空着（每 TiB 约 80–120 GiB），而余量只需盖住两次后台回收之间的写入；
->   单尺寸档的单元级测量里，余量小到水位回收不触发时，淘汰全部在分配路径完成，PUT p99 反而从 2.18 ms
->   降到 0.43 ms（水位回收每 tick 持锁 0.3–0.5 ms）。多尺寸档竞争下的效果还没测到。
->   建议：1 TiB 以上的盘可试 `DFKV_SLAB_EVICT_HEADROOM_BYTES=8589934592`（8 GiB）、
->   `DFKV_SLAB_EVICT_BAND_BYTES=2147483648`（2 GiB），即 high 只比容量低 8 GiB。先在个别节点上线，
->   对比前后的 `dfkv_slab_watermark_evictions_total`、`dfkv_slab_disk_watermark_high_observations_total`、
->   kCacheFull 与 `put_busy`、PUT p99。**默认值只在有了真实部署的这组观测之后才会改。**
-> - `--slab-reclaim-ms <n>` / `--ram-reclaim-ms <n>`（默认 50 / 10，`0`=关）：后台预回收和类再平衡。类再平衡抢占（`StealFrom`）与 Put 的条带下限/兜底抢占（`StealExtentFor`）优先选空 extent，其次选驻留对象平均最久未访问的 extent（decayed read heat、useful bytes 仅作平手裁决），跳过 pinned extent；这是 extent 级取舍，混在大量旧对象中的少量新对象仍可能随整块淘汰；冷抢占（`StealColdExtentFor`）保持原有入驻年龄门槛与 heat/useful bytes 排序；后台类再平衡按写入字节（而非对象个数）判断冷 donor class；通常保留默认。
-> - `--slab-granularity <bytes>`（默认 1 MiB）：最小 slot 量子。现有 `slots.tbl` 的 format/geometry 不匹配会 fail closed；修改必须换空目录，服务不会原地冷重建或忽略旧数据。
-> - **`slots.tbl` 占用与预留**：每盘 `盘容量 / granularity × 64` 字节，在 `--cap` **之外**（默认 1 MiB 量子时约为容量的 1/16384）。启动时用 `fallocate` 整体预留，已分配齐的表不再处理；文件大小和 record 格式不变，旧版本仍可打开。**新建目录**：直接分配，文件系统放不下时该盘启动失败（`cannot reserve N bytes for slots.tbl ... No space left on device`）。**已有目录**（含旧版本写出的稀疏表）：始终照常启动；升级后首次启动补齐（日志 `reserved slots.tbl, N bytes (M were allocated)`），文件系统放不下时不拒绝启动，保持原先的惰性分配并在每次启动打一行 WARN `no room to reserve slots.tbl, X of N bytes are not allocated`——该盘仍有“文件系统写满时 store 终态故障”的风险，腾出 X 字节后重启即补齐。direct 模式下 extent 也在启动时整体分配；表与 extent 都预留成功后，在预留后原地覆盖写的文件系统（xfs、ext4）上 store 不会再因文件系统写满而失败，其他文件系统（写时复制、tmpfs 等）不作此保证；buffered 模式（`--slab-write buffered` 或文件系统不支持 O_DIRECT）的 extent 仍按写入惰性分配，文件系统写满时对应 PUT 失败（store 不因此进入终态故障），容量规划仍须保证 `--cap` 加 `slots.tbl` 不超过文件系统可用空间。不支持 `fallocate` 的文件系统打一行 WARN 并保持原先的惰性分配。
+> - `--ram-reclaim-ms <n>`（默认 10，`0`=关）：RAM 层后台预回收和类再平衡，通常保留默认。
 > - `--put-inflight-limit <n>`（默认 0=关）：在 RAM 接纳或直接盘写之前原子限制前台 PUT 并发；超限返回 `kCacheFull`，不接纳数据、不进入 peer cooldown。TCP 与 RDMA direct PUT 共用此门；后台 flusher 不受限制。已接纳写入和同 key 重复请求仍等待原写入的终态，不以超时将另一份 payload 送入盘写路径。该参数限制接纳量，不是磁盘 I/O 超时保证。
 > - `--tcp-max-conns <n>` / `DFKV_TCP_MAX_CONNS`（默认 512，硬上限 4096）限制
 >   TCP handler/FD；`--tcp-io-timeout-s <n>` / `DFKV_TCP_IO_TIMEOUT_S`（默认
@@ -449,14 +400,14 @@ WantedBy=multi-user.target
 >   滴喂的慢连接不再永久占用 handler 槽位（SO_RCVTIMEO 只约束单次 syscall）；
 >   每次读的 per-syscall 预算取 min(base timeout, deadline 剩余）。resolved
 >   值由 `dfkv_tcp_first_req_ms` gauge 上报（见 METRICS.md §3.1）。
-> - RAM 热层 arena 在启动期预触页：**4K 页时实测 192 GiB 约 39–47 秒（每 16 GiB 约 4 秒）**，拿到透明大页时只要几秒（见下）。大页是尽力而为的，所以 systemd `TimeoutStartSec`（默认 90s）仍按 4K 页的耗时随 arena 调大，并让就绪探测等待 metrics 端口。arena 预触页和各盘的打开（恢复 `slots.tbl`）同时进行，启动耗时约等于两者中较慢的一个，而不是两者之和；日志里 `ram tier arena pre-faulted` 和各盘的 `slab <目录>: opened in ...` 因此先后不定。某块盘打开失败时进程照旧启动失败，但会等 arena 预触页结束后才退出。恢复期间每块盘临时占用的内存（230 万对象时最多约 250 MiB）现在与 arena 预触页同时存在，内存按 arena 加这部分留余量。
+> - RAM 热层 arena 在启动期预触页：**4K 页时实测 192 GiB 约 39–47 秒（每 16 GiB 约 4 秒）**，拿到透明大页时只要几秒（见下）。大页是尽力而为的，所以 systemd `TimeoutStartSec`（默认 90s）仍按 4K 页的耗时随 arena 调大，并让就绪探测等待 metrics 端口。arena 预触页和各盘的打开（回放 LSE journal）同时进行，启动耗时约等于两者中较慢的一个，而不是两者之和；日志里 `ram tier arena pre-faulted` 和各盘的 `log <目录>: opened in ...` 因此先后不定。某块盘打开失败时进程照旧启动失败，但会等 arena 预触页结束后才退出。恢复期间每块盘临时占用的内存与 arena 预触页同时存在，内存按 arena 加这部分留余量。
 > - arena 在预触页时用 `mlock2(MLOCK_ONFAULT)` 锁在内存里，不会被换出（需要足够的 memlock 上限，样例单元里是 `LimitMEMLOCK=infinity`）。锁不上只打一条 WARN，服务照常运行，这时开了 swap 的主机在内存紧张时可能把 arena 换出。`DFKV_RAM_TIER_LOCK=off` 可以关闭，`dfkv_ram_arena_locked` 指标反映实际有没有锁上。以前这块内存是因为整块注册到各 rail 而被 pin 住的；只走 TCP 的节点以前没有这层保护，现在也会锁。
-> - slab 盘在打开时不标记为使用中：打开只读状态、重建索引，`slab_state` 保持上次停止时的内容，不写信任令牌，不启动后台线程，也不接受任何读写。打开时仍可能做三件每次打开都可以重复的事：给 extent 补分配缺失的块、为 `slots.tbl` 预留空间、清掉校验不过的记录。全部盘打开完成、RAM 层就绪之后，在开始监听之前一起“激活”：写入并同步 dirty 状态和本次运行的身份、发放信任令牌，然后才启动同步和回收线程、放行操作，日志里有一行 `disk stores activated: N in X ms; an exit without a clean stop is an unclean exit from here on`。在这一行之前进程被杀（SIGKILL、OOM）、启动被信号取消或启动失败（某块盘打不开、RAM 层初始化失败），每块盘都保持上次停止时的样子，下次启动是干净启动、缓存保留，与 `DFKV_SLAB_WARM_RESTART` 的取值无关；这一行之后非干净退出的处理和以前一样。上次没有干净停止的盘（打开时发现是 dirty）照旧在打开时清零或保留，并当场激活。
+> - 盘在打开时不标记为使用中：打开只读状态、回放 journal 重建索引，`lse_super` 保持上次停止时的内容，不启动后台线程，也不接受任何读写。全部盘打开完成、RAM 层就绪之后，在开始监听之前一起“激活”：写入并同步 superblock 的 dirty 标记，然后才启动后台线程、放行操作，日志里有一行 `disk stores activated: N in X ms; an exit without a clean stop is an unclean exit from here on`。在这一行之前进程被杀（SIGKILL、OOM）、启动被信号取消或启动失败（某块盘打不开、RAM 层初始化失败），每块盘都保持上次停止时的样子，下次启动是干净启动；这一行之后的非干净退出由 LSE 在下次打开时恢复（扫描未封口的段，校验不过的记录丢弃）。
 > - 启动期间收到 SIGTERM 或 SIGINT 会取消启动，而不是等启动跑完再停：arena 预触页在信号后一个 2 MiB 步长内放弃；各盘的打开不中断（秒级），已经打开的盘只同步、保持原样（这时它们还没有被标记为使用中，不写状态文件），下次启动是干净启动。取消点有三处：各盘打开之后（此时还没有监听 TCP）、RDMA 监听启动之后、健康检查端口启动和向 MDS 注册之前；取消的启动不会注册。注册循环启动之后收到信号就是普通的停止。日志最后一行是 `dfkv_server start cancelled: not registered with the MDS, every opened disk closed clean, N s after the process started; exiting`，退出码 0（有盘打开失败或没能写 clean 时是 WARN 行 `... but a disk failed to open or is not clean ...` 和退出码 1）。arena 预触页开始时打一行 `ram tier arena: faulting in N MiB (threads=T)`，4K 页的大 arena 在这之后会有几十秒没有新日志。
 > - 停止顺序（收到 SIGTERM 之后）：先给正在等刷盘的 PUT（见 `DFKV_RAM_PUT_WAIT_MS`）回 `kCacheFull`，停请求不再等它们的刷盘 → 停 RDMA 和 TCP 请求 → RAM 层积压刷盘（时限 `DFKV_RAM_SHUTDOWN_DRAIN_TIMEOUT_S`，默认 30 秒，超时丢弃剩余）→ 各盘同时同步并写 clean → 进程直接退出（内存交给内核回收，不再逐个对象释放）。每一步在日志里有一行 `shutdown: ...` 和耗时（INFO 级别）；最后一行是 `dfkv_server shut down cleanly in N s; exiting`，这一行之后进程即使被 `TimeoutStopSec` 杀掉，下次启动也是干净启动，缓存保留。2.36 及更早版本 clean 标记写在释放内存之后，那段时间被杀会清空全部缓存。
-> - 启动时每块 slab 盘打一行 `slab <目录>: opened in N ms, K objects restored (extents A ms, allocation skipped for S of E; table scan B ms; restore C ms)`（INFO 级别）：`extents` 是打开全部 extent 文件的时间，`table scan` 是读并校验 `slots.tbl` 的时间，`restore` 是把恢复出的对象装入内存索引的时间。`allocation skipped for S of E` 只在 direct 模式下出现（buffered 模式启动时不对 extent 调用 `fallocate`）：上次干净停止且 extent 文件已经分配满时不再对它调用 `fallocate`，`S` 是跳过的 extent 数；非干净退出后的启动、新建的或有空洞的 extent 照旧调用，这时 `S` 小于 `E`（非干净退出后为 0）。启动变慢时先看这一行是哪一段变长。关闭一块盘时如果还有数据写入没有结束，这块盘不写 clean 标记，打一条 WARN，下次启动按非干净退出处理；正常停止顺序（见上一条）先停请求和 RAM 层刷盘，不会走到这里。
+> - 启动时每块盘打一行 `log <目录>: opened in N s, K objects`（INFO 级别）。启动变慢时先看是哪块盘。
 > - arena 默认申请透明大页。4K 页下内核每秒只能给出约 4 GiB，加线程没有用，退出时归还也慢；2 MiB 页下 192 GiB 的 arena 实测 3.3 秒常驻、约 1 秒归还（4K 页是 39–47 秒和 13–21 秒），从 RAM 层读 1 MiB 对象的吞吐高 30–40%。启动日志 `ram tier arena pre-faulted: ... huge pages=N MiB` 和指标 `dfkv_ram_arena_hugepage_bytes` 给出实际由大页承载的量：系统设置是 `never` 时为 0；空闲内存碎片化时会小于 arena，而且内核在分配时做内存规整，预触页可能比 4K 页还慢（没有实测过这种主机）。遇到这种情况可以设 `DFKV_RAM_TIER_HUGEPAGES=off`：不再申请，页大小回到由系统设置决定（`madvise` 下是 4K 页；`always` 下 arena 本来就在大页上，页大小关不掉，但不申请之后内核在缺页时不再同步做内存规整，指标因为没有测量而读 0）。
-> GPU 节点推荐：保留默认 auto/direct，按节点突发画像启用 RAM tier 并设置总预算；已有 slab 目录不会被转换。
+> GPU 节点推荐：保留默认 auto/direct，按节点突发画像启用 RAM tier 并设置总预算。
 ```bash
 systemctl daemon-reload && systemctl enable --now dfkv
 journalctl -u dfkv -n 10 --no-pager
@@ -490,9 +441,9 @@ journalctl -u dfkv -n 10 --no-pager
 > `PARTIAL` 或 `ACTIVE` 原进程回环，无需重启。该门只防恢复抖动，不延迟从非零
 > 到零的摘除。
 >
-> **disk store 终态故障**：slab 元数据写入/落盘失败（或 io_uring 丢失完成事件）
-> 后，该 store 在本进程内不再读写，只有重启能恢复。故障时 store 打一行 ERROR
-> `slab <dir>: disk store failed for good: cannot <操作>: errno=...`。该状态是只置不清的
+> **disk store 终态故障**：LSE 的段、journal 或 superblock 写入/落盘失败后，该 store
+> 在本进程内不再读写，只有重启能恢复。故障时 store 打一行 ERROR
+> `lse: <dir>: <操作>: <错误>; the store stops serving`。该状态是只置不清的
 > latch，不会抖动。
 >
 > - **多盘节点降级运行**（只要还剩 `DFKV_DEGRADED_MIN_DISKS` 块健康盘，默认 1）：坏盘
@@ -532,17 +483,12 @@ journalctl -u dfkv -n 10 --no-pager
 >   改道，留在坏盘上（返回 `kIOError`，RAM tier 也不再确认它们）。把
 >   `DFKV_DEGRADED_MIN_DISKS` 设为盘数（或更大）即恢复“任一盘故障整节点退出”的旧行为。
 >
-> 进程不自行退出：重启会清空该盘（slab 自己重置；其他引擎按上面的故障记录清空）并
+> 进程不自行退出：重启会按上面的故障记录清空该盘并
 > 重新启用它，若盘确实坏了会再次故障；
 > 因此由运维决定重启（故障已排除）、换盘（见 §2 末尾的容量说明：目录列表与 `--cap`
 > 不变）或用 §4c 替换节点。启动时打不开的盘仍使整个节点启动失败，不降级。
-> slot table（`slots.tbl`）在新建目录时整体预留（`fallocate`），预留成功后写 record
-> 不再需要新 block；只有**新建目录**会因文件系统放不下它而启动失败。已有目录始终
-> 启动：表没分配齐且文件系统没有空间时，每次启动打一行 WARN
-> `no room to reserve slots.tbl, X of N bytes are not allocated`，表示该盘仍可能在
-> 文件系统写满时故障。因此 `store=failed` 的节点若是因文件系统写满而故障（故障行里
-> `errno=28`），重启前先腾出空间：否则重启要么在重置表时失败，要么带着上述 WARN
-> 启动后再次故障。
+> 因文件系统写满而故障（故障行里是 `No space left on device`）的盘，重启前先腾出空间，
+> 否则会再次故障。
 > 需要 MDS ≥ v2.15.0 才会按 HLT1 过滤；更老的 MDS 忽略该字段，行为与此前相同。
 > RAM tier 丢弃无法 flush 的条目只使 `/healthz` 变 503（最后一次丢弃至少 30 秒之后、且
 > 连续 64 次 flush 成功才恢复），
@@ -560,8 +506,8 @@ journalctl -u dfkv -n 10 --no-pager
 > tier 一个数，不分盘**：多盘节点上只要一块盘不收写就可能把它占满，此时该节点**所有盘**
 > 的新 key 都得到 `kCacheFull`，直到那块盘的值被丢弃或写入为止。同一 key 的重复 PUT
 > 在其值已由 RAM 确认、仍在等落盘时立即得到同样的确认，不等待落盘。
-> 盘**健康但暂时没有槽**（slab 盘回 `kCacheFull`：该 size class 的槽全被在途读写 pin
-> 住或被留存保护）不算写失败：不计重试次数、不影响 `dfkv_ram_healthy`。已确认的值留在
+> 盘**健康但暂时没有空间**（盘回 `kCacheFull`：可回收的空间全被在途读写 pin 住或被
+> 留存保护）不算写失败：不计重试次数、不影响 `dfkv_ram_healthy`。已确认的值留在
 > RAM 里按同样的间隔（最长 3.2 s 一次）继续试，最长 60 秒，期间可读、计入 dirty；
 > 60 秒内仍没有槽才丢弃，计入 `dfkv_ram_flush_no_room_dropped_total`（相当于一次淘汰，
 > 不计入 `dfkv_ram_post_ack_flush_failures_total`，不触发 `DfkvRamAcknowledgedDataLost`）。
@@ -712,67 +658,11 @@ deploy/dfkv_tenant_quota.py --file /etc/dfkv/tenant-quotas \
 Q_node = ceil(B * R / N * S) + W
 ```
 
-quota 计 committed payload bytes；slab slot 内碎片另占物理空间，因此还要满足
-`sum(active Q_node × slot_size/payload_size) + 运维预留 <= --cap`。各 quota 是
+quota 计 committed payload bytes；记录头和段内对齐另占少量物理空间，因此还要满足
+`sum(active Q_node) + 运维预留 <= --cap` 并留余量。各 quota 是
 上限而非预留，超额返回 `kQuotaExceeded`，与全盘/写入门的 `kCacheFull` 分开。
-REMOVE 和 store eviction 立即释放 usage；重启从 file 名或 v3 slab record 重建。
+REMOVE 和 store eviction 立即释放 usage；重启从 LSE journal 重建。
 受限 tenant 为保证 PUT 的同步 admission 语义会绕过异步 RAM write-back。
-
-### 3a-1. slab 槽粒度：小对象占比高的负载
-
-`DFKV_SLAB_GRANULARITY`（默认 1 MiB）是 slab 最小槽。每个对象至少占一个槽，
-所以一页里有多个远小于 1 MiB 的对象时，盘上大部分空间存的是取整余量。典型是
-带逻辑锚点池和多个侧池的稀疏注意力类模型（如 DeepSeek V4 / DSA 类）：每页写
-一个 1 字节的锚点标记和若干约 100 KB 的侧池对象。
-
-**实测**（单元级测量：每页 1 个 1 字节标记 + 4 个 100 KB 对象，每 30 页一个
-6 MB 对象；128 MiB 小存储、8 MiB extent、8 个写线程，写入 1.5 倍容量）：
-
-| 粒度 | 盘上实际数据 / 容量 | 留存对象数 |
-|---|---|---|
-| 1 MiB（默认） | 15.9% | 114 |
-| 128 KiB | 65.1% | 646 |
-
-即同样的盘约多存 4 倍数据。64 KiB 在这个小存储里是 42.6%（三个尺寸档争用
-16 个 extent 的放置效应，不代表大盘），不比 128 KiB 好。
-
-**建议**
-
-- 这类负载用 `DFKV_SLAB_GRANULARITY=131072`（128 KiB）。
-- 64 KiB 只在内存充裕时考虑（见下面的代价），本次测量没有显示它比 128 KiB
-  多存数据。
-- 大对象为主（每对象 1 MiB 以上）的负载保持默认 1 MiB。
-
-**代价**（除注明"实测"外均为按格式和数据结构计算的估算）
-
-- **每盘一次冷启动，需人工清目录。** 粒度写在 `slab_meta` 里；已有目录用不同
-  粒度启动会被拒绝（`existing slab layout differs from requested geometry`），
-  不会自动重建。改粒度 = 停服务、清空该盘缓存目录、再启动，缓存从空开始。
-- **slots.tbl 变大**（计算）：大小 = 容量 / 粒度 × 64 B，按整盘预分配，每次
-  启动都要扫描一遍。
-
-  | 粒度 | 每 TiB |
-  |---|---|
-  | 1 MiB | 64 MiB |
-  | 128 KiB | 512 MiB |
-  | 64 KiB | 1 GiB |
-
-  64 KiB 时启动扫描估计每 TiB 多约 0.3～0.6 秒；各盘目前按顺序打开，会累加。
-- **内存随对象数增长**（计算）：每个留存对象约 200 B（索引与元数据）。按上面的
-  对象组合，满盘时 128 KiB 约 1 GB / TiB，64 KiB 约 1.5～2 GB / TiB；默认 1 MiB
-  约 0.25 GB / TiB。多出来的内存对应多存的对象，上线前按节点总盘量核对内存预算。
-- **全量测试**：在 128 KiB 默认粒度下全量单测通过；slab 自身的测试另外显式覆盖
-  4 KiB 粒度。
-
-**水位回收的移除上限**
-
-后台水位回收每 tick（`DFKV_SLAB_RECLAIM_MS`，默认 50 ms）最多移除
-`DFKV_SLAB_EVICT_MAX_VICTIMS_PER_TICK`（默认 256）个对象。粒度变小后同样的上限
-释放的字节变少（64 KiB 槽时 256 个只有 16 MiB / tick）。若
-`dfkv_slab_watermark_evictions_total` 跟不上写入（`dfkv_slab_disk_watermark_active`
-长时间为 1、`dfkv_slab_disk_watermark_high_observations_total` 持续增长），把它
-调大（上限 1024）。实测（单尺寸档）：上限过小时更多淘汰转到分配路径完成，PUT
-延迟没有变化，所以这是吞吐调节项，不是延迟调节项。
 
 ### 3b. dfkv_server flag / env 参考矩阵（按类别）
 
@@ -804,16 +694,16 @@ flag 为 env facade）；未列 flag 的全部 env 均从源码排查就不误�
 | 写法 | 涉及的变量 | 现在（与此前相同）的结果 | 应改成 |
 |---|---|---|---|
 | 空串（`NAME=`） | `DFKV_RAM_ACK_HIGH_WATERMARK_PCT`、`DFKV_RAM_RECLAIM_MS` | 读成 `0`：强制 disk-ACK / 关闭 RAM 后台回收 | 要 0 就写 `0`；要默认值就删掉该行 |
-| 非数字（`abc`、只有空白） | `DFKV_RAM_ACK_HIGH_WATERMARK_PCT`、`DFKV_RAM_RECLAIM_MS`、`DFKV_RDMA_IDLE_MS`（0 = 关 idle reaper）、`DFKV_SLAB_EVICT_HIGH_PCT`（0 = 关水位驱逐）、`DFKV_SLAB_EVICT_LOW_PCT`、`DFKV_READ_COALESCE_RECUR_MS`、`DFKV_PUT_INFLIGHT_LIMIT` | 读成 `0` | 写数字，或删掉该行 |
-| 数字后带别的字符（`30s`、`60%`、`64G`、`1e3`） | 上一行各项，以及 `DFKV_RAM_TIER_BYTES`、`DFKV_RAM_TIER_EXTENT_BYTES`、`DFKV_RAM_TIER_SHARDS`、`DFKV_RAM_FLUSH_THREADS`、`DFKV_SLAB_COLD_STEAL_WINDOW`、`DFKV_RDMA_DEPTH`、`DFKV_SERVER_URING_DEPTH`、`DFKV_READ_COALESCE_TIMEOUT_MS`、`DFKV_RDMA_MAX_PAYLOAD_BYTES`、`DFKV_MDS_MAX_CONNS`、`DFKV_MDS_IO_TIMEOUT_S`、`DFKV_MDS_PROBE_CACHE_MS`、`DFKV_MDS_UNWRITTEN_HOLD_MS`、`DFKV_MDS_ETCD_PROBE_MS` | 只取前面的数字（`64G` = 64 字节） | 写完整的十进制数 |
+| 非数字（`abc`、只有空白） | `DFKV_RAM_ACK_HIGH_WATERMARK_PCT`、`DFKV_RAM_RECLAIM_MS`、`DFKV_RDMA_IDLE_MS`（0 = 关 idle reaper）、`DFKV_READ_COALESCE_RECUR_MS`、`DFKV_PUT_INFLIGHT_LIMIT` | 读成 `0` | 写数字，或删掉该行 |
+| 数字后带别的字符（`30s`、`60%`、`64G`、`1e3`） | 上一行各项，以及 `DFKV_RAM_TIER_BYTES`、`DFKV_RAM_TIER_EXTENT_BYTES`、`DFKV_RAM_TIER_SHARDS`、`DFKV_RAM_FLUSH_THREADS`、`DFKV_RDMA_DEPTH`、`DFKV_SERVER_URING_DEPTH`、`DFKV_READ_COALESCE_TIMEOUT_MS`、`DFKV_RDMA_MAX_PAYLOAD_BYTES`、`DFKV_MDS_MAX_CONNS`、`DFKV_MDS_IO_TIMEOUT_S`、`DFKV_MDS_PROBE_CACHE_MS`、`DFKV_MDS_UNWRITTEN_HOLD_MS`、`DFKV_MDS_ETCD_PROBE_MS` | 只取前面的数字（`64G` = 64 字节） | 写完整的十进制数 |
 | 负数（`-1`） | `DFKV_MDS_PROBE_CACHE_MS`、`DFKV_MDS_UNWRITTEN_HOLD_MS`、`DFKV_RDMA_RECV_CHUNK_IDLE_MS`、`DFKV_RDMA_MAX_PAYLOAD_BYTES` | 回绕成极大值后收敛到上限 | 写想要的值 |
-| 负数（`-1`） | `DFKV_PUT_INFLIGHT_LIMIT`、`DFKV_RAM_RECLAIM_MS`、`DFKV_RAM_TIER_EXTENT_BYTES`、`DFKV_SLAB_COLD_STEAL_WINDOW` | 回绕成极大值（等于不限 / 几乎不回收 / 单 extent） | 写想要的值 |
+| 负数（`-1`） | `DFKV_PUT_INFLIGHT_LIMIT`、`DFKV_RAM_RECLAIM_MS`、`DFKV_RAM_TIER_EXTENT_BYTES` | 回绕成极大值（等于不限 / 几乎不回收 / 单 extent） | 写想要的值 |
 | 负数 | `DFKV_RDMA_IDLE_MS` | 等于 `0`（关 idle reaper） | 写 `0` |
 | 前导 `+` | 除“首字符必须是数字”的几项外的全部数值项 | 忽略符号 | 去掉 `+` |
-| `off` / `false` / `no`（任意大小写） | `DFKV_READ_COALESCE`、`DFKV_RDMA_NUMA`、`DFKV_SERVER_URING`、`DFKV_SLAB_URING_WRITE` | **读成开**：这四项只把 `0` 当关 | 要关写 `0` |
-| `00`、`0abc` 等以 `0` 开头的值 | `DFKV_READ_COALESCE`、`DFKV_SLAB_URING_WRITE` | 读成关（看首字符） | 写 `0` |
+| `off` / `false` / `no`（任意大小写） | `DFKV_READ_COALESCE`、`DFKV_RDMA_NUMA`、`DFKV_SERVER_URING` | **读成开**：这三项只把 `0` 当关 | 要关写 `0` |
+| `00`、`0abc` 等以 `0` 开头的值 | `DFKV_READ_COALESCE` | 读成关（看首字符） | 写 `0` |
 | `00`、`0abc` | `DFKV_RDMA_NUMA`、`DFKV_SERVER_URING` | 读成开（只认恰好 `0`） | 写 `0` 或 `1` |
-| 其他任意词（`enable`、`2`） | 上述四项，以及 `DFKV_RAM_TIER_LOCK`、`DFKV_RAM_TIER_HUGEPAGES`、`DFKV_MDS_ACCEPT_LEGACY` | 读成开 | 写 `1` |
+| 其他任意词（`enable`、`2`） | 上述三项，以及 `DFKV_RAM_TIER_LOCK`、`DFKV_RAM_TIER_HUGEPAGES`、`DFKV_MDS_ACCEPT_LEGACY` | 读成开 | 写 `1` |
 | `ON`、`True`、`2` 等 | `DFKV_RAM_TIER` / `--ram-tier` | **RAM tier 不开**：只认小写 `1/on/true/yes` | 写 `on` |
 
 其余写错的值行为同样不变，只是多了 WARN：负数在用 `strtoull` 读的各项上照旧回绕
@@ -822,8 +712,7 @@ flag 为 env facade）；未列 flag 的全部 env 均从源码排查就不误�
 `DFKV_RDMA_RECV_SEGMENT_SIZE` / `DFKV_RDMA_RECV_CHUNK_BYTES` 不是纯数字时照旧取默认值，
 WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 位（`-1` = 4294967295，
 `4294967296` = 0 即关闭回收），照旧，现在会报；超出范围的值照旧取默认或收敛到上限；存储几何与语义类（`DFKV_STORE_ENGINE`、
-`DFKV_SLAB_WRITE`、`DFKV_SLAB_PAYLOAD_CRC`、`DFKV_SLAB_GRANULARITY`、`DFKV_SLAB_TABLE_SYNC_MS`、
-`DFKV_SLAB_RECLAIM_MS`、`DFKV_SLAB_BALANCE`、`DFKV_SLAB_WARM_RESTART`、`DFKV_DISK_HASH_WEIGHT`、tenant quota、
+`DFKV_SLAB_WRITE`、`DFKV_DISK_HASH_WEIGHT`、tenant quota、
 `DFKV_RAM_TIER_NUMA`）和 `DFKV_MDS_REGISTRATION_TIMEOUT_MS` 写错时照旧报错退出。
 
 **直接解析的命令行参数：此前被悄悄截断或回绕的值现在报错退出（exit 2）。** `--port`、
@@ -851,14 +740,12 @@ WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 �
 | `--metrics-port` | omit=off | Prometheus /metrics、healthz、readyz |
 | `--metrics-bind` | `0.0.0.0` | metrics/health 绑 IP（内网收敛） |
 | `--mds-registration-timeout-ms` / `DFKV_MDS_REGISTRATION_TIMEOUT_MS` | `60000` | 首次 MDS 注册截止（1000–600000） |
-| `--store-engine` / `DFKV_STORE_ENGINE` | `auto` | 支持 `slab` / `file` / `auto` / `log`；空目录默认 `log`，已有目录保留原引擎，格式冲突拒绝启动 |
-| `--slab-write` / `DFKV_SLAB_WRITE` | `direct` | slab 数据面 O_DIRECT / buffered；文件系统不支持 DIO 时整店回退 buffered 并以 `wr=` 上报 |
-| `DFKV_SLAB_PAYLOAD_CRC` | `1` | slab 值校验：PUT 把值的 CRC32C 记进 slot record，整值读取（GET、RDMA 读）时校验，不符则删除该 key、按未命中回答并计入 `dfkv_slab_payload_crc_failures_total`。只读一段的请求不校验。校验发生在读取时：落盘前被 kill、warm restart 后保留下来的 record，在第一次整值读取之前 EXISTS 仍报存在。代价（单写者、1 MiB 值、NVMe 单元级实测）：PUT 中位延迟多约 60–70 µs（约 +17%，单写者吞吐约 −12%），GET 多约 15–40 µs；多个写者时瓶颈在盘，影响更小。设 `0`：PUT 不再记录校验值（record 与旧版本写的相同），任何读取都不校验，包括开着时写下的 record；关闭期间写下的 record 重新打开后也一直不校验，直到被重写。只接受 `0`/`1`，其他值拒绝启动 |
+| `--store-engine` / `DFKV_STORE_ENGINE` | `auto` | `auto` / `log`，即 log-structured engine；`slab` / `file` 已在 2.50 移除，选它们或目录里有它们的数据都拒绝启动 |
+| `--slab-write` / `DFKV_SLAB_WRITE` | `direct` | LSE 段文件 O_DIRECT / buffered；文件系统不支持 DIO 时该盘回退 buffered |
 | `--ram-tier` / `DFKV_RAM_TIER` | `off` | RAM 热层（写穿+RDMA zero-copy GET） |
 | `--ram-tier-bytes` / `DFKV_RAM_TIER_BYTES` | `16 GiB` | arena 预算（启动时预触页并锁在内存里） |
 | `--ram-tier-numa` / `DFKV_RAM_TIER_NUMA` | `interleave` | NUMA 策略：`interleave`/`off`（不接 node id） |
 | `--ram-tier-shards` / `DFKV_RAM_TIER_SHARDS` | `8`, 硬上限 64 | arena 锁分片数（大 arena ≥100 GiB 建议 16） |
-| `--slab-granularity` / `DFKV_SLAB_GRANULARITY` | `1 MiB` | slab slot 量子；现有目录 geometry 不符启动拒绝；小对象负载见 §3a-1 |
 | `--put-inflight-limit` / `DFKV_PUT_INFLIGHT_LIMIT` | `0`=关 | 前台 PUT 接纳上限（RAM 与直接盘写）；超限在接纳前返回 kCacheFull，后台 flush 不受限 |
 | `--tcp-max-conns` / `DFKV_TCP_MAX_CONNS` | `512`, 硬上限 4096 | cache TCP handler 上限；超限 accept 恒拒 |
 | `--tcp-io-timeout-s` / `DFKV_TCP_IO_TIMEOUT_S` | `60`, 硬上限 3600 | per-syscall RCVTIMEO（秒） |
@@ -870,9 +757,6 @@ WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 �
 | `--server-uring` / `DFKV_SERVER_URING` | `0` | io_uring async-GET（编须 `-DDFKV_WITH_URING`） |
 | `--server-uring-depth` / `DFKV_SERVER_URING_DEPTH` | — | uring SQ 深度 |
 | `--ram-flush-threads` / `DFKV_RAM_FLUSH_THREADS` | 默认 4×盘数， 钳至 shard 数上限 16；至少 shard 数，多盘时至少 2×shard 数 | RAM tier flush 线程 |
-| `--slab-table-sync-ms` / `DFKV_SLAB_TABLE_SYNC_MS` | `boot` 下 `100 ms`，`auto` 下 `5 s`，`off` 下 `0`（关） | 运行期 `slots.tbl` 周期同步节奏；`boot` 的恢复靠它，`auto` 的 5 s 用来及时发现表的回写错误 |
-| `DFKV_SLAB_WARM_RESTART` | `off`（`auto` / `boot`） | 非干净退出后保留还是清零 slab 缓存 |
-| `--slab-reclaim-ms` / `DFKV_SLAB_RECLAIM_MS` | `50 ms`, `0`=关 | slab 后台回收 tick |
 | `--ram-reclaim-ms` / `DFKV_RAM_RECLAIM_MS` | `10 ms`, `0`=关 | RAM tier 后台回收 tick |
 | `--eviction-ghost-capacity-per-disk` / `DFKV_EVICTION_GHOST_CAPACITY_PER_DISK` | `0`=关 | LogStore 单盘最近自然淘汰 key 诊断窗口条目上限（仅内存环形 LRU，不落盘；见 `docs/METRICS.md`）。每条约 112 B 堆内存（实测 glibc），例如每盘 100 万条约 110 MiB，按盘数累加，无上限保护，按内存预算设置。开启后不经 RAM 的读都要多拿一次该盘 LogStore 的全局锁，淘汰时每条记录在锁内多一次哈希表/链表操作（含 PUT 前台内联回收）；生产开启前先在单节点对比读延迟与 PUT 尾延迟 |
 | `--log` / `DFKV_LOG` | `INFO` | INFO/DEBUG/WARN/ERROR，大小写均可；不认识的词按 INFO 并在 stderr 提示 |
@@ -912,7 +796,7 @@ WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 �
 | `DFKV_RDMA_SERVER_MW` | `0` | server 开关：GET 授权用内存窗口（memory window，type 2B），不再每次注册、注销一个 MR。只用于 RAM 层（arena）里的值（没开 RAM 层时开关不起作用，连接不分配窗口，启动日志会说明）：arena 的每个 extent 在每条 rail 上只注册一次（只允许本地写和绑定窗口，没有远端权限），每个 GET 在本连接的 QP 上绑定一个窗口、RELEASE 时作废它（各约 3.5 µs；一对 MR 注册注销约 55 µs，4 MiB 约 220 µs）。实测单个 GET：server 为每个授权花的时间 15–30 → 1–1.5 µs；RAM 层 64 KiB 的中位延迟 221 → 146 µs、1 MiB 220 → 198 µs，4 MiB 反而 424 → 508 µs（RELEASE 的回复要排在作废之后）。要从盘暂存的 GET 不用窗口，照旧逐次 MR（盘刚 DMA 写进的内存，经 DMA 之前就有的注册去 READ 会慢很多，经 DMA 之后注册的 MR 不慢；见设计文档第 13 节，RDS-29）。线上协议不变，新旧 client 都适用，与升级顺序无关；只 server 设置。只在网卡支持 type-2B 窗口的 rail 上生效（启动日志每条 rail 一行，`dfkv_rdma_server_mw_mode{dev}`；NVIDIA 只在 mlx5 物理功能上提供，VF 照旧用逐次 MR）。窗口作废之后，范围要再隔离一段时间才复用（下一行）。**剩余风险**：只涉及机密性，而且只针对违反协议的 client（在自己的 RELEASE 之后还读）；不会造成数据损坏。在 mlx5 上，作废之前已被网卡接收的 READ、或这个 READ 的重传，在该 client 的传输重试期限内（默认约 3.7 s，`DFKV_RDMA_QP_TIMEOUT` × `DFKV_RDMA_QP_RETRY_CNT`）可能读到已被复用的范围，隔离期覆盖不了这一点（Soft-RoCE 会对每个响应包重新检查 rkey，没有这个问题；mlx5 是否重新检查尚未确认）。接受不了的部署不要开。**默认值**：在真实硬件上确认 mlx5 对重传的 READ 是否重新检查 R_Key（厂商说明或可靠的测试）之前，保持默认关。**并发下的吞吐**（2.35.7 的 `dfkv_bench`，4 个客户端线程，开关交替跑多轮取中位数）：数据在 RAM 层时窗口持平或更快（64 KiB、每批 8 个：GET 26600 → 42700 ops/s；256 KiB 单键持平或略好）；GET 要从盘暂存时与关闭持平（256 KiB 单键：5040 → 5390 ops/s，15 轮）。早先窗口也覆盖接收 chunk 时，从盘暂存的 GET 开启后变慢（同一测法 4960 → 3370 ops/s），原因（RDS-29，裸 verbs 实测）：网卡读一段刚被 NVMe DMA 写入的内存，经写入之前就有的注册（静态 MR，或在更早注册的区域上绑定的窗口）去读明显慢，经写入之后才注册的 MR 去读不慢（256 KiB READ 中位数约 115–225 µs 对 25–30 µs）；CPU 写入也有这个现象，GPU 拷贝写入没有；刷 CPU cache、等 10 ms 都不能恢复；设备层面的原因不明，要问网卡厂商（数据见设计文档第 13 节）。所以现在只对 RAM 层用窗口。早先记录的"成批 GET 吞吐减半"是 RAM 层装不下测试数据、GET 走了盘暂存所致。arena 按 extent 注册：`LimitMEMLOCK` 要能覆盖整个 arena 一次（随包的 unit 是 `infinity`）。退回逐次 MR 的情况都有计数：`dfkv_rdma_server_mw_fallback_grants_total`（arena extent 还没注册好，注册在后台、第一次用到时开始；从盘暂存的 GET 不算）、`_quarantine_fallbacks_total`、`_fallback_connections_total`（窗口数超过网卡的 `max_mw`，启动时若可能不够会打 WARN） |
 | `DFKV_RDMA_SERVER_MW_QUARANTINE_MS` | `5` | 开了 `DFKV_RDMA_SERVER_MW` 时，作废后的范围最少隔离多久（毫秒；只能调高，低于 5 按 5）。**实际隔离期统一为 `DFKV_RDMA_SERVER_MW_QUARANTINE_MAX_MS`（不小于这个下限）**，不使用可能会造成不足保护的授权时 rail 快照：本 grant 授权后，其他连接还可能授予更多读取，冻结当时数字并不能提供未来时间上界。rail 估算（2 × 当前在途 GET 字节 ÷ 最慢 rail 速率 + 1 ms）仅在授权时选择窗口仍是逐次 MR，不参与决定隔离时长。实测 400G 端口、16 个进程各读 4 MiB 时 READ 的 p99.99 为 1.4 ms；上限为保守时间预算，不是声称任何设备一定按要求停止重传（mlx5 的限制见上一行）。隔离期内范围（staging 租约或 RAM arena 的 pin）不复用；指标 `dfkv_rdma_server_mw_quarantine_bytes` 只统计实际隔离中的范围。授权时独占预留计入容量上限，随后转正式隔离，避免并发超额度。 |
 | `DFKV_RDMA_SERVER_MW_QUARANTINE_MAX_MS` | `50` | 一个 GET 所需隔离期超过它时，这个 GET 改用逐次 MR（计入 `dfkv_rdma_server_mw_quarantine_fallbacks_total`）。不低于上一行；对已准入的 grant 不是 close 时截短隔离期的工具 |
-| `DFKV_RDMA_SERVER_MW_QUARANTINE_BYTES` | 接收池上限的 1/8 | 隔离容量上限（arena pin 和暂存 lease 实际占用的字节，含 slab 槽 padding，不按请求的 payload 长度假算）；已绑定、尚未正式隔离的 grant 预留额与实际隔离共同占用，不会因并发检查竞态瞬时超限。改为逐 grant RAM 直接读取时会提前归还暂存 lease，预留仍保留同一数量，防止授权预留在撤销时 mismatch。到了上限或所需隔离期过长时，新的 GET 改用逐次 MR，隔离区不会挡住授权，也不会把接收池占满 |
+| `DFKV_RDMA_SERVER_MW_QUARANTINE_BYTES` | 接收池上限的 1/8 | 隔离容量上限（arena pin 和暂存 lease 实际占用的字节，含槽 padding，不按请求的 payload 长度假算）；已绑定、尚未正式隔离的 grant 预留额与实际隔离共同占用，不会因并发检查竞态瞬时超限。改为逐 grant RAM 直接读取时会提前归还暂存 lease，预留仍保留同一数量，防止授权预留在撤销时 mismatch。到了上限或所需隔离期过长时，新的 GET 改用逐次 MR，隔离区不会挡住授权，也不会把接收池占满 |
 | `DFKV_RDMA_SERVER_MW_ARENA_BYTES` | `0`（整个 arena） | 每条 rail 最多为窗口注册多少 RAM arena 字节；超出部分的 extent 不注册，其中的 GET 用逐次 MR |
 | `DFKV_RDMA_SERVER_MW_LINK_GBPS` | `0`（按端口） | 计算隔离期用的链路速率下限（Gbit/s）；比各 rail 端口的实际速率低时用它。端口速率查不到时按 10 Gbit/s |
 
@@ -927,19 +811,6 @@ WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 �
 | `DFKV_TCP_POOL_IDLE_MS` | — | idle 连接踢出周期 |
 | `DFKV_TCP_POOL_ACQUIRE_TIMEOUT_MS` | — | acquire 超时 |
 | `DFKV_TCP_POOL_BACKOFF_BASE_MS` / `DFKV_TCP_POOL_BACKOFF_MAX_MS` | — | stale 再拨指数 backoff |
-
-#### d. slab 存储引擎细节调优
-
-| env | 默认 | 说明 |
-|---|---|---|
-| `DFKV_SLAB_EVICT_HIGH_PCT` / `DFKV_SLAB_EVICT_LOW_PCT` | `92` / `88`, high=0 关 | high crossing latch，后台持续 drain 到 low |
-| `DFKV_SLAB_EVICT_HEADROOM_BYTES` / `DFKV_SLAB_EVICT_BAND_BYTES` | 不设（用百分比） / 余量的 1/4 | 绝对余量：high = 容量 − 余量，low = high − band；优先于百分比；band ≥ 1 个 extent，余量 ≥ 2 band（§3） |
-| `DFKV_SLAB_EVICT_MAX_VICTIMS_PER_TICK` | `256` | 每盘每 tick 最多移除的 slot 数；最多扫描该值的 4 倍，不能据此保证尾延迟不变 |
-| `DFKV_SLAB_COLD_STEAL_WINDOW` | — | 小受害者选择窗口（跨 size class 强占） |
-| `DFKV_SLAB_URING_WRITE` | — | slab io_uring 异步 PUT（需要 `-DDFKV_WITH_URING`） |
-| `DFKV_SLAB_RECLAIM_MS` | `50` | 背景预回收 tick（见 §3） |
-| `DFKV_SLAB_BALANCE` | `0` | `1`：每个回收 tick 在各尺寸类之间按“下一个要淘汰的值有多久没被用过”（tail age）挪 extent——在都在淘汰的类里，tail 最老的类把一个最久未用的 extent 让给 tail 最年轻的类，前者超过后者 1.1 倍才挪，每 tick 最多一个。解决的是负载里各尺寸占比变了（例如大对象占比从三分之一升到八成）而各类都仍在写时，空间停在旧比例、大类只留得住少量新写入的问题（单元测量：大类近一个容量的写入只留 72–77%，小类 100%；开启后三类相同）。不挪含正在读写的槽或 RETAIN 保护值的 extent；挪动走现有的 extent 重绑定：先写清表再丢值（STO-11：由页缓存保住，供 warm restart 使用），warm restart 安全。每次挪动在 store 锁内淘汰整个 extent 的值：1 GiB extent、128 KiB 槽时约 0.9 ms，`dfkv_slab_balance_max_hold_us` 记录实际值。只用于磁盘 slab，RAM 层不受影响。只接受 `0`/`1`，其他值拒绝启动。设计与测量见 docs/design/slab-cross-class-eviction.md |
-| `DFKV_SLAB_GRANULARITY` | `1 MiB` | slot 量子 |
 
 #### e. RAM 热层细节调优
 

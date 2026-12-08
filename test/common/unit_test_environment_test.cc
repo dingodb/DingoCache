@@ -1,6 +1,6 @@
-// The build gives every unit test the environment in DFKV_UNIT_TEST_ENV
-// (CMakeLists.txt). Each item must arrive, not only the first: a test that
-// builds a store from the environment depends on all of them.
+// The build gives every unit test the environment set in
+// test/support/unit_test_defaults.cc (CMakeLists.txt): a test that builds a
+// store from the environment depends on it.
 
 #include <gtest/gtest.h>
 
@@ -15,6 +15,5 @@ std::string Env(const char* name) {
 }  // namespace
 
 TEST(UnitTestEnvironment, EveryItemOfTheTestEnvironmentIsSet) {
-  EXPECT_EQ(Env("DFKV_STORE_ENGINE"), "file");
   EXPECT_EQ(Env("DFKV_SLAB_WRITE"), "buffered");
 }

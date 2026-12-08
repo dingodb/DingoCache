@@ -106,10 +106,12 @@ TEST(ExistBatchTcp, ANodeWithoutTheOpIsProbedKeyByKeyAndNotAskedAgain) {
             std::string::npos);
 }
 
-// On a node without retention (the slab default) REFRESH degrades to an
+// On a node without retention (DFKV_RETAIN_ENABLE=0) REFRESH degrades to an
 // existence probe: batched too.
 TEST(ExistBatchTcp, RefreshWithoutRetentionIsABatchedProbe) {
+  ::setenv("DFKV_RETAIN_ENABLE", "0", 1);
   Node node("refresh");
+  ::unsetenv("DFKV_RETAIN_ENABLE");
   KVClient c({{"n", node.addr}}, "exist-batch/ns");
   const std::vector<std::string> keys = PutEveryThird(c, 300);
   KVClient::RetainRequest req;

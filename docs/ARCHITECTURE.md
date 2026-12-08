@@ -36,7 +36,7 @@ env/config reference see [CONNECTORS.md](CONNECTORS.md).
                                     │  ┌──────────────────────────────────┐│
                                     │  │ DiskCacheGroup — Ketama over N    ││
                                     │  │  disks, each a StoreEngine:       ││
-                                    │  │   file (KVStore)  |  slab         ││
+                                    │  │   LogStore (log-structured)       ││
                                     │  └──────────────────────────────────┘│
                                     └──────────────────────────────────────┘
 ```
@@ -243,108 +243,28 @@ arithmetic and [DEPLOY.md](DEPLOY.md) §3 for rollout settings.
 ## 5. Storage engine layer
 
 `DiskCacheGroup` routes each block to one NVMe disk (Ketama over the full
-`BlockKey.Filename()`) and owns one `StoreEngine` per disk. With no option and
-no `DFKV_STORE_ENGINE`, every `DiskCacheGroup` user (including `dfkv_server`)
-selects `auto`: an empty directory gets `log`, while actual file/slab/log
-metadata retains its engine. Explicit `--store-engine=file|slab|log` selects
-that engine, and conflicting or foreign metadata refuses startup without
-conversion, deletion or fallback:
+`BlockKey.Filename()`) and owns one `StoreEngine` per disk: the
+log-structured `LogStore`, the only engine. The slab and file engines were
+removed in 2.50; `--store-engine` / `DFKV_STORE_ENGINE` accept only `auto`
+and `log`, and a directory holding slab or file data (or slab and log data,
+or anything foreign) refuses startup without conversion, deletion or
+fallback:
 
 ```
 StoreEngine: Cache / CacheDirect[Batch] / Range[*] / Lookup / Remove + stats
-   ├── slab  →  DiskSlabStore  (extent pool + sparse slots.tbl)
-   ├── log   →  LogStore       (log-structured records + journal)
-   └── file  →  KVStore        (explicit diagnostic: one file per block)
+   └── log   →  LogStore       (log-structured records + journal)
 ```
 
-### 5a. `slab` engine
+### 5a. Log-structured engine
 
-Each configured disk is a fixed pool of pre-allocated **extent files**. A
-media-agnostic `SlabAllocator` binds extents to a deterministic startup-built
-size-class lattice and carves them into uniform slots:
+Values are appended as CRC-protected records to preallocated segment files;
+a journal records sealed segments and removals, and a cleaner reclaims
+segments, relocating referenced and protected records. The design, formats
+and recovery are in [design/log-structured-engine.md](design/log-structured-engine.md).
+Segment I/O uses O_DIRECT by default (`DFKV_SLAB_WRITE`, a name kept from the
+slab engine); a filesystem that cannot support it writes buffered. The
+directory itself is `flock`ed: one process per cache directory.
 
-- **Dense resident metadata:** one reusable `SlotMeta` per live value; class and
-  extent lists store integer indices, and the only owned key string lives in the
-  key→slot map. There is no per-class key mirror or stale slot-state scan.
-- **Variable-size workloads:** aligned geometric classes keep bounded internal
-  waste across partial chunks and mixed model layouts. Placement is independent
-  of request/restore order. Rebalancing steals (`StealFrom`) and Put's
-  floor/last-resort steals (`StealExtentFor`) take an empty extent first,
-  otherwise the extent whose residents are least recently used on average
-  (decayed read heat and useful bytes only break ties). This avoids preferring
-  an extent merely because it is still being filled and holds fewer useful
-  bytes; it is an extent-level choice, so a few new residents mixed into an
-  extent of mostly old ones can still go with it. The cold-steal path
-  (`StealColdExtentFor`) keeps its admission-age gate and picks in the
-  same order. Background growth judges cold donor classes by bytes written, not
-  object count.
-- **Where a write finds room:** a free slot of its class; an unbound extent;
-  an extent another class holds empty, which costs no value, if that class
-  has written nothing for a cold window or holds more than its striping
-  width of extents with free slots; then the floor steal below; then
-  the cold steal, when another class's extent is much older than this
-  class's own oldest; then this class's own CLOCK eviction; then the last
-  resort steal.
-- **Free-slot headroom:** every 50 ms (disk) or 10 ms (RAM tier) a
-  background pass evicts ahead of the writers of each class written since
-  the last pass, up to twice the admissions of a pass, but at least 64 MiB
-  and at most 1 GiB of slots, and at most a quarter of the class.
-- **Whole extents follow the data that is used:** both ways of moving a
-  whole extent to a class that is being written, the background growth
-  (`StealFrom`) and the cold steal inside `Put`, take a donor's extent only
-  if its residents are much colder than what the growing class would lose
-  of its own: the mean time since the donor extent's residents were last
-  read or written must be more than twice (`kStealAgeMargin`) that of the
-  growing class's own least recently used extent. Otherwise the growing
-  class evicts from its own slots. Times are on the allocator's clock, which
-  ticks with every admission and, on the disk tier, with every read (the RAM
-  tier's reads record the time without moving it), so classes of different
-  slot sizes are compared on one scale. A class that is read and never
-  written therefore keeps its extents against one that is only written, and
-  a class that is read less than a newer one is used gives way to it; the
-  margin keeps two classes of similar age from handing an extent back and
-  forth. In the background growth a donor that is being written keeps
-  its striping width (`Options::stripe_ways`: 8 extents on a disk, 1 in the
-  RAM tier, whose writes are memory copies); an idle donor, written nothing
-  since the last pass, has no floor and gives its empty extents first. The
-  write-age gate of the cold steal is unchanged. Two steals
-  inside `Put` (`StealExtentFor`) make no such comparison: the one that
-  brings a class with fewer than `stripe_ways` extents up to that floor,
-  and the last resort of an admission that found neither a free slot nor
-  anything of its own class to evict. The growing class is measured by an
-  extent it could lose: one with a pinned slot or a resident under retention
-  counts only if the class has no other. After a restart restored residents
-  carry no access time (they are as old as the clock), so a growing class
-  takes no extent until its own least recently used extent holds values
-  written since the restart, about one turnover of that class. On the disk
-  tier, with a RAM tier in front, recency sees only the reads the RAM tier
-  misses.
-- **Concurrent I/O:** payload reads/writes run outside metadata locks while
-  slot pins and deferred removal prevent reuse. Prepared disk reads return one
-  move-only RAII lease; async completion, fallback, error, and teardown release
-  descriptor + pin exactly once. Batched flushes group by disk and run
-  participating NVMe devices concurrently.
-- **Commit and removal ordering:** a reserved same-key PUT has one leader;
-  scalar and batch followers wait for its payload+record result. REMOVE hides
-  the key immediately and fences in-flight I/O, so a deferred write cannot
-  republish it after REMOVE returns.
-- **Restart:** each published slot has a CRC-protected 64-byte tenant-scoped
-  fixed-offset record in `slots.tbl`. The table is preallocated in full when
-  it is created, so that a record write never needs a new block; no room
-  for a new table is a startup failure. A table an earlier release left
-  sparse is completed at open, or left as it is with a warning when the
-  filesystem has no room. Ranges never written stay unwritten and read as
-  zeros. Rebuild visits the ranges `SEEK_DATA`/`SEEK_HOLE` report as data
-  when available (bounded chunked fallback otherwise; a filesystem that
-  reports preallocated ranges as data only makes the scan read more),
-  parses chunks, validates all records, restores allocator state in
-  one bulk transaction, and rebuilds per-tenant committed-byte usage—no
-  per-object open and no per-record syscall.
-- **Crash safety:** `slab_state` marks the running epoch dirty before traffic and
-  clean only after payload/table sync on graceful shutdown. Torn/invalid records
-  are rejected and cleared durably; metadata I/O failure fails the store closed.
-  Format/geometry mismatches are refused without rewriting existing data. The
-  directory itself is `flock`ed: one process per cache directory.
 - **Shutdown order:** on SIGTERM `dfkv_server` answers the PUTs that are
   parked waiting for a flush with `kCacheFull` (so that stopping a request
   path never waits for a flush), stops RDMA and TCP requests,
@@ -361,83 +281,13 @@ size-class lattice and carves them into uniform slots:
   drain limit counts from the start of the stop; stopping the request paths can itself wait for PUTs that
   are parked until their value is on disk, and that wait has no limit of its
   own yet.
-- **Unclean exit:** a dirty epoch at startup means the previous process did not
-  shut down. By default (`DFKV_SLAB_WARM_RESTART=off`) the table is reset, as in
-  every release up to 2.35. With `auto` it is kept when the kernel that held the
-  process's last record writes in its page cache is provably still the same
-  one, and nothing since then made the table doubtful:
-  - Why a kill leaves a complete table: every path that frees a slot clears its
-    record before the slot can be reused, a record is written only after its
-    payload, and a `Remove` invalidates the record before it returns. So no
-    valid record can point at another key's bytes; only losing page-cache
-    contents can change that.
-  - What is recorded: once the table has been rebuilt, the dirty state carries
-    the boot id, the unique mount id (`STATX_MNT_ID_UNIQUE`, Linux 6.8) and the
-    inode of the directory. They occupy bytes of the state record that were
-    always zero, so 2.35 reads the new record and what 2.35 writes is reset.
-  - What it additionally takes: a trust token, a small file on a tmpfs
-    (`/dev/shm`) named after the directory and holding the run's epoch. A run
-    holds it exactly while it vouches for its table: it is granted once the
-    table has been rebuilt, and taken back when a metadata operation fails
-    (the kernel reports a writeback error once and then forgets it), around
-    every sync of the table (a process killed inside `fdatasync` consumes the
-    error without seeing it), by the server's fatal-signal handler, and when a
-    start begins to keep a table, until that recovery is complete. Keeping
-    requires the token of the run that wrote the dirty state. A tmpfs is wiped
-    exactly when the host's page cache is and does not depend on the cache
-    disk; because the token has to be present, losing it for any other reason
-    -- a container's private `/dev/shm`, a cleanup -- only costs a reset.
-  - Before the rebuild, the table and every extent are synced once (an unseen
-    writeback error surfaces there) and must be on the directory's filesystem,
-    which must be xfs, ext4 or tmpfs.
-  - Everything else resets: a reboot or power loss (records of reused slots may
-    never have reached the disk, and payloads carry no checksum), another mount
-    or mount namespace, a copied directory, a directory that could not be
-    locked, no tmpfs for the token, records that contradict each other.
-  `boot` additionally accepts a run that had no unique mount id. A filesystem
-  that died and was mounted again without a reboot is then caught only if the
-  old process noticed before it went away -- an I/O error, or a table sync in
-  progress, either of which takes the token back; if it did not, record writes
-  since the last table sync, and buffered payload writes since the kernel's
-  last writeback, may be missing.
-- **Watermark eviction:** above-high occupancy starts bounded global slot
-  reclamation toward low. New objects and successful GET/Pin operations move
-  behind the global scan cursor; class-local scans use the same admission/read
-  ordering. EXISTS and duplicate PUT do not refresh that ordering. A pinned
-  slot cannot be removed. Each victim's metadata is invalidated before its
-  slot and committed payload accounting are released; only a last resident
-  uses the whole-extent clear callback.
-- **Pressure lifetime:** successful new commits renew a recent pressure episode.
-  They may restart draining above low even without another high crossing.
-  Required active drain (including pinned blockers) is retained; inactive
-  history expires after 128 completed observations with no successful new
-  commit. At the default 50 ms cadence this is nominally 6.4 seconds, not a
-  wall-clock TTL or conversation age. Empty occupancy and reopening reset the
-  process-local history. A tick removes at most 256 slots and visits at most
-  1,024 positions by default. This trades smaller victims for more metadata
-  writes; bounded work does not guarantee unchanged PUT tail latency.
-
-
-Payload I/O uses resident extent descriptors and O_DIRECT by default; a
-filesystem that cannot support it reports and uses the bounded buffered
-fallback. The v3 tenant-scoped on-disk format is intentionally incompatible
-with earlier slab metadata, so upgrading a slab node requires a clean cache
-directory.
-
-### 5b. `file` engine — explicit fallback
-
-`KVStore` keeps one file per block under `blocks/<bucket>/…`, with O_DIRECT
-read/write and a sharded CLOCK index. It remains useful for diagnosis or
-rollback, but is not the daemon's production default: inode growth,
-open-per-GET, tmp cleanup, and unlink/ENOSPC behavior make it unsuitable as the
-main large-capacity path.
-Its v3 path is strict lower-case hex:
-`blocks/<tenant-prefix>/<tenant-prefix>/<16-hex-tenant><32-hex-object>`;
-startup rejects old or malformed cache filenames rather than decoding them.
-Rename-to-trash is part of the file engine's logical commit: rename failure
-returns `kIOError` and leaves the index, global bytes, and tenant bytes intact.
-Both `Cache` and `CacheDirect` make exactly one bounded force-evict-and-retry
-attempt after `ENOSPC`.
+- **Opening and activation:** opening a disk replays its journal and changes
+  nothing on disk; once every disk is open (and the RAM tier is ready) the
+  group activates them together, marking each superblock in use, so a start
+  that is killed, cancelled or fails before that leaves every disk as the
+  previous run closed it. A dirty superblock at the next open is recovered by
+  scanning the segments that were not sealed; records that do not verify are
+  dropped.
 
 ### 5c. Per-node tenant capacity admission
 
@@ -455,9 +305,8 @@ through storage writes, so concurrent single/batch requests of a limited tenant
 cannot oversubscribe. A tenant without a quota takes no stripe at all: its
 writes overlap, and same-key PUT/PUT and PUT/REMOVE ordering is resolved by the
 storage engine: PUT is keep-first, and a PUT that starts after a REMOVE has
-returned reports `kOk` only if its value is published after that REMOVE (slab:
-one leader per in-flight key, and the REMOVE outranks the write it cancelled).
-Both engines account committed payload bytes through publish, failure rollback,
+returned reports `kOk` only if its value is published after that REMOVE.
+The engine accounts committed payload bytes through publish, failure rollback,
 eviction, removal, and restart rebuild. A limited tenant bypasses the
 asynchronous RAM write-back admission path so the PUT result reflects durable
 quota admission immediately.
@@ -635,14 +484,13 @@ object/backlog gauges, and explicit total/arena/dedicated budget/usage gauges
 
 ## 7. Configuration matrix (feature defaults)
 
-The production disk path defaults to auto (new directories use log, existing
-stores retain their engine); RAM and RDMA remain explicit.
+The disk path is the log-structured engine; RAM and RDMA remain explicit.
 RDMA requires `DFKV_RDMA=1`; selected peers must negotiate the v2 one-sided
 data plane or the connection fails.
 
 | Feature | Enable with | Default | Notes |
 |---------|-------------|---------|-------|
-| disk storage engine | `--store-engine=slab|file|auto|log` / `DFKV_STORE_ENGINE` | `auto` (all server/store construction paths) | option > env > default; empty = log, existing format = same engine; invalid capacity, format, geometry, or mixed ownership fails closed without fallback |
+| disk storage engine | `--store-engine=auto|log` / `DFKV_STORE_ENGINE` | `auto` (= `log`) | slab and file were removed in 2.50: selecting them, or a directory holding their data, fails closed without fallback; so do invalid capacity, format or mixed ownership |
 | RAM hot tier | `DFKV_RAM_TIER=1` (+ `DFKV_RAM_TIER_BYTES`) | off | write-back/write-around + direct cold-read promotion + RDMA zero-copy GET; requested allocation failure rejects startup |
 | RAM PUT policy | `--ram-write-mode=writeback|writearound` / `DFKV_RAM_WRITE_MODE` | `writeback` | write-back absorbs PUT bursts; write-around avoids the PUT arena copy and relies on direct GET promotion |
 | RAM read promotion | `DFKV_RAM_PROMOTE=first|second` (+ `DFKV_RAM_PROMOTE_WINDOW_MS`) | `first` | `second` promotes a whole cold read only on the key's repeat read within the window (30 s), so one-time scans do not evict re-read values; a first read reserves nothing |
@@ -669,8 +517,8 @@ data plane or the connection fails.
 src/common/     BlockKey, namespace codec, Status — portable shared types
 src/transport/  wire.h (current TCP/RDMA v2 frames) · rdma_protocol / rdma_recv_segment ·
                 rdma_topology · tcp_transport · rdma_transport / rdma_verbs
-src/cache/      store_engine.h (interface) · kv_store (file) ·
-                slab_allocator + disk_slab_store (slab) · ram_tier (RAM hot tier) ·
+src/cache/      store_engine.h (interface) · log_store + lse_* (log engine) ·
+                slab_allocator + ram_tier (RAM hot tier) ·
                 disk_cache_group (per-disk routing) · kv_node_server · rdma_server ·
                 dfkv_server_main
 src/client/     kv_client + C ABI · key_map (128-bit native identity)

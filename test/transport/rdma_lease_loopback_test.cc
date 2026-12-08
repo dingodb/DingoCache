@@ -107,7 +107,8 @@ struct LeaseNode {
     dir = fs::temp_directory_path() / ("dfkv_lease_" + tag);
     fs::remove_all(dir);
     fs::create_directories(dir);
-    srv = std::make_unique<KvNodeServer>(dir.string(), 1ull << 30);
+    // 4 GiB: 128 MiB log segments, so that values up to kMsg fit one.
+    srv = std::make_unique<KvNodeServer>(dir.string(), 4ull << 30);
     EXPECT_EQ(srv->Start(0), Status::kOk);
     rsrv = std::make_unique<RdmaServer>(
         [this](uint8_t op, const BlockKey& key, uint64_t off, uint64_t len,

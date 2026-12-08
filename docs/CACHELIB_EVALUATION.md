@@ -1,5 +1,8 @@
 # CacheLib / Navy evaluation for dfkv v2.0.0 (F25)
 
+> Historical (v2.0.0). The `DiskSlabStore` named below was removed in 2.50; the
+> log-structured engine is now the only disk engine.
+
 **Decision:** **reject integration for the v2.0.0 line**. CacheLib is not a dfkv
 build dependency or supported storage engine. No adapter, CMake option, runtime
 selector, compatibility reader, or placeholder hook is added by this decision.

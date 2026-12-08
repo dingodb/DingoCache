@@ -34,7 +34,6 @@
 #include <type_traits>
 #include <vector>
 
-#include "cache/disk_slab_store.h"
 #include "utils/crc32c.h"
 
 namespace fs = std::filesystem;
@@ -644,31 +643,6 @@ TEST(LogStore, ForeignContentIsRefusedAndLeftAlone) {
       << lf.StartupError();
   EXPECT_FALSE(fs::exists(dir / "lse_super"));
   EXPECT_TRUE(fs::exists(dir / "lost+found" / "#4711"));
-  fs::remove_all(dir);
-}
-
-// The downgrade case (design §10.3): the slab engine, unchanged since
-// 2.33.3, refuses a log store's directory and changes nothing in it.
-TEST(LogStore, TheSlabEngineRefusesALogDirectoryWithoutChangingIt) {
-  const fs::path dir = TestDir("downgrade");
-  {
-    bool ok = false;
-    LogStore s(Opts(dir), &ok);
-    ASSERT_TRUE(ok) << s.StartupError();
-    const std::string v = Value(1, 0);
-    ASSERT_EQ(s.Cache(Key(1), v.data(), v.size()), Status::kOk);
-  }
-  const auto before = Snapshot(dir);
-  DiskSlabStore::Options so;
-  so.dir = dir.string();
-  so.capacity_bytes = 1ull << 30;
-  bool ok = true;
-  DiskSlabStore slab(so, &ok);
-  EXPECT_FALSE(ok);
-  EXPECT_NE(slab.StartupError().find("different or incomplete store layout"),
-            std::string::npos)
-      << slab.StartupError();
-  EXPECT_TRUE(Snapshot(dir) == before);
   fs::remove_all(dir);
 }
 

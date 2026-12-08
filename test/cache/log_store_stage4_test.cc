@@ -347,7 +347,7 @@ class LogNode : public ::testing::Test {
                           "DFKV_RAM_TIER", "DFKV_RAM_TIER_BYTES",
                           "DFKV_RAM_TIER_EXTENT_BYTES", "DFKV_RAM_WRITE_MODE"})
       ::unsetenv(n);
-    ::setenv("DFKV_STORE_ENGINE", "file", 1);
+    ::unsetenv("DFKV_STORE_ENGINE");
     fs::remove_all(dir_);
   }
   fs::path dir_;

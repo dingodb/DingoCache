@@ -7,7 +7,7 @@
 >
 > **前提：先按 [DEPLOY.md](DEPLOY.md) 部署好 dfkv 集群（server + MDS）**；集群侧
 > flag（`--dir`/`--port`/`--rdma-port`/`--mds`/`--group`/`--advertise`…）都在那里，
-> 本文只讲客户端。服务端架构（wire 协议、slab 引擎、RAM 热层）见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+> 本文只讲客户端。服务端架构（wire 协议、log 存储引擎、RAM 热层）见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ---
 
@@ -446,16 +446,16 @@ before. A later release will not accept this value.` 以后的版本会收紧这
 
 | flag / env | 侧 | 作用 |
 |------------|----|------|
-| `--store-engine=file\|slab\|auto\|log` / `DFKV_STORE_ENGINE` | **server** | 该节点的盘上存储引擎；均未设置时默认 `auto`：空目录用 `log`，已有目录保留实际引擎；冲突或未知格式拒绝启动 |
+| `--store-engine=auto\|log` / `DFKV_STORE_ENGINE` | **server** | 盘上存储引擎，只有 log-structured engine；slab 与 file 已在 2.50 移除，选它们或目录里有它们的数据都拒绝启动 |
 | `DFKV_RAM_TIER` / `DFKV_RAM_TIER_BYTES` | **server** | 写穿 RAM 热层 |
 | `DFKV_SERVER_URING` | **server** | io_uring 异步 GET serve 路径 |
-| `DFKV_SLAB_WRITE` | **server** | slab I/O 模式（默认 direct；`buffered` 为退出开关） |
+| `DFKV_SLAB_WRITE` | **server** | LSE 段 I/O 模式（默认 direct；`buffered` 为退出开关；名字沿用 slab 引擎时代） |
 | `DFKV_READ_COALESCE` / `_RECUR_MS` / `_TIMEOUT_MS` | **server** | 读侧 convoy 合并 + RAM 晋升（见根 README "Recommended tuning"） |
 | `DFKV_TENANT_QUOTAS_FILE` / `DFKV_TENANT_DEFAULT_QUOTA_BYTES` | **server** | immutable per-node tenant capacity admission；客户端不要设置 |
 | `DFKV_TCP_FIRST_REQ_MS` / `DFKV_MDS_FIRST_REQ_MS` / `DFKV_METRICS_FIRST_REQ_MS` | **server / mds** | 各 listener 首请求 deadline（默认 30000ms，`0`=关）：deadline 内不发首个请求的连接被踢，防空连接堆积 |
 | `DFKV_METRICS_MAX_CONNS` / `DFKV_MDS_MAX_CONNS` | **mds / metrics** | listener 并发连接上限（metrics 64、MDS 4096），防连接洪泛 |
 
-显式配置的混合车队（不同节点或同一节点不同盘使用 slab/log/file；部分带 RAM 层）对所有客户端**完全等价**。不配置 flag/env 的节点选择 auto：空目录用 log，已有目录保留真实引擎；格式冲突时拒绝启动，不会自行改成其他引擎。
+部分节点带 RAM 层的车队对所有客户端**完全等价**。
 
 受限 tenant 的超额 PUT 返回 `kQuotaExceeded`（上层看到普通 PUT failure，peer
 不进入 I/O cooldown）；这与写入门/全盘压力的 `kCacheFull` 可由 server metrics
@@ -1133,7 +1133,7 @@ lsmod | grep nvidia_peermem
   才出现 hash 的尾块在 request completion 登记 SAVE，并按完成对象保活；event 同时
   携带 lookahead token。legacy 保留原 policy-typed-spec 与 EAGLE-drop 路径。不双读、
   不双写、不保留旧格式 alias；所有 vLLM Python writer/reader 应协同升级并接受一次
-  冷缓存。原生 C ABI、slab 和 RDMA wire 不变，旧对象无需删除。
+  冷缓存。原生 C ABI、盘上格式和 RDMA wire 不变，旧对象无需删除。
 - SAVE 排除易变草稿尾部，LOOKUP 按缩短后边界的实际必需对象判断，LOAD 恢复
   已准入边界的全部必需 group。窗口/循环状态的 PUT 必须在下一步覆盖源缓存前
   完成；异步 GET 在接收器构造时捕获的模型 CUDA device 上完成 fence。
@@ -1969,7 +1969,7 @@ source-controlled layout ID，不允许 runtime 传入部署标签当 payload sc
 ## 相关文档
 
 - [DEPLOY.md](DEPLOY.md) — dfkv 集群（server + MDS）标准部署
-- [ARCHITECTURE.md](ARCHITECTURE.md) — 存储/协议架构（wire 协议、slab、RAM 热层）
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 存储/协议架构（wire 协议、log 存储引擎、RAM 热层）
 - [datapath-perf-notes.md](datapath-perf-notes.md) — RDMA 数据面性能笔记（depth-flat、SG coalescing）
 - [access_log.md](access_log.md) / [METRICS.md](METRICS.md) / [tracing.md](tracing.md) — 可观测性
 - `integration/vllm/README.md` · `integration/lmcache/README.md` — 包内快速参考

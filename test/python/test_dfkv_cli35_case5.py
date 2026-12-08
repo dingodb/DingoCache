@@ -1330,7 +1330,7 @@ class VariantRun:
                 current=binary_role == "current", old=binary_role == "old")}
             argv = [
                 str(binary), "--dir", str(data), "--port", str(port),
-                "--cap", str(CAP_BYTES), "--store-engine", "file",
+                "--cap", str(CAP_BYTES),
                 "--mds", self.mds_endpoint, "--group", self.group,
                 "--id", node_id, "--advertise", f"127.0.0.1:{port}",
                 "--metrics-port", "0", "--metrics-bind", "127.0.0.1",

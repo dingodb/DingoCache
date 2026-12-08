@@ -1,7 +1,7 @@
-// StoreEngine wiring: DiskCacheGroup defaults to auto; a new/empty directory
-// gets log and existing file/slab/log directories retain their engine.
-// Options.engine overrides DFKV_STORE_ENGINE, which overrides the auto default.
-// All backends must round-trip and route across disks identically.
+// StoreEngine wiring: DiskCacheGroup runs the log-structured engine on every
+// disk. "auto" and "log" select it, from Options.engine or DFKV_STORE_ENGINE;
+// "slab" and "file" (removed in 2.50) and directories holding their data are
+// refused without changing anything.
 #include "cache/disk_cache_group.h"
 #include "cache/ram_tier.h"
 #include "cache/kv_node_server.h"
@@ -37,8 +37,7 @@ class EngineTest : public ::testing::Test {
   void ClearEnv() {
     for (const char* name :
          {"DFKV_STORE_ENGINE", "DFKV_DISK_HASH_WEIGHT", "DFKV_SLAB_WRITE",
-          "DFKV_SLAB_GRANULARITY", "DFKV_SLAB_TABLE_SYNC_MS",
-          "DFKV_SLAB_RECLAIM_MS", "DFKV_RAM_TIER",
+          "DFKV_RAM_TIER",
           "DFKV_RAM_TIER_BYTES", "DFKV_RAM_FLUSH_THREADS",
           "DFKV_RAM_TIER_EXTENT_BYTES",
           "DFKV_RAM_TIER_LARGE_RESERVE_BYTES", "DFKV_RAM_TIER_NUMA",
@@ -121,25 +120,6 @@ void ExpectSharedRangeContract(const std::string& backend,
 }
 }  // namespace
 
-TEST_F(EngineTest, FileEngineRoundTripsAcrossDisks) {
-  DiskCacheGroup::Options o;
-  o.cache_dirs = Dirs(3);
-  o.capacity_bytes = 3ull << 30;
-  o.engine = "file";
-  DiskCacheGroup g(o);
-  ExerciseGroup(g);
-}
-
-TEST_F(EngineTest, SlabEngineRoundTripsAcrossDisks) {
-  DiskCacheGroup::Options o;
-  o.cache_dirs = Dirs(3);
-  o.capacity_bytes = 3ull << 30;  // one 1 GiB extent per disk
-  o.engine = "slab";
-  DiskCacheGroup g(o);
-  ExerciseGroup(g);
-  EXPECT_GT(g.UsedBytes(), 0u);
-}
-
 TEST_F(EngineTest, BackendRangeConformanceTable) {
   const BlockKey key{0x1234, 0x5678, 0x9abc};
   const std::string value = "0123456789";
@@ -208,8 +188,6 @@ TEST_F(EngineTest, BackendRangeConformanceTable) {
     groups.push_back(std::move(group));
   };
 
-  add_disk_backend("file", base_ / "file");
-  add_disk_backend("slab", base_ / "slab");
   add_disk_backend("log", base_ / "log");
 
   RamTier::Options ram_options;
@@ -251,104 +229,93 @@ TEST_F(EngineTest, NoOptionOrEnvironmentDefaultsToAutoAndLogOnEmpty) {
   ASSERT_EQ(g.Cache(BlockKey{7, 0}, v.data(), v.size()), Status::kOk);
   EXPECT_TRUE(fs::exists(fs::path(o.cache_dirs[0]) / "lse_super"));
   EXPECT_TRUE(fs::exists(fs::path(o.cache_dirs[0]) / "lse_journal"));
-  EXPECT_FALSE(fs::exists(fs::path(o.cache_dirs[0]) / "slots.tbl"));
-  EXPECT_FALSE(fs::exists(fs::path(o.cache_dirs[0]) / "blocks"));
 }
 
-TEST_F(EngineTest, EnvironmentOverridesSlabDefaultWhenOptionEmpty) {
-  ::setenv("DFKV_STORE_ENGINE", "file", 1);
-  DiskCacheGroup::Options o;
-  o.cache_dirs = Dirs(1);
-  o.capacity_bytes = 1ull << 30;
-  DiskCacheGroup g(o);
-  ASSERT_TRUE(g.Healthy()) << g.StartupError();
-  EXPECT_EQ(g.EngineName(), "file");
-  std::string v(64, 'f');
-  ASSERT_EQ(g.Cache(BlockKey{8, 0}, v.data(), v.size()), Status::kOk);
-  EXPECT_TRUE(fs::exists(fs::path(o.cache_dirs[0]) / "blocks"));
-  EXPECT_FALSE(fs::exists(fs::path(o.cache_dirs[0]) / "slots.tbl"));
-}
-
-TEST_F(EngineTest, ExplicitFileOptionOverridesSlabEnvironment) {
-  ::setenv("DFKV_STORE_ENGINE", "slab", 1);
-  DiskCacheGroup::Options o;
-  o.cache_dirs = Dirs(1);
-  o.capacity_bytes = 1ull << 30;
-  o.engine = "file";
-  DiskCacheGroup g(o);
-  ASSERT_TRUE(g.Healthy()) << g.StartupError();
-  EXPECT_EQ(g.EngineName(), "file");
-  std::string v(64, 'f');
-  ASSERT_EQ(g.Cache(BlockKey{9, 0}, v.data(), v.size()), Status::kOk);
-  EXPECT_TRUE(fs::exists(fs::path(o.cache_dirs[0]) / "blocks"));
-  EXPECT_FALSE(fs::exists(fs::path(o.cache_dirs[0]) / "slots.tbl"));
-}
-
-TEST_F(EngineTest, InvalidEngineAndSlabConfigurationFailClosed) {
+TEST_F(EngineTest, InvalidEngineFailsClosed) {
   DiskCacheGroup::Options options;
   options.cache_dirs = Dirs(1);
   options.capacity_bytes = 1ull << 30;
   options.engine = "typo";
   DiskCacheGroup bad_engine(options);
   EXPECT_FALSE(bad_engine.Healthy());
-  EXPECT_FALSE(bad_engine.StartupError().empty());
-
-  options.engine = "slab";
-  ::setenv("DFKV_SLAB_GRANULARITY", "1048576garbage", 1);
-  DiskCacheGroup bad_number(options);
-  EXPECT_FALSE(bad_number.Healthy());
-  EXPECT_NE(bad_number.StartupError().find("GRANULARITY"),
-            std::string::npos);
+  EXPECT_NE(bad_engine.StartupError().find("'auto' or 'log'"),
+            std::string::npos)
+      << bad_engine.StartupError();
 }
 
-TEST_F(EngineTest, InvalidExplicitSlabCapacityRefusesStartup) {
+// The removed engines, asked for by the option or by the environment: refused
+// with the reason, before anything is created in the directory.
+TEST_F(EngineTest, RemovedEnginesAreRefused) {
+  for (const char* engine : {"slab", "file"}) {
+    for (const bool from_env : {false, true}) {
+      SCOPED_TRACE(std::string(engine) + (from_env ? " (env)" : " (option)"));
+      ClearEnv();
+      const auto dir = Dirs(1)[0];
+      fs::remove_all(dir);
+      DiskCacheGroup::Options o;
+      o.cache_dirs = {dir};
+      o.capacity_bytes = 1ull << 30;
+      if (from_env)
+        ::setenv("DFKV_STORE_ENGINE", engine, 1);
+      else
+        o.engine = engine;
+      DiskCacheGroup g(o);
+      EXPECT_FALSE(g.Healthy());
+      EXPECT_NE(g.StartupError().find("removed in 2.50"), std::string::npos)
+          << g.StartupError();
+      EXPECT_FALSE(fs::exists(dir)) << "nothing was created";
+    }
+  }
+  // The public server constructor selects its store through the environment.
   const auto dirs = Dirs(1);
-  DiskCacheGroup::Options options;
-  options.cache_dirs = dirs;
-  options.capacity_bytes = (1ull << 30) + 1;
-  options.engine = "slab";
-  DiskCacheGroup group(options);
-  EXPECT_EQ(group.EngineName(), "slab");
-  EXPECT_FALSE(group.Healthy());
-  EXPECT_NE(group.StartupError().find("multiple"), std::string::npos);
-  EXPECT_FALSE(fs::exists(fs::path(dirs[0]) / "blocks"));
-
-  // The public server constructor selects its store through the environment;
-  // keep this negative slab case on that supported interface.
   ::setenv("DFKV_STORE_ENGINE", "slab", 1);
-  KvNodeServer server(options.cache_dirs, options.capacity_bytes);
-  EXPECT_EQ(server.engine_name(), "slab");
+  KvNodeServer server(dirs[0], 1ull << 30);
   EXPECT_FALSE(server.Healthy());
   EXPECT_EQ(server.Start(0), Status::kIOError);
   EXPECT_EQ(server.port(), 0);
-  EXPECT_FALSE(fs::exists(fs::path(dirs[0]) / "blocks"));
+  EXPECT_TRUE(fs::is_empty(dirs[0]));
 }
 
-TEST_F(EngineTest, BackendSwitchRequiresExplicitMigration) {
-  DiskCacheGroup::Options options;
-  options.cache_dirs = Dirs(1);
-  options.capacity_bytes = 1ull << 30;
-  options.engine = "file";
-  std::string value(64, 'f');
-  {
-    DiskCacheGroup file(options);
-    ASSERT_TRUE(file.Healthy());
-    ASSERT_EQ(file.Cache(BlockKey{9, 0}, value.data(), value.size()),
-              Status::kOk);
+// A directory a removed engine wrote: refused under "auto" and "log", with
+// the way out, and left as it was.
+TEST_F(EngineTest, DirectoriesOfRemovedEnginesAreRefusedUnchanged) {
+  struct Case {
+    const char* engine_name;
+    std::vector<const char*> files;
+  };
+  const std::vector<Case> cases = {
+      {"slab", {"slab_meta", "slots.tbl", "extents/0"}},
+      {"slab", {"slab_state"}},
+      {"file", {"blocks/0/1"}},
+  };
+  for (const auto& c : cases) {
+    for (const char* engine : {"auto", "log"}) {
+      SCOPED_TRACE(std::string(c.engine_name) + " directory, " + engine);
+      const auto dir = Dirs(1)[0];
+      fs::remove_all(dir);
+      fs::create_directories(dir);
+      for (const char* name : c.files) {
+        fs::create_directories((fs::path(dir) / name).parent_path());
+        std::ofstream(fs::path(dir) / name) << "x";
+      }
+      DiskCacheGroup::Options o;
+      o.cache_dirs = {dir};
+      o.capacity_bytes = 1ull << 30;
+      o.engine = engine;
+      DiskCacheGroup g(o);
+      EXPECT_FALSE(g.Healthy());
+      const std::string& error = g.StartupError();
+      EXPECT_NE(error.find(std::string("holds ") + c.engine_name + " data"),
+                std::string::npos)
+          << error;
+      EXPECT_NE(error.find("removed in 2.50"), std::string::npos) << error;
+      EXPECT_NE(error.find("empty the directory"), std::string::npos) << error;
+      size_t entries = 0;
+      for (const auto& e : fs::recursive_directory_iterator(dir))
+        if (e.is_regular_file()) ++entries;
+      EXPECT_EQ(entries, c.files.size()) << "nothing was added or removed";
+    }
   }
-  options.engine = "slab";
-  {
-    DiskCacheGroup slab(options);
-    EXPECT_FALSE(slab.Healthy());
-    EXPECT_FALSE(slab.StartupError().empty());
-  }
-  options.engine = "file";
-  DiskCacheGroup reopened(options);
-  ASSERT_TRUE(reopened.Healthy());
-  std::string out;
-  ASSERT_EQ(reopened.Range(BlockKey{9, 0}, 0, value.size(), &out),
-            Status::kOk);
-  EXPECT_EQ(out, value);
 }
 
 TEST_F(EngineTest, EmptyAndDuplicateDiskListsAreRejected) {
@@ -374,7 +341,6 @@ TEST_F(EngineTest, NodeRefusesToListenWhenDiskStoreIsUnhealthy) {
 
 TEST_F(EngineTest, RequestedRamTierFailureRefusesDiskOnlyStartup) {
   const auto dirs = Dirs(1);
-  ::setenv("DFKV_STORE_ENGINE", "file", 1);
   ::setenv("DFKV_RAM_TIER", "1", 1);
   // Larger than the userspace virtual address range: posix_memalign must fail
   // before any page touch, independent of host free memory or overcommit.
@@ -406,62 +372,6 @@ TEST_F(EngineTest, ExperimentalEnvironmentHasNoEffectOnAutoOrLog) {
       EXPECT_TRUE(fs::exists(fs::path(o.cache_dirs[0]) / "lse_super"));
     }
   }
-}
-
-// "auto" chooses per directory: an empty one gets log, a slab or file
-// directory keeps its engine, and a node may mix them. Per-disk views follow
-// each disk's own engine.
-TEST_F(EngineTest, AutoChoosesEachDirectorysEngine) {
-  const auto dirs = Dirs(3);
-  std::string value(64, 'a');
-  {
-    DiskCacheGroup::Options o;
-    o.cache_dirs = {dirs[1]};
-    o.capacity_bytes = 1ull << 30;
-    o.engine = "file";
-    DiskCacheGroup file(o);
-    ASSERT_TRUE(file.Healthy()) << file.StartupError();
-    ASSERT_EQ(file.Cache(BlockKey{1, 0}, value.data(), value.size()),
-              Status::kOk);
-    o.cache_dirs = {dirs[2]};
-    o.engine = "slab";
-    DiskCacheGroup slab(o);
-    ASSERT_TRUE(slab.Healthy()) << slab.StartupError();
-  }
-  DiskCacheGroup::Options o;
-  o.cache_dirs = dirs;  // empty, file, slab
-  o.capacity_bytes = 3ull << 30;
-  o.engine = "auto";
-  DiskCacheGroup g(o);
-  ASSERT_TRUE(g.Healthy()) << g.StartupError();
-  EXPECT_EQ(g.EngineName(), "mixed");
-  EXPECT_TRUE(g.HasSlabDisks());
-  ASSERT_EQ(g.DiskCount(), 3u);
-  EXPECT_EQ(g.DiskEngineName(0), "log") << "empty: the stage-10 default";
-  EXPECT_EQ(g.DiskEngineName(1), "file");
-  EXPECT_EQ(g.DiskEngineName(2), "slab");
-  // Slab-only per-disk views are indexed by disk, not by slab disk.
-  EXPECT_EQ(g.DiskWatermarkObservation(0).capacity_bytes, 0u)
-      << "the log disk has no slab observation";
-  EXPECT_EQ(g.DiskWatermarkObservation(1).capacity_bytes, 0u)
-      << "the file disk has no slab observation";
-  EXPECT_NE(g.DiskWatermarkObservation(2).capacity_bytes, 0u);
-}
-
-TEST_F(EngineTest, AutoOnAllSlabDirectoriesIsSlab) {
-  DiskCacheGroup::Options o;
-  o.cache_dirs = Dirs(2);
-  o.capacity_bytes = 2ull << 30;
-  o.engine = "slab";
-  {
-    DiskCacheGroup first(o);
-    ASSERT_TRUE(first.Healthy()) << first.StartupError();
-    EXPECT_EQ(first.EngineName(), "slab");
-  }
-  o.engine = "auto";
-  DiskCacheGroup again(o);
-  ASSERT_TRUE(again.Healthy()) << again.StartupError();
-  EXPECT_EQ(again.EngineName(), "slab");
 }
 
 // What "auto" and "log" refuse, without changing anything in the directory.
@@ -504,28 +414,6 @@ TEST_F(EngineTest, AutoAndLogRefuseWhatTheyDoNotOwn) {
   }
 }
 
-// Under "auto", lost+found is still the slab engine's business: a slab store
-// whose lost+found holds files opens as before (and creating one in a
-// directory holding anything stays refused by slab itself).
-TEST_F(EngineTest, AutoKeepsSlabsBehaviourForLostAndFound) {
-  DiskCacheGroup::Options o;
-  o.cache_dirs = Dirs(1);
-  o.capacity_bytes = 1ull << 30;
-  o.engine = "slab";
-  {
-    DiskCacheGroup created(o);
-    ASSERT_TRUE(created.Healthy()) << created.StartupError();
-    EXPECT_EQ(created.EngineName(), "slab");
-  }
-  o.engine = "auto";
-  fs::create_directories(fs::path(o.cache_dirs[0]) / "lost+found");
-  std::ofstream(fs::path(o.cache_dirs[0]) / "lost+found" / "#4711") << "x";
-  DiskCacheGroup again(o);
-  ASSERT_TRUE(again.Healthy()) << again.StartupError();
-  EXPECT_EQ(again.EngineName(), "slab");
-  EXPECT_TRUE(fs::exists(fs::path(o.cache_dirs[0]) / "lost+found" / "#4711"));
-}
-
 // The environment selects auto as the option does, independent of the
 // retired experimental variable.
 TEST_F(EngineTest, AutoFromTheEnvironmentUsesLogOnEmpty) {
@@ -541,66 +429,8 @@ TEST_F(EngineTest, AutoFromTheEnvironmentUsesLogOnEmpty) {
   EXPECT_TRUE(fs::exists(fs::path(o.cache_dirs[0]) / "lse_super"));
 }
 
-// A node whose disks run different engines: the per-disk slab samples list
-// the slab disks only, and retention is the slab disks' (the file engine
-// keeps none, and would read as disabled with no TTL).
-TEST_F(EngineTest, MixedNodeReportsSlabViewsForSlabDisksOnly) {
-  const auto dirs = Dirs(2);
-  {
-    DiskCacheGroup::Options o;
-    o.cache_dirs = {dirs[1]};
-    o.capacity_bytes = 1ull << 30;
-    o.engine = "file";
-    DiskCacheGroup file(o);
-    ASSERT_TRUE(file.Healthy()) << file.StartupError();
-    std::string v(64, 'm');
-    ASSERT_EQ(file.Cache(BlockKey{1, 0}, v.data(), v.size()), Status::kOk);
-  }
-  SlabAllocator::RetentionStats slab_only;
-  {
-    DiskCacheGroup::Options o;
-    // Prepare the actual legacy disk. Under auto, an empty directory is log,
-    // so a slab retained only for its statistics cannot prove mixed behavior.
-    o.cache_dirs = {dirs[0]};
-    o.capacity_bytes = 1ull << 30;
-    o.engine = "slab";
-    DiskCacheGroup slab(o);
-    ASSERT_TRUE(slab.Healthy()) << slab.StartupError();
-    slab_only = slab.RetentionStats();
-  }
-  ::setenv("DFKV_STORE_ENGINE", "auto", 1);
-  {
-    DiskCacheGroup::Options o;
-    o.cache_dirs = dirs;
-    o.capacity_bytes = 2ull << 30;
-    DiskCacheGroup g(o);
-    ASSERT_TRUE(g.Healthy()) << g.StartupError();
-    ASSERT_EQ(g.EngineName(), "mixed");
-    const auto rs = g.RetentionStats();
-    EXPECT_EQ(rs.enabled, slab_only.enabled);
-    EXPECT_EQ(rs.max_ttl_s, slab_only.max_ttl_s);
-    EXPECT_EQ(rs.headroom_pct, slab_only.headroom_pct);
-    EXPECT_EQ(rs.budget_bytes, slab_only.budget_bytes);
-  }
-  KvNodeServer server(dirs, 2ull << 30);
-  ASSERT_TRUE(server.Healthy());
-  EXPECT_EQ(server.engine_name(), "mixed");
-  EXPECT_FALSE(server.write_mode().empty());
-  const std::string m = server.MetricsText();
-  const std::string slab_disk = "disk=\"" + dirs[0] + "\"";
-  const std::string file_disk = "disk=\"" + dirs[1] + "\"";
-  EXPECT_NE(m.find("dfkv_slab_disk_capacity_bytes{" + slab_disk),
-            std::string::npos)
-      << m;
-  EXPECT_EQ(m.find("dfkv_slab_disk_capacity_bytes{" + file_disk),
-            std::string::npos)
-      << "no zero samples for the file disk";
-  EXPECT_NE(m.find("dfkv_disk_engine_info{" + file_disk + ",engine=\"file\"}"),
-            std::string::npos);
-}
-
-// The log engine behind the group: the same round trips as the others, a
-// restart keeps what was stored, and "auto" finds the log directory again.
+// The log engine behind the group: round trips across disks, a restart keeps
+// what was stored, and "auto" finds the log directory again.
 TEST_F(EngineTest, LogEngineRoundTripsAcrossDisksAndRestarts) {
   DiskCacheGroup::Options o;
   o.cache_dirs = Dirs(3);
@@ -610,7 +440,6 @@ TEST_F(EngineTest, LogEngineRoundTripsAcrossDisksAndRestarts) {
     DiskCacheGroup g(o);
     ASSERT_TRUE(g.Healthy()) << g.StartupError();
     EXPECT_EQ(g.EngineName(), "log");
-    EXPECT_FALSE(g.HasSlabDisks());
     ExerciseGroup(g);
     std::string v(5000, 'k');
     ASSERT_EQ(g.Cache(BlockKey{77, 7}, v.data(), v.size()), Status::kOk);

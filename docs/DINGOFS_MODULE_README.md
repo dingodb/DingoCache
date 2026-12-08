@@ -12,17 +12,13 @@ DingoFS as its L3 external KV store (GLM-5.1 / MLA). Two layers:
      returned separately; no model, dtype, page, layer, geometry, or checksum
      envelope is prepended.
    - `con_hash.{h,cc}` — Ketama ring (client-side routing).
-   - `store_engine.h` / `disk_slab_store.{h,cc}` — the default single-disk
-     extent-slab store: bounded disk + LRU + **cache-only / no S3** (miss =
-     clean NotFound); `Cache()` is synchronous and durable-visible.
-     `kv_store.{h,cc}` is the explicitly selected file-per-block diagnostic
-     backend.
+   - `store_engine.h` / `log_store.{h,cc}` — the single-disk log-structured
+     store: bounded disk + eviction + **cache-only / no S3** (miss = clean
+     NotFound); `Cache()` is synchronous and durable-visible.
    - `disk_cache_group.{h,cc}` — **multi-NVMe per node** (like dingo-cache
      `--cache_dir=d1,d2,d3`): one selected `StoreEngine` per disk, intra-node
      Ketama routes a block to one disk, and total capacity is split across
-     disks. With no option/env the selection is slab; invalid slab geometry
-     refuses startup rather than choosing file. `dfkv_server --dir` accepts
-     comma-separated paths.
+     disks. `dfkv_server --dir` accepts comma-separated paths.
    - `transport.h` + `tcp_transport.{h,cc}` — transport abstraction + a real TCP
      loopback impl used by the standalone harness.
    - `kv_node_server.{h,cc}` + `dfkv_server_main.cc` — a cache-node daemon
@@ -49,7 +45,7 @@ cd test/unit/cache/kvclient/python && python3 -m unittest test_dingofs_hicache  
 ```
 
 ## Deploy for pre-prod FUNCTIONAL validation (no GPU needed to test the path)
-- Run one `dfkv_server` per node (`--dir <nvme path> --port <p> --cap <bytes>`); this intentionally omits the engine option and therefore starts slab.
+- Run one `dfkv_server` per node (`--dir <nvme path> --port <p> --cap <bytes>`).
 - Launch SGLang with `--hicache-storage-backend dynamic` +
   `--hicache-storage-backend-extra-config '{"backend_name":"dfkv",
   "module_path":"dfkv_hicache","class_name":"DfkvHiCache","interface_v1":1,

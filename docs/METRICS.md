@@ -77,7 +77,7 @@ curl -s 127.0.0.1:9100/metrics
 
 > **v1.8.0 起**：`dfkvctl ring` 多一列 `INFO` = 各节点在注册/心跳时自报的
 > `ver=…,engine=…,wr=…,disks=…,cap=…,ram=…,rdma=…,qd=…`（运行时 resolved
-> 真相，非 flag 意图；`wr=` 是 slab 的 direct/buffered resolved 写模式，`qd=`
+> 真相，非 flag 意图；`qd=`
 > 是 server 端协商后的 pipeline depth）。有盘 store 终态故障、仍在其余盘上服务的节点
 > 在末尾追加 `store=degraded`；健康盘少于 `DFKV_DEGRADED_MIN_DISKS` 的节点追加
 > `store=failed`，同时以 `DEGRADED` 退出 placement（见 §3.1 `dfkv_server_ring_eligible`）。
@@ -123,7 +123,7 @@ dfkvctl stat <ip:port>                        # 单节点原始 /metrics 文本�
 
 | 指标 | 类型 | 含义 |
 |---|---|---|
-| `dfkv_build_info{version,transport,engine,write_mode[,node,group]}` | gauge | 版本 + 构建传输（rdma/tcp）+ resolved 存储引擎；slab 的 `write_mode` 为 `direct`/`buffered`，显式 file 为 `n/a`；设置 `--id`/`--group` 时追加 `node`/`group` label；恒为 1 |
+| `dfkv_build_info{version,transport,engine,write_mode[,node,group]}` | gauge | 版本 + 构建传输（rdma/tcp）+ 存储引擎（`log`）与 `write_mode`（配置的段写模式 `direct`/`buffered`，即 `DFKV_SLAB_WRITE`）；设置 `--id`/`--group` 时追加 `node`/`group` label；恒为 1 |
 | `dfkv_uptime_seconds` | gauge | 启动至今秒数 |
 | `dfkv_storage_healthy` | gauge | 当前 disk group 与显式请求 RAM tier 的 terminal health；0 时 `/healthz`、`/readyz` 均为 503 |
 | `dfkv_server_startup_complete` / `dfkv_server_mds_registration_ready` / `dfkv_server_healthy` / `dfkv_server_ready` | gauge | startup、本次首次 MDS 注册门、本地动态 health、三者合取；`dfkvctl stat --all` 用这组稳定 gauge 判定节点健康 |
@@ -162,7 +162,7 @@ dfkvctl stat <ip:port>                        # 单节点原始 /metrics 文本�
 | `dfkv_disk_takeover_excluded{disk}` | gauge | 1：本次启动删不掉这块盘上不属于它的 key（WARN），本轮运行里它不再承接坏盘的 key（自己的 key 照常服务）；故障记录保留，下次启动重试 |
 | `dfkv_disks_open_dropped_keys{reason}` | gauge | 本次启动因故障或盘内环历史清扫而删掉的 key 数：`failed_disk` = 清空故障盘，`not_home` = 其余盘上不属于本盘的 key（上一轮代坏盘承接的），`unusable_record` = 故障记录读不全或写着本节点没有的目录时清空所有盘，`ring_changed` = 盘环定义或历史变化后的非本盘清扫，`ring_reset` = 外来盘、缺席盘、多数不明或显式 `DFKV_DISK_RING_CHANGE=reset` 导致整盘清空。没有相应事件的启动为 0 |
 | `dfkv_disk_used_bytes{disk}` / `dfkv_disk_objects{disk}` | gauge | 每盘占用 / 对象 |
-| `dfkv_disk_engine_info{disk,engine}` | gauge | 恒为 1：每块盘实际运行的存储引擎（`slab`、`file`、`log`）。默认 `auto` 按目录选引擎时，各盘可能不同 |
+| `dfkv_disk_engine_info{disk,engine}` | gauge | 恒为 1：每块盘运行的存储引擎（`log`，slab 与 file 已在 2.50 移除） |
 | `dfkv_lse_segments{disk,disk_index}` / `dfkv_lse_segments_free` / `dfkv_lse_segments_sealed` / `dfkv_lse_sealer_queue` / `dfkv_lse_shadows` | gauge | 仅 `log` 引擎盘：段总数 / 空闲段（含预开段）/ 已封段 / 待封段 / 未进索引但仍可恢复的副本数 |
 | `dfkv_lse_segments_sealed_total` / `dfkv_lse_segments_reclaimed_total` / `dfkv_lse_inline_reclaims_total` | counter | 仅 `log` 引擎盘：封段 / 回收段 / PUT 因无空闲段自行回收的段 |
 | `dfkv_lse_inline_reclaim_microseconds_total` / `dfkv_lse_sealer_queue_waits_total` / `dfkv_lse_sealer_queue_wait_microseconds_total` / `dfkv_lse_cleaner_waits_total` / `dfkv_lse_cleaner_wait_microseconds_total` | counter | 仅 `log` 引擎盘：写入路径上的等待。PUT 自行回收段的耗时；写入者（PUT 或搬迁）因待封队列已满而等待封段器的次数 / 耗时；PUT 找不到空间、等待刚启动的清理器的次数 / 耗时（启动后 1 秒内）。用两者之比看平均等待 |
@@ -306,51 +306,12 @@ client pull READ/release 与 server exact-grant/pin 指标。
 | `dfkv_read_coalesce_held_reads_total` | counter | follower 自己读、不等 leader 的次数：它所在的 serve 线程手里还有自己登记、尚未完成的读（等下去可能和别的线程互等，例如两条连接以相反顺序读同一批 key）。非零只说明合并少了一次，不是故障 |
 | `dfkv_put_key_lock_waits_total`, `dfkv_put_key_lock_wait_us_total` | counter | PUT 等同一个 key 的另一个 PUT（RAM write-back 下 PUT 按 key 串行）的次数和累计微秒；不同 key 不互等 |
 
-slab 引擎内部（**resolved engine=slab 时输出**——按运行时实际引擎判定，不设 flag/env 的默认也命中；file 引擎无此系列）：
+RAM write-back 下挂起的 RETAIN SET：
 | 指标 | 类型 | 含义 |
 |------|------|------|
-| `dfkv_slab_put_busy_total` | counter | 盘层以 `kCacheFull` 拒绝、但不是因为缺槽的 PUT：该 key 仍占着一个未结束操作的槽，或它的延迟删除等在途读写超过 5 秒上限。节点健康，客户端算作未存、不冷却节点；2.39 及更早版本这里返回 `kIOError`。不计入 `dfkv_slab_put_no_slot_total`。持续升高说明有 pin 或槽一直不释放 |
 | `dfkv_retain_pending_applied_total` | counter | 挂起的 RETAIN SET（值还只在 RAM、尚未落盘时收到的 SET，客户端得到 `kProtectedNew`）在值落盘时被应用的次数 |
 | `dfkv_retain_pending_denied_total` | counter | 其中盘在应用时拒绝的次数（留存预算已满，`kDenied`）：客户端被告知受保护，实际没有保护。持续增长说明留存预算不够 |
 | `dfkv_retain_pending_entries` | gauge | 当前挂起、等值落盘的 SET 数。值落盘、被丢弃或被删除时移出；上限 2^20，满后对只在 RAM 的值的 SET 一律 `kDenied` |
-| `dfkv_slab_put_no_slot_total` | counter | 盘层因分配不到槽而以 `kCacheFull` 拒绝的写入：既有客户端 PUT，也有 RAM 层向盘刷写的每一次尝试（重试各算一次）。分配不到槽指该 size class 的槽全部被在途读写 pin 住或被留存（`DFKV_RETAIN_*`）保护，也没有可以挪用的 extent；分配器极少见的索引插入失败也计入这里。节点是健康的，客户端把被拒的 PUT 算作未存、不冷却节点；2.38 及更早版本这里返回 `kIOError`，会被客户端当成节点故障。持续升高说明留存预算或并发占满了某个 size class |
-| `dfkv_slab_dio_write_fallback_total` / `dfkv_slab_dio_read_fallback_total` | counter | direct 模式下回退 buffered 的写/读——**非零升高 = page cache 悄悄回来了**（对齐条件被破坏），direct 部署重点盯 |
-| `dfkv_slab_table_sync_total` | counter | slots.tbl 的周期同步与关闭时同步次数（`DFKV_SLAB_TABLE_SYNC_MS`；默认 `boot` 下 100 ms、`auto` 下 5 s 一次，`off` 下只在关闭时同步，所以 `off` 运行期为 0 是正常的） |
-| `dfkv_slab_extent_steals_total` / `dfkv_slab_extent_returns_total` | counter | 跨 class extent 抢占（伴随驱逐，容量失衡信号）/ 全空 extent 主动回池（无损再平衡） |
-| `dfkv_slab_cold_steals_total` | counter | 命中"全局最冷 extent"护栏的跨 class 抢占（donor 全部内容都冷于 `DFKV_SLAB_COLD_STEAL_WINDOW` 窗口才走此路，满环自噬护栏；0=窗口关闭） |
-| `dfkv_slab_watermark_evictions_total` / `dfkv_slab_watermark_slot_removals_total` | counter | 全局水位回收移除的对象数，包含最后一个 resident 经整 extent 回调清除的对象；不再以 extent 为单位 |
-| `dfkv_slab_watermark_extent_clears_total` | counter | 成功的整 extent 元数据清除写入数，不等于对象数或 fdatasync 次数 |
-| `dfkv_slab_watermark_ticks_total` / `dfkv_slab_watermark_active` | counter / gauge | bounded eviction tick 数 / hysteresis 是否仍在 drain |
-| `dfkv_slab_watermark_last_tick_us` / `max_tick_us` | gauge | 最近 / 进程最大 watermark 锁区间微秒数 |
-| `dfkv_slab_watermark_max_victims_per_tick` / `dfkv_slab_watermark_max_visits_per_tick` | gauge | 每盘每 tick 的 slot 移除上限 / 扫描上限；替代旧 max-extents gauge |
-| `dfkv_slab_watermark_slot_record_clears_total` / `dfkv_slab_watermark_record_clear_bytes_total` | counter | 全局回收成功的单 slot tombstone 写入数 / 单 slot 与整 extent 元数据写入字节；不代表同步持久化或物理写放大 |
-| `dfkv_slab_watermark_freed_slot_bytes_total` / `dfkv_slab_watermark_scan_visits_total` | counter | 全局回收释放的分配字节 / 扫描位置次数 |
-| `dfkv_slab_disk_run_epoch` / `dfkv_slab_disk_capacity_bytes` | gauge | 按 `disk`、`disk_index` 标记的运行 epoch / 容量；各盘引擎不同时只列 slab 盘 |
-| `dfkv_slab_disk_watermark_high_bytes` / `dfkv_slab_disk_watermark_low_bytes` / `dfkv_slab_disk_reclaim_interval_ms` / `dfkv_slab_disk_watermark_active` | gauge | 每盘解析后的水位、回收周期及活跃状态 |
-| `dfkv_slab_disk_watermark_high_observations_total` | counter | 每盘回收线程实际观察到 used > high 的次数；不等于回收次数 |
-| `dfkv_slab_disk_watermark_last_high_bytes` / `dfkv_slab_disk_watermark_peak_high_bytes` | gauge | 最近 / 本次运行最大超高水位观察值；历史 peak 不能单独证明新阶段跨水位 |
-| `dfkv_slab_table_rebuilt_objects` / `dfkv_slab_rebuild_scanned_bytes` / `dfkv_slab_rebuild_scan_chunks` / `dfkv_slab_rebuild_sparse_ranges` / `dfkv_slab_rebuild_mmap_scans` | gauge | 上次启动冷升从 slots.tbl 恢复的对象数 / 扫描字节 / chunk / sparse range / mmap 的表数（冷升目录规模诊断） |
-| `dfkv_slab_rebuild_corrupt_records_total` / `dfkv_slab_rebuild_rejected_records_total` / `dfkv_slab_rebuild_sequential_fallbacks_total` | counter | 启动 rebuild 丢弃的损坏记录 / 因几何不安全被清除的合法记录 / sparse seek 退化为顺序扫描的次数（任一非零都值得看日志） |
-| `dfkv_slab_deferred_removes_total` | counter | 被在飞 I/O 延迟执行的 Remove |
-| `dfkv_slab_inflight_keys` / `dfkv_slab_prep_holds` | gauge | 锁外 I/O 在飞 key 数 / 未释放的异步 prep 持有数（持续增长 = 泄漏） |
-| `dfkv_slab_reclaimed_total` | counter | 后台回收线程预驱逐的 slot 数（`DFKV_SLAB_RECLAIM_MS`，默认 50ms）——持续为 0 且 PUT 延迟高 = 回收被关或池未满，先查 `--slab-reclaim-ms` |
-| `dfkv_slab_rebalanced_total` | counter | 回收线程从冷 class 搬给热 class 的 extent 数（类再平衡）——换模型/尺寸迁移期应看到增长，稳态应静止 |
-| `dfkv_slab_batched_writes_total` / `dfkv_slab_uring_write_batches_total` | counter | 进入 batched store visit 的 payload 写数 / io_uring 单次 submit 轮数 |
-| `dfkv_slab_bind_wipes_total` | counter | extent 绑定新 class 前完成的旧 slot-grid 清理 |
-| `dfkv_slab_payload_crc_failures_total` | counter | 整值读取时 payload 与写入时记录的 CRC32C 不符的次数；该值按 miss 返回并像 REMOVE 一样删除。旧版本写的记录不带 CRC，不检查 |
-| `dfkv_slab_metadata_io_errors_total` / `dfkv_slab_unclean_resets_total` | counter | slots.tbl/epoch 持久化失败 / 冷升时丢弃 dirty epoch |
-| `dfkv_slab_warm_restarts_total` | counter | 非干净退出后保留了缓存的盘数（`DFKV_SLAB_WARM_RESTART` 为 `auto` 或 `boot` 时才会非零）；与 `unclean_resets` 互斥，清零的原因见启动日志 |
-| `dfkv_slab_trust_tokens_held` | gauge | 当前持有可信令牌的盘数。正常运行时等于盘数（同步表的瞬间会短暂变少）；长期偏少说明令牌建不出来或该盘出过元数据错误，此时非干净退出会清零 |
-| `dfkv_slab_eviction_record_clears_total` / `dfkv_slab_record_writes_total` | counter | allocator 复用前持久清除记录 / 已提交 slots.tbl record 写数 |
-| `dfkv_slab_capacity_bytes` / `dfkv_slab_allocated_bytes` / `dfkv_slab_payload_bytes` / `dfkv_slab_internal_fragmentation_bytes` | gauge | 物理 payload 容量 / 已占 slot / 逻辑 payload / 内部碎片 |
-| `dfkv_slab_allocator_objects` / `dfkv_slab_committed_objects` | gauge | allocator resident（含未提交写）/ reader-visible 已提交对象 |
-| `dfkv_slab_classes` / `dfkv_slab_bound_extents` / `dfkv_slab_pool_extents` | gauge | live class 数 / 已绑定 extent / 未绑定共享池 extent |
-| `dfkv_slab_class_extents{slot_size}` / `dfkv_slab_class_resident_objects{slot_size}` / `dfkv_slab_class_free_slots{slot_size}` | gauge | 每个 live size class 的 extent、resident、可立即分配 slot |
-| `dfkv_slab_class_allocated_bytes{slot_size}` / `dfkv_slab_class_useful_bytes{slot_size}` / `dfkv_slab_class_fragmentation_bytes{slot_size}` | gauge | 每 class 的占用、有效 payload、内部碎片 |
-| `dfkv_slab_class_read_heat{slot_size}` / `dfkv_slab_class_put_total{slot_size}` | gauge / counter | 每 class 的衰减读热度 / 累计 PUT |
-| `dfkv_slab_class_tail_age{slot_size}` | gauge | 该 class 下一个要淘汰的值自写入或最近一次读以来经过的分配器操作数（多盘取最大）；各 class 差得多说明空间分配与当前负载不匹配（`DFKV_SLAB_BALANCE`） |
-| `dfkv_slab_balance_moves_total` / `dfkv_slab_balance_max_hold_us` | counter / gauge | `DFKV_SLAB_BALANCE=1` 时按 tail age 在 class 间挪动的 extent 数 / 一次挪动占用 store 锁的最长时间 |
-| `dfkv_slab_failed_disks` / `dfkv_slab_healthy` | gauge | fail-closed disk 数 / 全部 slab disk 是否健康 |
 
 PUT 准入门（**仅 `--put-inflight-limit > 0` 时输出**）：
 | `dfkv_put_busy_total` | counter | 被准入门以 kCacheFull 快速拒绝的 PUT（受控 miss，替代深队列尾延迟） |

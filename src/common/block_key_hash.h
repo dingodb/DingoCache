@@ -13,8 +13,8 @@
 
 namespace dfkv {
 
-// Every field mixed, seeded per process, as the log store's and slab's
-// indexes do: keys whose fields are related (digest_hi a multiple of
+// Every field mixed, seeded per process, as the log store's and the RAM
+// tier's indexes do: keys whose fields are related (digest_hi a multiple of
 // digest_lo, as a client's counters can be) must not collide, and keys
 // chosen to collide cannot be computed from outside the process. The former
 // digest_hi ^ digest_lo * C put every key {id * C + 1, id} into a handful of

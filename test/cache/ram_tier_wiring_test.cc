@@ -2,9 +2,10 @@
 // to RAM (sync-visible, async-flushed) and GET is served from RAM; disabled by
 // default the node behaves exactly as before. End-to-end over the TCP transport.
 #include "cache/kv_node_server.h"
-#include "cache/disk_slab_store.h"
-#include "cache/kv_store.h"
 #include "cache/log_store.h"
+#include "cache/lse_format.h"
+#include "cache/lse_io.h"
+#include "../support/failing_lse_io.h"
 #include "client/key_map.h"
 #include "transport/tcp_transport.h"
 #include "transport/transport.h"
@@ -40,47 +41,88 @@ using namespace dfkv;  // NOLINT
 
 using namespace std::chrono_literals;
 
-namespace dfkv {
-// Named like the store's test peer (its friend). BreakStateFd breaks the
-// state file descriptor, so the next write of slab_state fails.
-class DiskSlabStoreTestPeer {
- public:
-  static void BreakStateFd(DiskSlabStore* store) {
-    if (store->state_fd_ >= 0) ::close(store->state_fd_);
-    store->state_fd_ = -1;
-  }
-  // Fail the store's writes: `record` is the metadata failure that fails a
-  // store for good, `payload` a write that fails and may work again.
-  static void SetRecordWriteHook(DiskSlabStore* store,
-                                 std::function<bool()> hook) {
-    store->record_write_hook_for_test_ = std::move(hook);
-  }
-  static void SetPayloadWriteHook(DiskSlabStore* store,
-                                  std::function<bool()> hook) {
-    store->payload_write_hook_for_test_ = std::move(hook);
-  }
-  // A read or write in flight holds its slot like this.
-  static bool PinSlot(DiskSlabStore* store, const BlockKey& key) {
-    std::lock_guard<std::mutex> lock(store->mu_);
-    return store->alloc_->Pin(key);
-  }
-  static bool UnpinSlot(DiskSlabStore* store, const BlockKey& key) {
-    std::lock_guard<std::mutex> lock(store->mu_);
-    return store->alloc_->Unpin(key);
-  }
-};
-}  // namespace dfkv
-
 namespace {
-// A slab store that opens like any other and whose activation fails where a
-// failing disk would make it fail: writing the dirty state.
-class CannotBeActivated : public DiskSlabStore {
- public:
-  using DiskSlabStore::DiskSlabStore;
-  bool Activate() override {
-    DiskSlabStoreTestPeer::BreakStateFd(this);
-    return DiskSlabStore::Activate();
+using FailingIo = FailingLseIo;
+
+LogStore::Options LogOptions(const std::string& dir, uint64_t capacity,
+                             bool defer_activation = false,
+                             std::shared_ptr<lse::IoBackend> io = {}) {
+  LogStore::Options o;
+  o.dir = dir;
+  o.capacity_bytes = capacity;
+  o.defer_activation = defer_activation;
+  o.io = std::move(io);
+  return o;
+}
+
+// The log store's superblock, which its activation marks in use.
+std::string StateFile(const fs::path& dir) {
+  std::ifstream in(dir / "lse_super", std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+}
+
+// Whether the log store in `dir` was closed clean (read without opening it):
+// the newer of the superblock's two copies says so.
+bool ClosedClean(const fs::path& dir) {
+  const std::string bytes = StateFile(dir);
+  bool found = false;
+  lse::Superblock newest;
+  for (size_t copy = 0; copy < 2; ++copy) {
+    lse::Superblock super;
+    if (bytes.size() < (copy + 1) * lse::kBlockBytes ||
+        lse::DecodeSuperblock(
+            reinterpret_cast<const uint8_t*>(bytes.data()) +
+                copy * lse::kBlockBytes,
+            /*allow_development=*/false, &super) != lse::DecodeError::kOk)
+      continue;
+    if (!found || super.sequence > newest.sequence) newest = super;
+    found = true;
   }
+  return found && newest.clean != 0;
+}
+
+// A log store whose writes the test can refuse without failing the store:
+// `write_ok` false is an I/O error that may pass, `no_room` the kCacheFull a
+// disk answers when it has no room at the moment. A store that fails for
+// good is made with a FailingIo.
+class HookedLogStore : public LogStore {
+ public:
+  explicit HookedLogStore(LogStore::Options o) : LogStore(std::move(o)) {}
+  void SetWriteOk(std::function<bool()> write_ok) {
+    std::lock_guard<std::mutex> lock(mu_);
+    write_ok_ = std::move(write_ok);
+  }
+  std::atomic<bool> no_room{false};
+  Status Cache(const BlockKey& key, const void* data, size_t len) override {
+    const Status refused = Refusal();
+    return refused != Status::kOk ? refused : LogStore::Cache(key, data, len);
+  }
+  Status CacheDirect(const BlockKey& key, char* data, size_t len,
+                     size_t cap) override {
+    const Status refused = Refusal();
+    return refused != Status::kOk ? refused
+                                  : LogStore::CacheDirect(key, data, len, cap);
+  }
+  // While a hook is set, item by item through CacheDirect above.
+  std::vector<Status> CacheDirectBatch(
+      const std::vector<CacheBatchItem>& items) override {
+    if (!Hooked()) return LogStore::CacheDirectBatch(items);
+    return StoreEngine::CacheDirectBatch(items);
+  }
+
+ private:
+  bool Hooked() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return no_room.load() || static_cast<bool>(write_ok_);
+  }
+  Status Refusal() {
+    if (no_room.load()) return Status::kCacheFull;
+    std::lock_guard<std::mutex> lock(mu_);
+    return write_ok_ && !write_ok_() ? Status::kIOError : Status::kOk;
+  }
+  std::mutex mu_;
+  std::function<bool()> write_ok_;
 };
 }  // namespace
 
@@ -197,12 +239,6 @@ class KvNodeServerWiringTestPeer {
   static uint64_t RamDirty(KvNodeServer& server) {
     return server.ram_->DirtyObjects();
   }
-  static uint64_t UncleanResets(KvNodeServer& server) {
-    return server.group_.SlabStats().unclean_resets;
-  }
-  static uint64_t WarmRestarts(KvNodeServer& server) {
-    return server.group_.SlabStats().warm_restarts;
-  }
   static size_t PendingRetains(KvNodeServer& server) {
     std::lock_guard<std::mutex> lk(server.pending_retain_mu_);
     return server.pending_retain_.size();
@@ -216,25 +252,30 @@ class KvNodeServerWiringTestPeer {
 namespace {
 // Count actual backend entry, including failed writes; absence of a file alone
 // would not prove a terminal rejection avoided the direct-disk handler.
-class CountingStore : public KVStore {
+class CountingStore : public LogStore {
  public:
   CountingStore(const std::string& path, uint64_t capacity,
                 std::atomic<size_t>& calls)
-      : KVStore(Options{path, capacity}), calls_(calls) {}
+      : LogStore(LogOptions(path, capacity)), calls_(calls) {}
   Status Cache(const BlockKey& key, const void* data, size_t len) override {
     calls_.fetch_add(1, std::memory_order_relaxed);
-    return KVStore::Cache(key, data, len);
+    return LogStore::Cache(key, data, len);
   }
   Status CacheDirect(const BlockKey& key, char* data, size_t len,
                      size_t cap) override {
     calls_.fetch_add(1, std::memory_order_relaxed);
-    return KVStore::CacheDirect(key, data, len, cap);
+    return LogStore::CacheDirect(key, data, len, cap);
+  }
+  // Item by item, so that every item is counted.
+  std::vector<Status> CacheDirectBatch(
+      const std::vector<CacheBatchItem>& items) override {
+    return StoreEngine::CacheDirectBatch(items);
   }
   Status RangeDirect(const BlockKey& key, uint64_t offset, uint64_t length,
                      char* io_buf, size_t io_cap, const char** out_data,
                      size_t* out_len, size_t* value_len) override {
     direct_reads.fetch_add(1, std::memory_order_relaxed);
-    return KVStore::RangeDirect(key, offset, length, io_buf, io_cap, out_data,
+    return LogStore::RangeDirect(key, offset, length, io_buf, io_cap, out_data,
                                 out_len, value_len);
   }
   std::atomic<size_t> direct_reads{0};
@@ -272,24 +313,29 @@ struct OpenFlushOnExit {
   ~OpenFlushOnExit() { barrier.Open(); }
 };
 
-class BlockingBypassStore : public KVStore {
+class BlockingBypassStore : public LogStore {
  public:
   BlockingBypassStore(const std::string& path, uint64_t capacity,
                       FlushBarrier& barrier, bool block_remove = false)
-      : KVStore(Options{path, capacity}), barrier_(barrier),
+      : LogStore(LogOptions(path, capacity)), barrier_(barrier),
         block_remove_(block_remove) {}
   Status Cache(const BlockKey& key, const void* data, size_t len) override {
     if (len > 64 * 1024) barrier_.Block();
-    return KVStore::Cache(key, data, len);
+    return LogStore::Cache(key, data, len);
   }
   Status CacheDirect(const BlockKey& key, char* data, size_t len,
                      size_t cap) override {
     if (len > 64 * 1024) barrier_.Block();
-    return KVStore::CacheDirect(key, data, len, cap);
+    return LogStore::CacheDirect(key, data, len, cap);
+  }
+  // Item by item, through CacheDirect above.
+  std::vector<Status> CacheDirectBatch(
+      const std::vector<CacheBatchItem>& items) override {
+    return StoreEngine::CacheDirectBatch(items);
   }
   Status Remove(const BlockKey& key) override {
     if (block_remove_) barrier_.Block();
-    return KVStore::Remove(key);
+    return LogStore::Remove(key);
   }
 
  private:
@@ -469,7 +515,7 @@ TEST(RamTierWiring, CapacityBypassPreservesConcurrentDuplicateValue) {
       fs::remove_all(dir);
       fs::create_directories(dir);
       FlushBarrier disk, flush;
-      DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+      DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
       options.engine_factory = [&](const std::string& path, uint64_t capacity) {
         return std::make_unique<BlockingBypassStore>(path, capacity, disk);
       };
@@ -542,7 +588,7 @@ TEST(RamTierWiring, ColdDirectSliceDoesNotReplaceWholeValue) {
       fs::create_directories(dir);
       std::atomic<size_t> disk_puts{0};
       CountingStore* store = nullptr;
-      DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+      DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
       options.engine_factory = [&](const std::string& path, uint64_t capacity) {
         auto engine = std::make_unique<CountingStore>(path, capacity, disk_puts);
         store = engine.get();
@@ -615,7 +661,7 @@ TEST(RamTierWiring, ColdWholeDirectReadPromotesWithoutLengthOutput) {
     fs::create_directories(dir);
     std::atomic<size_t> disk_puts{0};
     CountingStore* store = nullptr;
-    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
     options.engine_factory = [&](const std::string& path, uint64_t capacity) {
       auto engine = std::make_unique<CountingStore>(path, capacity, disk_puts);
       store = engine.get();
@@ -813,7 +859,7 @@ TEST(RamTierWiring, DirtyWatermarkRejectsWithoutCallingDiskAndRecovers) {
   fs::create_directories(dir);
   std::atomic<size_t> disk_calls{0};
   FlushBarrier barrier;
-  DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+  DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
   options.engine_factory = [&](const std::string& path, uint64_t capacity) {
     return std::make_unique<CountingStore>(path, capacity, disk_calls);
   };
@@ -922,7 +968,7 @@ struct WatermarkNode {
     dir = fs::temp_directory_path() / ("dfkv_bp_wait_" + tag);
     fs::remove_all(dir);
     fs::create_directories(dir);
-    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
     options.engine_factory = [this](const std::string& path, uint64_t cap) {
       return std::make_unique<CountingStore>(path, cap, disk_calls);
     };
@@ -1104,7 +1150,7 @@ TEST(RamTierWiring, LimitedTenantDirectPutReachesDiskWhenRamEnabled) {
     fs::create_directories(dir);
     ::unsetenv("DFKV_TENANT_QUOTAS_FILE");
     ::setenv("DFKV_TENANT_DEFAULT_QUOTA_BYTES", "65536", 1);
-    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
     auto server = KvNodeServerWiringTestPeer::Create(std::move(options));
     ::unsetenv("DFKV_TENANT_DEFAULT_QUOTA_BYTES");
     auto* node = server.get();
@@ -1220,10 +1266,8 @@ TEST(RamTierWiring, ShutdownLeavesTheDisksCleanWithoutDestruction) {
   const pid_t child = ::fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
-    // The slab engine, whatever DFKV_STORE_ENGINE says: the file engine has
-    // no clean marker to lose.
     auto server = KvNodeServerWiringTestPeer::Create(
-        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "slab"});
+        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"});
     auto* node = server.get();
     KvNodeServerWiringTestPeer::SetRam(
         *server,
@@ -1248,13 +1292,10 @@ TEST(RamTierWiring, ShutdownLeavesTheDisksCleanWithoutDestruction) {
   ASSERT_TRUE(WIFEXITED(status));
   ASSERT_EQ(WEXITSTATUS(status), 0);
 
-  // An unclean state would have reset the cache (warm restart is off).
-  ::unsetenv("DFKV_SLAB_WARM_RESTART");
+  EXPECT_TRUE(ClosedClean(dir));
   auto reopened = KvNodeServerWiringTestPeer::Create(
-      DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "slab"});
+      DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"});
   ASSERT_TRUE(reopened->Healthy());
-  EXPECT_EQ(KvNodeServerWiringTestPeer::UncleanResets(*reopened), 0u);
-  EXPECT_EQ(KvNodeServerWiringTestPeer::WarmRestarts(*reopened), 0u);
   for (int i = 0; i < kObjects; ++i) {
     std::string out;
     ASSERT_EQ(KvNodeServerWiringTestPeer::DiskRead(
@@ -1272,7 +1313,6 @@ TEST(RamTierWiring, ShutdownLeavesTheDisksCleanWithoutDestruction) {
 // flush runs after Shutdown() returned.
 TEST(RamTierWiring, ShutdownDropsWhatMissesTheDrainTimeout) {
   ::unsetenv("DFKV_RAM_TIER");
-  ::unsetenv("DFKV_SLAB_WARM_RESTART");
   ::setenv("DFKV_RAM_SHUTDOWN_DRAIN_TIMEOUT_S", "0", 1);
   struct RestoreEnv {
     ~RestoreEnv() { ::unsetenv("DFKV_RAM_SHUTDOWN_DRAIN_TIMEOUT_S"); }
@@ -1286,7 +1326,7 @@ TEST(RamTierWiring, ShutdownDropsWhatMissesTheDrainTimeout) {
   std::atomic<int> flushes{0};
   {
     auto server = KvNodeServerWiringTestPeer::Create(
-        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "slab"});
+        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"});
     auto* node = server.get();
     OpenFlushOnExit cleanup{barrier};
     KvNodeServerWiringTestPeer::SetRam(
@@ -1322,12 +1362,11 @@ TEST(RamTierWiring, ShutdownDropsWhatMissesTheDrainTimeout) {
               static_cast<uint64_t>(kObjects - 1));
   }
   EXPECT_EQ(flushes.load(), 1);  // destruction did not resume the drain
+  EXPECT_TRUE(ClosedClean(dir));
 
   auto reopened = KvNodeServerWiringTestPeer::Create(
-      DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "slab"});
+      DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"});
   ASSERT_TRUE(reopened->Healthy());
-  EXPECT_EQ(KvNodeServerWiringTestPeer::UncleanResets(*reopened), 0u);
-  EXPECT_EQ(KvNodeServerWiringTestPeer::WarmRestarts(*reopened), 0u);
   std::string out;
   EXPECT_EQ(KvNodeServerWiringTestPeer::DiskRead(*reopened, BlockKey{7400, 0},
                                                  &out),
@@ -1352,7 +1391,7 @@ TEST(RamTierWiring, ParkedPutDoesNotBlockItsStripe) {
   fs::create_directories(dir);
   FlushBarrier barrier;
   auto server = KvNodeServerWiringTestPeer::Create(
-      DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "file"});
+      DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"});
   auto* node = server.get();
   OpenFlushOnExit cleanup{barrier};
   KvNodeServerWiringTestPeer::SetLimit(*server, 0);
@@ -1414,7 +1453,6 @@ TEST(RamTierWiring, ParkedPutDoesNotBlockItsStripe) {
 // requests are being stopped, and the drain limit is zero.
 TEST(RamTierWiring, ShutdownAnswersParkedPutsInsteadOfWaitingForTheirFlush) {
   ::unsetenv("DFKV_RAM_TIER");
-  ::unsetenv("DFKV_SLAB_WARM_RESTART");
   ::setenv("DFKV_RAM_SHUTDOWN_DRAIN_TIMEOUT_S", "0", 1);
   struct RestoreEnv {
     ~RestoreEnv() { ::unsetenv("DFKV_RAM_SHUTDOWN_DRAIN_TIMEOUT_S"); }
@@ -1427,7 +1465,7 @@ TEST(RamTierWiring, ShutdownAnswersParkedPutsInsteadOfWaitingForTheirFlush) {
   FlushBarrier barrier;
   {
     auto server = KvNodeServerWiringTestPeer::Create(
-        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "slab"});
+        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"});
     auto* node = server.get();
     OpenFlushOnExit cleanup{barrier};
     KvNodeServerWiringTestPeer::SetRam(
@@ -1498,7 +1536,7 @@ TEST(RamTierWiring, ShutdownDrainLimitIsParsedStrictly) {
     fs::remove_all(dir);
     fs::create_directories(dir);
     auto server = KvNodeServerWiringTestPeer::Create(
-        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "file"});
+        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"});
     return KvNodeServerWiringTestPeer::DrainLimitSeconds(*server);
   };
   EXPECT_EQ(limit(nullptr), 30u);
@@ -1539,11 +1577,8 @@ struct RamTierEnv {
   }
 };
 
-std::unique_ptr<StoreEngine> FileEngine(const std::string& dir, uint64_t cap) {
-  KVStore::Options options;
-  options.cache_dir = dir;
-  options.capacity_bytes = cap;
-  return std::make_unique<KVStore>(options);
+std::unique_ptr<StoreEngine> LogEngine(const std::string& dir, uint64_t cap) {
+  return std::make_unique<LogStore>(LogOptions(dir, cap, /*defer=*/true));
 }
 }  // namespace
 
@@ -1559,7 +1594,7 @@ TEST(RamTierWiring, ArenaIsFaultedInWhileTheDisksOpen) {
   fs::create_directories(dir);
   std::atomic<bool> tier_started_during_open{false};
   const size_t threads_before = ThreadCount();
-  DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+  DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
   options.engine_factory = [&](const std::string& path, uint64_t cap) {
     for (int i = 0; i < 5000 && !tier_started_during_open; ++i) {
       if (ThreadCount() > threads_before)
@@ -1567,7 +1602,7 @@ TEST(RamTierWiring, ArenaIsFaultedInWhileTheDisksOpen) {
       else
         std::this_thread::sleep_for(1ms);
     }
-    return FileEngine(path, cap);
+    return LogEngine(path, cap);
   };
   auto server = KvNodeServerWiringTestPeer::Create(std::move(options));
   EXPECT_TRUE(tier_started_during_open);
@@ -1598,11 +1633,11 @@ TEST(RamTierWiring, AFailedDiskEndsTheStartWithoutARamTier) {
     fs::create_directories(dir);
   }
   DiskCacheGroup::Options options{{good.string(), bad.string()}, 1ull << 30,
-                                  "file"};
+                                  "log"};
   options.engine_factory =
       [&](const std::string& path, uint64_t cap) -> std::unique_ptr<StoreEngine> {
     if (path == bad.string()) throw std::runtime_error("cannot open this disk");
-    return FileEngine(path, cap);
+    return LogEngine(path, cap);
   };
   auto server = KvNodeServerWiringTestPeer::Create(std::move(options));
   EXPECT_FALSE(server->Healthy());
@@ -1623,7 +1658,7 @@ TEST(RamTierWiring, AFailedArenaEndsTheStartWithTheDisksOpen) {
   fs::remove_all(dir);
   fs::create_directories(dir);
   auto server = KvNodeServerWiringTestPeer::Create(
-      DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "file"});
+      DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"});
   EXPECT_TRUE(server->DisksHealthy());
   EXPECT_FALSE(server->Healthy());
   EXPECT_FALSE(server->ram_enabled());
@@ -1633,41 +1668,27 @@ TEST(RamTierWiring, AFailedArenaEndsTheStartWithTheDisksOpen) {
 }
 
 // ---- A start that is cancelled (a stop signal during startup) --------------
-namespace {
-DiskSlabStore::Options CancelSlab(const std::string& dir) {
-  DiskSlabStore::Options options;
-  options.dir = dir;
-  options.trust_token_dir = dir + "_tokens";
-  fs::create_directories(options.trust_token_dir);
-  options.capacity_bytes = 1 << 20;
-  options.extent_bytes = 1 << 20;
-  options.slot_granularity = 4096;
-  return options;
-}
-}  // namespace
-
 // The cancel flag is set while a disk is being opened, as a signal handler
-// would. The disk finishes opening (it is marked dirty by then); the server
-// comes back cancelled, refuses to start, and its Shutdown closes the disk
-// clean: the next open is a clean start with the data in place.
+// would. The disk finishes opening; the server comes back cancelled, refuses
+// to start, and its Shutdown closes the disk clean: the next open finds the
+// data in place.
 TEST(RamTierWiring, ACancelledStartClosesTheOpenedDisksClean) {
   RamTierEnv env;
   const auto dir = fs::temp_directory_path() / "dfkv_ramwire_cancel";
   fs::remove_all(dir);
-  fs::remove_all(dir.string() + "_tokens");
   const std::string value(3000, 'c');
   {
     bool ok = false;
-    DiskSlabStore store(CancelSlab(dir.string()), &ok);
+    LogStore store(LogOptions(dir.string(), 64ull << 20), &ok);
     ASSERT_TRUE(ok) << store.StartupError();
     ASSERT_EQ(store.Cache(BlockKey{7, 7}, value.data(), value.size()),
               Status::kOk);
   }
   std::atomic<bool> cancel{false};
-  DiskCacheGroup::Options options{{dir.string()}, 1ull << 20, "slab"};
+  DiskCacheGroup::Options options{{dir.string()}, 64ull << 20, "log"};
   options.engine_factory =
-      [&](const std::string& path, uint64_t) -> std::unique_ptr<StoreEngine> {
-    auto store = std::make_unique<DiskSlabStore>(CancelSlab(path));
+      [&](const std::string& path, uint64_t cap) -> std::unique_ptr<StoreEngine> {
+    auto store = LogEngine(path, cap);
     cancel.store(true);  // the signal arrives while the disk is being opened
     return store;
   };
@@ -1680,18 +1701,15 @@ TEST(RamTierWiring, ACancelledStartClosesTheOpenedDisksClean) {
   EXPECT_EQ(server->Start(0), Status::kIOError) << "a cancelled start started";
   EXPECT_TRUE(server->Shutdown()) << "the opened disk was not closed clean";
   server.reset();
+  EXPECT_TRUE(ClosedClean(dir));
 
   bool ok = false;
-  DiskSlabStore reopened(CancelSlab(dir.string()), &ok);
+  LogStore reopened(LogOptions(dir.string(), 64ull << 20), &ok);
   ASSERT_TRUE(ok) << reopened.StartupError();
-  const auto stats = reopened.GetStats();
-  EXPECT_EQ(stats.unclean_resets, 0u);
-  EXPECT_EQ(stats.warm_restarts, 0u);
   std::string out;
   ASSERT_EQ(reopened.Range(BlockKey{7, 7}, 0, value.size(), &out), Status::kOk);
   EXPECT_EQ(out, value);
   fs::remove_all(dir);
-  fs::remove_all(dir.string() + "_tokens");
 }
 
 // A cancelled start in which a disk failed to open. The group does not keep
@@ -1702,18 +1720,15 @@ TEST(RamTierWiring, ACancelledStartWithAFailedDiskIsNotAllClean) {
   RamTierEnv env;
   const auto good = fs::temp_directory_path() / "dfkv_ramwire_cancel_good";
   const auto bad = fs::temp_directory_path() / "dfkv_ramwire_cancel_bad";
-  for (const auto& dir : {good, bad}) {
-    fs::remove_all(dir);
-    fs::remove_all(dir.string() + "_tokens");
-  }
+  for (const auto& dir : {good, bad}) fs::remove_all(dir);
   std::atomic<bool> cancel{false};
-  DiskCacheGroup::Options options{{good.string(), bad.string()}, 2ull << 20,
-                                  "slab"};
+  DiskCacheGroup::Options options{{good.string(), bad.string()}, 128ull << 20,
+                                  "log"};
   options.engine_factory =
-      [&](const std::string& path, uint64_t) -> std::unique_ptr<StoreEngine> {
+      [&](const std::string& path, uint64_t cap) -> std::unique_ptr<StoreEngine> {
     cancel.store(true);
     if (path == bad.string()) throw std::runtime_error("cannot open this disk");
-    return std::make_unique<DiskSlabStore>(CancelSlab(path));
+    return LogEngine(path, cap);
   };
   auto server =
       KvNodeServerWiringTestPeer::Create(std::move(options), &cancel);
@@ -1721,16 +1736,10 @@ TEST(RamTierWiring, ACancelledStartWithAFailedDiskIsNotAllClean) {
   EXPECT_FALSE(server->DisksHealthy());
   EXPECT_FALSE(server->Shutdown()) << "a disk failed to open: not all clean";
   server.reset();
-
   bool ok = false;
-  DiskSlabStore reopened(CancelSlab(good.string()), &ok);
-  ASSERT_TRUE(ok) << reopened.StartupError();
-  EXPECT_EQ(reopened.GetStats().unclean_resets, 0u);
-  EXPECT_EQ(reopened.GetStats().warm_restarts, 0u);
-  for (const auto& dir : {good, bad}) {
-    fs::remove_all(dir);
-    fs::remove_all(dir.string() + "_tokens");
-  }
+  LogStore reopened(LogOptions(good.string(), 64ull << 20), &ok);
+  EXPECT_TRUE(ok) << reopened.StartupError();
+  for (const auto& dir : {good, bad}) fs::remove_all(dir);
 }
 
 // Without the flag, or with the flag never set, nothing changes.
@@ -1741,7 +1750,7 @@ TEST(RamTierWiring, AStartThatIsNotCancelledIsAnOrdinaryStart) {
   fs::create_directories(dir);
   std::atomic<bool> cancel{false};
   auto server = KvNodeServerWiringTestPeer::Create(
-      DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "file"}, &cancel);
+      DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"}, &cancel);
   EXPECT_FALSE(server->start_cancelled());
   EXPECT_TRUE(server->Healthy());
   EXPECT_TRUE(server->ram_enabled());
@@ -1752,50 +1761,45 @@ TEST(RamTierWiring, AStartThatIsNotCancelledIsAnOrdinaryStart) {
 
 // ---- The disks are marked in use only when the server is about to serve ----
 namespace {
-std::string SlabStateFile(const fs::path& dir) {
-  std::ifstream in(dir / "slab_state", std::ios::binary);
-  return std::string((std::istreambuf_iterator<char>(in)),
-                     std::istreambuf_iterator<char>());
-}
-
-// A slab directory with one value in it, closed clean; returns its state file.
-std::string CleanSlabDir(const fs::path& dir, const BlockKey& key,
-                         const std::string& value) {
+// A log directory with one value in it, closed clean; returns its superblock.
+std::string CleanLogDir(const fs::path& dir, const BlockKey& key,
+                        const std::string& value) {
   fs::remove_all(dir);
   fs::create_directories(dir);
   {
-    DiskCacheGroup group({{dir.string()}, 1ull << 30, "slab"});
+    DiskCacheGroup group({{dir.string()}, 1ull << 30, "log"});
     EXPECT_TRUE(group.Healthy()) << group.StartupError();
     EXPECT_EQ(group.Cache(key, value.data(), value.size()), Status::kOk);
   }
-  return SlabStateFile(dir);
+  return StateFile(dir);
 }
 }  // namespace
 
 // A server that comes up has its disks activated by the time its constructor
-// returns: the state file is the dirty one, and requests are taken.
+// returns: the superblock is marked in use, and requests are taken.
 TEST(RamTierWiring, AServerThatComesUpHasActivatedItsDisks) {
   const auto dir = fs::temp_directory_path() / "dfkv_ramwire_activated";
   const BlockKey key{31, 31};
   const std::string value(3000, 'k');
-  const std::string clean = CleanSlabDir(dir, key, value);
+  const std::string clean = CleanLogDir(dir, key, value);
   {
     auto server = KvNodeServerWiringTestPeer::Create(
-        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "slab"});
+        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"});
     ASSERT_TRUE(server->Healthy());
-    EXPECT_NE(SlabStateFile(dir), clean);
+    EXPECT_NE(StateFile(dir), clean);
+    EXPECT_FALSE(ClosedClean(dir));
     EXPECT_EQ(server->Count(), 1u);
     ASSERT_EQ(server->Start(0), Status::kOk);
   }
-  DiskCacheGroup reopened({{dir.string()}, 1ull << 30, "slab"});
+  EXPECT_TRUE(ClosedClean(dir));
+  DiskCacheGroup reopened({{dir.string()}, 1ull << 30, "log"});
   ASSERT_TRUE(reopened.Healthy()) << reopened.StartupError();
-  EXPECT_EQ(reopened.SlabStats().unclean_resets, 0u);
   EXPECT_EQ(reopened.Count(), 1u);
   fs::remove_all(dir);
 }
 
 // A start that is cancelled, or fails on its RAM tier, never activates: the
-// state file is byte for byte what the previous run wrote, while the server
+// superblock is byte for byte what the previous run wrote, while the server
 // object lives and after it is shut down, and Shutdown reports clean.
 TEST(RamTierWiring, AStartThatDoesNotGoAheadLeavesTheDisksAsFound) {
   RamTierEnv env;
@@ -1805,49 +1809,47 @@ TEST(RamTierWiring, AStartThatDoesNotGoAheadLeavesTheDisksAsFound) {
   for (const bool cancelled : {true, false}) {
     SCOPED_TRACE(cancelled ? "cancelled" : "RAM tier failed");
     ::unsetenv("DFKV_RAM_TIER_NUMA");
-    const std::string clean = CleanSlabDir(dir, key, value);
+    const std::string clean = CleanLogDir(dir, key, value);
     if (!cancelled)
       ::setenv("DFKV_RAM_TIER_NUMA", "neither-off-nor-interleave", 1);
     std::atomic<bool> cancel{cancelled};
     auto server = KvNodeServerWiringTestPeer::Create(
-        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "slab"}, &cancel);
+        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"}, &cancel);
     EXPECT_EQ(server->start_cancelled(), cancelled);
     EXPECT_TRUE(server->DisksHealthy());
     EXPECT_FALSE(server->Healthy());
     EXPECT_EQ(server->Count(), 1u);
-    EXPECT_EQ(SlabStateFile(dir), clean) << "the disk was marked in use";
+    EXPECT_EQ(StateFile(dir), clean) << "the disk was marked in use";
     EXPECT_EQ(server->Start(0), Status::kIOError);
     EXPECT_TRUE(server->Shutdown());
-    EXPECT_EQ(SlabStateFile(dir), clean);
+    EXPECT_EQ(StateFile(dir), clean);
     server.reset();
-    EXPECT_EQ(SlabStateFile(dir), clean);
+    EXPECT_EQ(StateFile(dir), clean);
 
-    DiskCacheGroup reopened({{dir.string()}, 1ull << 30, "slab"});
+    DiskCacheGroup reopened({{dir.string()}, 1ull << 30, "log"});
     ASSERT_TRUE(reopened.Healthy()) << reopened.StartupError();
-    EXPECT_EQ(reopened.SlabStats().unclean_resets, 0u);
-    EXPECT_EQ(reopened.SlabStats().warm_restarts, 0u);
     EXPECT_EQ(reopened.Count(), 1u);
   }
   fs::remove_all(dir);
 }
 
-// A disk whose activation fails: the server is unhealthy and refuses to
-// start; shutting it down does not report every disk clean.
+// A disk whose activation fails (its superblock cannot be written): the
+// server is unhealthy and refuses to start; shutting it down does not report
+// every disk clean.
 TEST(RamTierWiring, AServerWhoseDiskCannotBeActivatedRefusesToStart) {
   const auto good = fs::temp_directory_path() / "dfkv_ramwire_act_good";
   const auto bad = fs::temp_directory_path() / "dfkv_ramwire_act_bad";
-  for (const auto& dir : {good, bad}) {
-    fs::remove_all(dir);
-    fs::remove_all(dir.string() + "_tokens");
-  }
-  DiskCacheGroup::Options options{{good.string(), bad.string()}, 2ull << 20,
-                                  "slab"};
+  for (const auto& dir : {good, bad}) fs::remove_all(dir);
+  auto failing = std::make_shared<FailingIo>();
+  DiskCacheGroup::Options options{{good.string(), bad.string()}, 128ull << 20,
+                                  "log"};
   options.engine_factory =
-      [&](const std::string& path, uint64_t) -> std::unique_ptr<StoreEngine> {
-    auto slab = CancelSlab(path);
-    slab.defer_activation = true;
-    if (path == bad.string()) return std::make_unique<CannotBeActivated>(slab);
-    return std::make_unique<DiskSlabStore>(slab);
+      [&](const std::string& path, uint64_t cap) -> std::unique_ptr<StoreEngine> {
+    if (path != bad.string()) return LogEngine(path, cap);
+    auto store = std::make_unique<LogStore>(
+        LogOptions(path, cap, /*defer=*/true, failing));
+    failing->SetFail([] { return true; });  // opened; activation fails
+    return store;
   };
   auto server = KvNodeServerWiringTestPeer::Create(std::move(options));
   EXPECT_FALSE(server->DisksHealthy());
@@ -1856,43 +1858,29 @@ TEST(RamTierWiring, AServerWhoseDiskCannotBeActivatedRefusesToStart) {
   EXPECT_FALSE(server->Shutdown());
   server.reset();
   // The disk that was activated was closed clean, the ordinary way.
-  bool ok = false;
-  DiskSlabStore reopened(CancelSlab(good.string()), &ok);
-  ASSERT_TRUE(ok) << reopened.StartupError();
-  EXPECT_EQ(reopened.GetStats().unclean_resets, 0u);
-  EXPECT_EQ(reopened.GetStats().warm_restarts, 0u);
-  for (const auto& dir : {good, bad}) {
-    fs::remove_all(dir);
-    fs::remove_all(dir.string() + "_tokens");
-  }
+  EXPECT_TRUE(ClosedClean(good));
+  for (const auto& dir : {good, bad}) fs::remove_all(dir);
 }
 
-// A disk on which nothing can be evicted (every slot held by an operation in
-// flight): the server answers a PUT with kCacheFull on the request path the
-// TCP handler and the RDMA handler share, and on the direct-write path of
-// RDMA; it does not count an I/O error, and it stays healthy. Clients mark a
-// node bad on kIOError only.
-TEST(RamTierWiring, APutTheDiskHasNoSlotForIsCacheFullNotAnIoError) {
+// A disk with no room for the value at the moment: the server answers a PUT
+// with kCacheFull on the request path the TCP handler and the RDMA handler
+// share, and on the direct-write path of RDMA; it does not count an I/O
+// error, and it stays healthy. Clients mark a node bad on kIOError only.
+TEST(RamTierWiring, APutTheDiskHasNoRoomForIsCacheFullNotAnIoError) {
   const auto dir = fs::temp_directory_path() / "dfkv_ramwire_no_slot";
   fs::remove_all(dir);
-  fs::remove_all(dir.string() + "_tokens");
-  DiskSlabStore* slab = nullptr;
-  // The store comes from the factory, so the group renders no per-slab
-  // metrics for it; the store is asked directly below.
-  DiskCacheGroup::Options options{{dir.string()}, 4 * 4096, "slab"};
+  HookedLogStore* store = nullptr;
+  DiskCacheGroup::Options options{{dir.string()}, 64ull << 20, "log"};
   options.engine_factory =
-      [&](const std::string& path, uint64_t) -> std::unique_ptr<StoreEngine> {
-    auto store_options = CancelSlab(path);
-    store_options.capacity_bytes = 4 * 4096;  // one extent, four slots
-    store_options.extent_bytes = 4 * 4096;
-    store_options.reclaim_interval_ms = 0;
-    auto store = std::make_unique<DiskSlabStore>(store_options);
-    slab = store.get();
-    return store;
+      [&](const std::string& path, uint64_t cap) -> std::unique_ptr<StoreEngine> {
+    auto hooked = std::make_unique<HookedLogStore>(
+        LogOptions(path, cap, /*defer=*/true));
+    store = hooked.get();
+    return hooked;
   };
   auto server = KvNodeServerWiringTestPeer::Create(std::move(options));
   ASSERT_TRUE(server->Healthy());
-  ASSERT_NE(slab, nullptr);
+  ASSERT_NE(store, nullptr);
   std::string value(4000, 'n');
   auto put = [&](uint64_t id) {
     std::string out;
@@ -1900,67 +1888,58 @@ TEST(RamTierWiring, APutTheDiskHasNoSlotForIsCacheFullNotAnIoError) {
         static_cast<uint8_t>(WireOp::kCache), BlockKey{id, 5}, 0, 0,
         value.data(), value.size(), &out);
   };
-  for (uint64_t id = 0; id < 4; ++id) {
-    ASSERT_EQ(put(id), Status::kOk);
-    ASSERT_TRUE(DiskSlabStoreTestPeer::PinSlot(slab, BlockKey{id, 5}));
-  }
+  for (uint64_t id = 0; id < 4; ++id) ASSERT_EQ(put(id), Status::kOk);
+  store->no_room = true;
   EXPECT_EQ(put(10), Status::kCacheFull);
   EXPECT_EQ(server->CacheDirectForKey(BlockKey{11, 5}, value.data(),
                                       value.size(), value.size()),
             Status::kCacheFull);
   EXPECT_TRUE(server->Healthy());
-  EXPECT_EQ(slab->GetStats().put_no_slot, 2u);
   const std::string metrics = server->MetricsText();
   EXPECT_NE(metrics.find("dfkv_errors_total{op=\"put\",status=\"io\"} 0"),
             std::string::npos)
       << "a full disk was counted as an I/O error";
-  for (uint64_t id = 0; id < 4; ++id)
-    DiskSlabStoreTestPeer::UnpinSlot(slab, BlockKey{id, 5});
+  store->no_room = false;
   EXPECT_EQ(put(10), Status::kOk);
   server.reset();
   fs::remove_all(dir);
-  fs::remove_all(dir.string() + "_tokens");
 }
 }  // namespace
 
 // ---- A RAM-acknowledging server whose disk refuses writes --------------------
 namespace {
-// A server with the RAM tier (RAM-ACK, the default) over slab stores whose
-// writes the test can fail: `payload` for a write that fails and may work
-// again, `record` for the metadata failure that fails a store for good.
+// A server with the RAM tier (RAM-ACK, the default) over log stores whose
+// writes the test can refuse: SetWriteOk for a write that fails and may work
+// again, no_room for a disk with no room at the moment, and `ios` for the
+// I/O failure that fails a store for good.
 struct FlushFailNode {
   RamTierEnv env;
   fs::path root;
-  std::vector<DiskSlabStore*> stores;
+  std::vector<HookedLogStore*> stores;
+  std::vector<std::shared_ptr<FailingIo>> ios;
   std::mutex mu;
   std::unique_ptr<KvNodeServer> server;
 
   explicit FlushFailNode(const char* name, size_t disks = 1,
-                         uint64_t capacity = 64 << 20,
-                         uint64_t extent = 1 << 20) {
+                         uint64_t capacity = 64 << 20) {
     root = fs::temp_directory_path() / (std::string("dfkv_flushfail_") + name);
     fs::remove_all(root);
-    fs::create_directories(root / "tokens");
     std::vector<std::string> dirs;
-    for (size_t i = 0; i < disks; ++i)
+    for (size_t i = 0; i < disks; ++i) {
       dirs.push_back((root / ("disk" + std::to_string(i))).string());
+      ios.push_back(std::make_shared<FailingIo>());
+    }
     stores.assign(disks, nullptr);
-    DiskCacheGroup::Options options{dirs, disks * capacity, "slab"};
+    DiskCacheGroup::Options options{dirs, disks * capacity, "log"};
     options.engine_factory =
-        [this, dirs, capacity, extent](
+        [this, dirs, capacity](
             const std::string& dir, uint64_t) -> std::unique_ptr<StoreEngine> {
-      DiskSlabStore::Options o;
-      o.dir = dir;
-      o.trust_token_dir = (root / "tokens").string();
-      o.capacity_bytes = capacity;
-      o.extent_bytes = extent;
-      o.slot_granularity = 4096;
-      o.table_sync_ms = 0;
-      o.reclaim_interval_ms = 0;
-      auto store = std::make_unique<DiskSlabStore>(o);
+      size_t i = 0;
+      while (dirs[i] != dir) ++i;
+      auto store = std::make_unique<HookedLogStore>(
+          LogOptions(dir, capacity, /*defer=*/true, ios[i]));
       std::lock_guard<std::mutex> lk(mu);
-      for (size_t i = 0; i < dirs.size(); ++i)
-        if (dirs[i] == dir) stores[i] = store.get();
+      stores[i] = store.get();
       return store;
     };
     server = KvNodeServerWiringTestPeer::Create(std::move(options));
@@ -2016,11 +1995,10 @@ TEST(RamTierFlushFailure, PutIsRefusedOnceItsDiskStoreHasFailed) {
   // The store fails while one acknowledged value is on its way to it. That
   // one cannot be saved: it was acknowledged before anything had failed. It
   // is dropped at once (no retries against a failed store) and counted.
-  DiskSlabStoreTestPeer::SetRecordWriteHook(node.stores[0],
-                                            [] { return false; });
+  node.ios[0]->SetFail([] { return true; });
   ASSERT_EQ(node.Put(2), Status::kOk);
   ASSERT_TRUE(WaitFor([&] { return !node.server->DisksHealthy(); }));
-  DiskSlabStoreTestPeer::SetRecordWriteHook(node.stores[0], {});
+  node.ios[0]->SetFail({});
   ASSERT_TRUE(node.Settled());
   EXPECT_EQ(node.Metric("dfkv_ram_post_ack_flush_failures_total"), 1);
   EXPECT_EQ(node.Metric("dfkv_ram_flush_retries_total"), 0);
@@ -2043,16 +2021,14 @@ TEST(RamTierFlushFailure, PutIsRefusedOnceItsDiskStoreHasFailed) {
 TEST(RamTierFlushFailure, AFailedDisksKeysGoToTheOtherDisk) {
   FlushFailNode node("otherdisks", 2);
   ASSERT_TRUE(node.server->ram_enabled());
-  // The first slots.tbl write on either disk fails: key 1's, on its disk.
+  // The first write on either disk fails: key 1's, on its disk.
   std::atomic<bool> failed_one{false};
-  for (DiskSlabStore* store : node.stores)
-    DiskSlabStoreTestPeer::SetRecordWriteHook(
-        store, [&] { return failed_one.exchange(true); });
+  for (auto& io : node.ios)
+    io->SetFail([&] { return !failed_one.exchange(true); });
   ASSERT_EQ(node.Put(1), Status::kOk);
   ASSERT_TRUE(WaitFor([&] { return node.server->FailedDisks() == 1; }));
   ASSERT_TRUE(node.Settled());
-  for (DiskSlabStore* store : node.stores)
-    DiskSlabStoreTestPeer::SetRecordWriteHook(store, {});
+  for (auto& io : node.ios) io->SetFail({});
   ASSERT_NE(node.stores[0]->Healthy(), node.stores[1]->Healthy())
       << "exactly one store failed";
   EXPECT_TRUE(node.server->DisksHealthy());
@@ -2079,8 +2055,7 @@ TEST(RamTierFlushFailure, DiskErrorThatPassesLosesNothing) {
   ASSERT_TRUE(node.server->ram_enabled());
   std::atomic<int> writes{0};
   // Fails for long enough to outlast three attempts in a row.
-  DiskSlabStoreTestPeer::SetPayloadWriteHook(
-      node.stores[0], [&] { return writes.fetch_add(1) >= 3; });
+  node.stores[0]->SetWriteOk([&] { return writes.fetch_add(1) >= 3; });
   ASSERT_EQ(node.Put(1), Status::kOk);
   ASSERT_TRUE(WaitFor([&] { return writes.load() >= 2; }));
   EXPECT_EQ(node.Get(1), Status::kOk) << "readable while its flush is retried";
@@ -2103,8 +2078,7 @@ TEST(RamTierFlushFailure, DiskErrorThatPassesLosesNothing) {
 TEST(RamTierFlushFailure, RepeatedPutsOfAKeyDoNotParkBehindItsFailingFlush) {
   FlushFailNode node("parked");
   ASSERT_TRUE(node.server->ram_enabled());
-  DiskSlabStoreTestPeer::SetPayloadWriteHook(node.stores[0],
-                                             [] { return false; });
+  node.stores[0]->SetWriteOk([] { return false; });
   const uint64_t keys[] = {5001, 5002, 5003, 5004};
   for (uint64_t key : keys) ASSERT_EQ(node.Put(key), Status::kOk);
   // Every one of them is now between two attempts.
@@ -2154,19 +2128,19 @@ TEST(RamTierFlushFailure, RepeatedPutsOfAKeyDoNotParkBehindItsFailingFlush) {
       << "a PUT of another key waited behind a parked one on its stripe";
 }
 
-// A disk that is healthy but has no slot for the value at the moment: every
-// slot of its size class is held by an operation in flight. A value that was
-// acknowledged from RAM stays in RAM and is written once a slot is free; it is
-// not counted as lost and the tier does not report itself unhealthy. It used
-// to be tried five times over 4.25 s like a failing disk and then dropped.
-TEST(RamTierFlushFailure, AnAcknowledgedValueWaitsInRamForADiskWithNoSlot) {
-  FlushFailNode node("noslot_ack", 1, 4 * 4096, 4 * 4096);  // four slots
+// A disk that is healthy but has no room for the value at the moment. A value
+// that was acknowledged from RAM stays in RAM and is written once there is
+// room; it is not counted as lost and the tier does not report itself
+// unhealthy. It used to be tried five times over 4.25 s like a failing disk
+// and then dropped.
+TEST(RamTierFlushFailure, AnAcknowledgedValueWaitsInRamForADiskWithNoRoom) {
+  FlushFailNode node("noslot_ack");
   ASSERT_TRUE(node.server->ram_enabled());
   for (uint64_t id = 0; id < 4; ++id) {
     ASSERT_EQ(node.Put(id), Status::kOk);
     ASSERT_TRUE(node.Settled());
-    ASSERT_TRUE(DiskSlabStoreTestPeer::PinSlot(node.stores[0], BlockKey{id, 0}));
   }
+  node.stores[0]->no_room = true;
   ASSERT_EQ(node.Metric("dfkv_ram_flushed_total"), 4);
   ASSERT_EQ(node.Put(10), Status::kOk);  // acknowledged from RAM
   std::this_thread::sleep_for(5s);       // longer than all failure retries
@@ -2177,12 +2151,11 @@ TEST(RamTierFlushFailure, AnAcknowledgedValueWaitsInRamForADiskWithNoSlot) {
   EXPECT_TRUE(node.server->Healthy());
   EXPECT_EQ(node.Get(10), Status::kOk) << "still served from RAM";
 
-  for (uint64_t id = 0; id < 4; ++id)
-    DiskSlabStoreTestPeer::UnpinSlot(node.stores[0], BlockKey{id, 0});
+  node.stores[0]->no_room = false;
   bool flushed = false;
   for (int i = 0; i < 5 && !flushed; ++i)
     flushed = WaitFor([&] { return node.Metric("dfkv_ram_flushed_total") == 5; });
-  EXPECT_TRUE(flushed) << "written once the disk had a slot again";
+  EXPECT_TRUE(flushed) << "written once the disk had room again";
   EXPECT_TRUE(node.Settled());
   EXPECT_EQ(node.Metric("dfkv_ram_post_ack_flush_failures_total"), 0);
   EXPECT_EQ(node.Metric("dfkv_ram_healthy"), 1);
@@ -2192,16 +2165,13 @@ TEST(RamTierFlushFailure, AnAcknowledgedValueWaitsInRamForADiskWithNoSlot) {
 // kCacheFull, as the disk answers it without a RAM tier, at once and without
 // making the tier unhealthy. It used to get kIOError after five attempts and
 // leave the tier reporting itself unhealthy for 30 s.
-TEST(RamTierFlushFailure, ADiskAckPutForADiskWithNoSlotIsCacheFull) {
+TEST(RamTierFlushFailure, ADiskAckPutForADiskWithNoRoomIsCacheFull) {
   ::setenv("DFKV_PUT_ACK_MODE", "disk", 1);
   {
-    FlushFailNode node("noslot_disk", 1, 4 * 4096, 4 * 4096);
+    FlushFailNode node("noslot_disk");
     ASSERT_TRUE(node.server->ram_enabled());
-    for (uint64_t id = 0; id < 4; ++id) {
-      ASSERT_EQ(node.Put(id), Status::kOk);
-      ASSERT_TRUE(
-          DiskSlabStoreTestPeer::PinSlot(node.stores[0], BlockKey{id, 0}));
-    }
+    for (uint64_t id = 0; id < 4; ++id) ASSERT_EQ(node.Put(id), Status::kOk);
+    node.stores[0]->no_room = true;
     EXPECT_EQ(node.Put(10), Status::kCacheFull);
     EXPECT_TRUE(node.Settled());
     EXPECT_EQ(node.Metric("dfkv_ram_flush_retries_total"), 0);
@@ -2212,34 +2182,32 @@ TEST(RamTierFlushFailure, ADiskAckPutForADiskWithNoSlotIsCacheFull) {
         MetricVal(node.server->MetricsText(),
                   "dfkv_errors_total{op=\"put\",status=\"io\"}"),
         0);
-    for (uint64_t id = 0; id < 4; ++id)
-      DiskSlabStoreTestPeer::UnpinSlot(node.stores[0], BlockKey{id, 0});
+    node.stores[0]->no_room = false;
     EXPECT_EQ(node.Put(10), Status::kOk);
   }
   ::unsetenv("DFKV_PUT_ACK_MODE");
 }
 
 // A RETAIN SET for a value that is only in RAM is parked and applied when the
-// value is written. A flush attempt the disk refuses for want of a slot, or
+// value is written. A flush attempt the disk refuses for want of room, or
 // one that fails and is tried again, must leave it parked: the value that
 // lands later is the one the client asked to protect. It used to be thrown
 // away on the first attempt that did not succeed.
 TEST(RamTierFlushFailure, ARetainParkedForAValueWaitingForRoomIsApplied) {
-  FlushFailNode node("retain_noroom", 1, 4 * 4096, 4 * 4096);
+  FlushFailNode node("retain_noroom");
   ASSERT_TRUE(node.server->ram_enabled());
   for (uint64_t id = 0; id < 4; ++id) {
     ASSERT_EQ(node.Put(id), Status::kOk);
     ASSERT_TRUE(node.Settled());
-    ASSERT_TRUE(DiskSlabStoreTestPeer::PinSlot(node.stores[0], BlockKey{id, 0}));
   }
+  node.stores[0]->no_room = true;
   ASSERT_EQ(node.Put(10), Status::kOk);
   EXPECT_EQ(node.RetainSet(10, 600),
             static_cast<int>(SlabAllocator::RetainCode::kProtectedNew));
   ASSERT_TRUE(WaitFor([&] {
     return node.Metric("dfkv_ram_flush_no_room_total") >= 2;
   }));
-  for (uint64_t id = 0; id < 4; ++id)
-    DiskSlabStoreTestPeer::UnpinSlot(node.stores[0], BlockKey{id, 0});
+  node.stores[0]->no_room = false;
   bool flushed = false;
   for (int i = 0; i < 5 && !flushed; ++i)
     flushed = WaitFor([&] { return node.Metric("dfkv_ram_flushed_total") == 5; });
@@ -2255,7 +2223,7 @@ TEST(RamTierFlushFailure, ARetainParkedForAValueWhoseFlushIsRetriedIsApplied) {
   ASSERT_TRUE(node.server->ram_enabled());
   std::atomic<int> writes{0};
   std::atomic<bool> fail{true};
-  DiskSlabStoreTestPeer::SetPayloadWriteHook(node.stores[0], [&] {
+  node.stores[0]->SetWriteOk([&] {
     writes.fetch_add(1);
     return !fail.load();
   });
@@ -2273,23 +2241,23 @@ TEST(RamTierFlushFailure, ARetainParkedForAValueWhoseFlushIsRetriedIsApplied) {
 
 // ---- REMOVE against a read promotion in flight (REQ-09) ---------------------
 namespace {
-// A file store whose reads and removes the test can hold: a read after its
+// A log store whose reads and removes the test can hold: a read after its
 // bytes are in the caller's buffer, a remove before it touches the disk.
-class HoldingStore : public KVStore {
+class HoldingStore : public LogStore {
  public:
   HoldingStore(const std::string& path, uint64_t capacity)
-      : KVStore(Options{path, capacity}) {}
+      : LogStore(LogOptions(path, capacity)) {}
   Status RangeDirect(const BlockKey& key, uint64_t offset, uint64_t length,
                      char* io_buf, size_t io_cap, const char** out_data,
                      size_t* out_len, size_t* value_len) override {
-    const Status st = KVStore::RangeDirect(key, offset, length, io_buf, io_cap,
+    const Status st = LogStore::RangeDirect(key, offset, length, io_buf, io_cap,
                                            out_data, out_len, value_len);
     if (hold_read.exchange(false)) read.Block();
     return st;
   }
   Status Remove(const BlockKey& key) override {
     if (hold_remove.exchange(false)) remove.Block();
-    return KVStore::Remove(key);
+    return LogStore::Remove(key);
   }
   std::atomic<bool> hold_read{false}, hold_remove{false};
   FlushBarrier read, remove;
@@ -2312,7 +2280,7 @@ TEST(RamTierWiring, ARemoveIsNotUndoneByAReadPromotionInFlight) {
     fs::remove_all(dir);
     fs::create_directories(dir);
     HoldingStore* store = nullptr;
-    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
     options.engine_factory = [&](const std::string& path, uint64_t capacity) {
       auto engine = std::make_unique<HoldingStore>(path, capacity);
       store = engine.get();
@@ -2381,7 +2349,7 @@ TEST(RamTierWiring, AReadPromotionDoesNotInstallAValueTheDiskHasReplaced) {
   fs::remove_all(dir);
   fs::create_directories(dir);
   HoldingStore* store = nullptr;
-  DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+  DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
   options.engine_factory = [&](const std::string& path, uint64_t capacity) {
     auto engine = std::make_unique<HoldingStore>(path, capacity);
     store = engine.get();
@@ -2437,7 +2405,7 @@ TEST(RamTierWiring, ACoalescedReaderDoesNotPromoteTheLeadersOldValue) {
   fs::remove_all(dir);
   fs::create_directories(dir);
   HoldingStore* store = nullptr;
-  DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+  DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
   options.engine_factory = [&](const std::string& path, uint64_t capacity) {
     auto engine = std::make_unique<HoldingStore>(path, capacity);
     store = engine.get();
@@ -2503,7 +2471,7 @@ TEST(RamTierWiring, PostRemoveReadersDoNotJoinPreRemoveCoalescedFlight) {
     fs::remove_all(dir);
     fs::create_directories(dir);
     HoldingStore* store = nullptr;
-    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
     options.engine_factory =
         [&](const std::string& path,
             uint64_t capacity) -> std::unique_ptr<StoreEngine> {
@@ -2687,14 +2655,14 @@ TEST(RamTierFlushFailure, ARetainForAWrittenRamCopyIsNotParked) {
 }
 
 // ---- Values the disk will never take (STO-30) -------------------------------
-// A value larger than the disk's extent can never be stored there. It must
-// not be acknowledged from RAM and then dropped as acknowledged data lost
-// with the tier unhealthy: the PUT is answered kInvalid, as the disk answers
-// it, and the node stays healthy.
+// A value larger than the disk's largest (one log segment's worth) can never
+// be stored there. It must not be acknowledged from RAM and then dropped as
+// acknowledged data lost with the tier unhealthy: the PUT is answered
+// kInvalid, as the disk answers it, and the node stays healthy.
 TEST(RamTierFlushFailure, AValueTooLargeForTheDiskIsNotAcknowledgedAndLost) {
-  FlushFailNode node("too_large");  // 1 MiB extents
+  FlushFailNode node("too_large");
   ASSERT_TRUE(node.server->ram_enabled());
-  const std::string value((1 << 20) + 4096, 'L');
+  const std::string value(node.stores[0]->MaxValueBytes() + 4096, 'L');
   std::string out;
   EXPECT_EQ(node.server->ProcessRequestForKey(
                 static_cast<uint8_t>(WireOp::kCache), BlockKey{7, 0}, 0, 0,
@@ -2709,25 +2677,23 @@ TEST(RamTierFlushFailure, AValueTooLargeForTheDiskIsNotAcknowledgedAndLost) {
 }
 
 // The production write path end to end: a RAM-acknowledged PUT flushed by the
-// RAM tier through DiskCacheGroup to a slab store in direct (O_DIRECT) mode.
+// RAM tier through DiskCacheGroup to a log store in direct (O_DIRECT) mode.
 // Unit tests run with DFKV_SLAB_WRITE=buffered by default; this one pins
-// direct so that path stays covered.
-TEST(RamTierWiring, ARamFlushReachesADirectModeSlabThroughTheGroup) {
+// direct so that path stays covered (on a filesystem without O_DIRECT the
+// store writes buffered, and the round trip holds all the same).
+TEST(RamTierWiring, ARamFlushReachesADirectModeLogStoreThroughTheGroup) {
   RamTierEnv env;
   ::setenv("DFKV_SLAB_WRITE", "direct", 1);
-  const auto dir = fs::temp_directory_path() / "dfkv_ramwire_direct_slab";
+  const auto dir = fs::temp_directory_path() / "dfkv_ramwire_direct_log";
   fs::remove_all(dir);
   fs::create_directories(dir);
   {
     auto server = KvNodeServerWiringTestPeer::Create(
-        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "slab"});
+        DiskCacheGroup::Options{{dir.string()}, 1ull << 30, "log"});
     ASSERT_TRUE(server->Healthy());
     ASSERT_TRUE(server->ram_enabled());
-    const std::string metrics = server->MetricsText();
-    if (metrics.find("write_mode=\"direct\"") == std::string::npos) {
-      ::unsetenv("DFKV_SLAB_WRITE");
-      GTEST_SKIP() << "the test filesystem does not take O_DIRECT";
-    }
+    EXPECT_NE(server->MetricsText().find("write_mode=\"direct\""),
+              std::string::npos);
     const BlockKey key{8401, 0};
     const std::string value(3 * 4096 + 100, 'd');
     std::string out;
@@ -2738,9 +2704,6 @@ TEST(RamTierWiring, ARamFlushReachesADirectModeSlabThroughTheGroup) {
     ASSERT_TRUE(WaitFor([&] {
       return MetricVal(server->MetricsText(), "dfkv_ram_flushed_total") == 1;
     }));
-    EXPECT_EQ(MetricVal(server->MetricsText(),
-                        "dfkv_slab_dio_write_fallback_total"),
-              0);
     std::string disk;
     ASSERT_EQ(KvNodeServerWiringTestPeer::DiskRead(*server, key, &disk),
               Status::kOk);
@@ -2780,7 +2743,7 @@ TEST(RamTierWiring, PutKeyLockSerializesOnlyItsKey) {
   auto dir = fs::temp_directory_path() / "dfkv_ramwire_putkey";
   fs::remove_all(dir);
   fs::create_directories(dir);
-  DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+  DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
   auto server = KvNodeServerWiringTestPeer::Create(std::move(options));
   auto* node = server.get();
   KvNodeServerWiringTestPeer::SetLimit(*server, 0);
@@ -2885,7 +2848,7 @@ std::unique_ptr<PublicationNode> StartPublicationNode(
                                write_memory ? "65536" : nullptr);
   ScopedBenchEnv no_ram("DFKV_RAM_TIER", nullptr);
   ScopedBenchEnv quiet_logs("DFKV_LOG", "ERROR");
-  DiskCacheGroup::Options options{{node->dir.string()}, 1ull << 30, "file"};
+  DiskCacheGroup::Options options{{node->dir.string()}, 1ull << 30, "log"};
   options.engine_factory = std::move(factory);
   node->server = KvNodeServerWiringTestPeer::Create(std::move(options));
   if (node->server->Healthy())
@@ -3671,7 +3634,7 @@ TEST(RamTierWiring, SameKeyPutAndRemoveDoNotSplitAcrossRamAndDisk) {
     fs::create_directories(dir);
 
     HoldingStore* store = nullptr;
-    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "file"};
+    DiskCacheGroup::Options options{{dir.string()}, 1ull << 30, "log"};
     options.engine_factory =
         [&](const std::string& path,
             uint64_t capacity) -> std::unique_ptr<StoreEngine> {

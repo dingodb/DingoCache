@@ -147,7 +147,7 @@ struct PeerTopology {
 class Transport {
  public:
   virtual ~Transport() = default;
-  // Synchronous, durable-visible write (server uses KVStore::Cache).
+  // Synchronous, durable-visible write (server uses DiskCacheGroup::Cache).
   virtual Status Cache(const std::string& node, const BlockKey& key,
                        const void* data, size_t len) = 0;
   virtual Status Range(const std::string& node, const BlockKey& key,

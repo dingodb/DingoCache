@@ -282,6 +282,7 @@ TEST(ConnectionPool, SurvivesStalePooledConnection) {
   // bounce the server on the SAME port to invalidate the pooled connection
   int port = n->srv->port();
   n->srv->Stop();
+  n->srv.reset();  // gives up the cache directory's lock
   n->srv = std::make_unique<KvNodeServer>(n->dir.string(), 1ull << 30);
   ASSERT_EQ(n->srv->Start(port), Status::kOk);
   // existing data reloaded from disk; request must reconnect through stale fd
