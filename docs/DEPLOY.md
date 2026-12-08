@@ -742,6 +742,15 @@ WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 �
 | `--mds-registration-timeout-ms` / `DFKV_MDS_REGISTRATION_TIMEOUT_MS` | `60000` | 首次 MDS 注册截止（1000–600000） |
 | `--store-engine` / `DFKV_STORE_ENGINE` | `auto` | `auto` / `log`，即 log-structured engine；`slab` / `file` 已在 2.50 移除，选它们或目录里有它们的数据都拒绝启动 |
 | `--slab-write` / `DFKV_SLAB_WRITE` | `direct` | LSE 段文件 O_DIRECT / buffered；文件系统不支持 DIO 时该盘回退 buffered |
+| `DFKV_LSE_SYNC_MS` | `1000`（1–3600000） | LSE 周期 fdatasync 间隔：未封段的新记录最多这么久后落盘 |
+| `DFKV_LSE_OPEN_SEGMENTS` | `0`=自动（段数/32，取 1–4） | 同时接收客户端写入的开放段数 |
+| `DFKV_LSE_PIN_WAIT_MS` | `5000`（0–600000） | 清理器等待被读 pin 的牺牲段放开的上限；超时跳过该段（`dfkv_lse_victims_skipped_pins_total`） |
+| `DFKV_LSE_RELOCATE_PCT` | `10`（0–100） | 清理时搬迁被读过、未受保护记录的字节预算，占客户端写入字节的百分比；受保护记录不受此限 |
+| `DFKV_RETAIN_ENABLE` | `1` | 节点侧 retention（kRetain）开关 |
+| `DFKV_RETAIN_MAX_TTL_S` | `3600`（1–604800） | retention TTL 上限，客户端请求更长时收敛到它 |
+| `DFKV_RETAIN_MAX_PCT` | `60`（0–95） | 受 retention 保护的数据占可用容量（按占用计）的上限 |
+| `DFKV_RETAIN_PERSIST_MIN_DELTA_S` | `60`（0–86400） | 续期只在到期时间比已落盘的推后至少 max(此值, TTL/4) 时才写 journal；新建或提升 TTL 总是写 |
+| `--ram-write-mode` / `DFKV_RAM_WRITE_MODE` | `writeback` | RAM PUT 策略：`writeback` 先入 RAM 后落盘 / `writearound` 直接盘写、读时晋升 |
 | `--ram-tier` / `DFKV_RAM_TIER` | `off` | RAM 热层（写穿+RDMA zero-copy GET） |
 | `--ram-tier-bytes` / `DFKV_RAM_TIER_BYTES` | `16 GiB` | arena 预算（启动时预触页并锁在内存里） |
 | `--ram-tier-numa` / `DFKV_RAM_TIER_NUMA` | `interleave` | NUMA 策略：`interleave`/`off`（不接 node id） |
