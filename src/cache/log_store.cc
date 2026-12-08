@@ -273,17 +273,22 @@ class LogStore::Journal {
   }
   // Runs on the writer thread without its mutex. False on an I/O error.
   bool MaybeCompact(int* err) {
-    std::vector<lse::JournalEntry> live = store_->LiveJournalEntries();
     uint64_t written;
     {
       std::lock_guard<std::mutex> lk(mu_);
       written = entries_;
     }
-    if (written <= 4 * live.size()) {
+    auto not_yet = [&] {
       std::lock_guard<std::mutex> lk(mu_);
       next_check_ = offset_ + compact_bytes_ / 4 + kBlockBytes;
       return true;
-    }
+    };
+    // The kills alone are a lower bound of what compaction keeps, and
+    // counting them is cheap; gathering the retained entries walks the whole
+    // index under the store's mutex.
+    if (written <= 4 * store_->LiveKillCount()) return not_yet();
+    std::vector<lse::JournalEntry> live = store_->LiveJournalEntries();
+    if (written <= 4 * live.size()) return not_yet();
     store_->Hook("compact.begin");
     const fs::path root(store_->opt_.dir);
     const std::string fresh = (root / (std::string(kJournalName) + ".new")).string();
@@ -1493,6 +1498,13 @@ uint64_t LogStore::EnqueueKillLocked(const BlockKey& key, const Location& loc,
   return journal_->Enqueue(e);
 }
 
+size_t LogStore::LiveKillCount() {
+  std::lock_guard<std::mutex> lk(mu_);
+  size_t n = 0;
+  for (const auto& kv : live_kills_) n += kv.second.size();
+  return n;
+}
+
 std::vector<lse::JournalEntry> LogStore::LiveJournalEntries() {
   std::lock_guard<std::mutex> lk(mu_);
   std::vector<lse::JournalEntry> out;
@@ -2151,15 +2163,13 @@ bool LogStore::SealSegment(Lock& lk, uint32_t index) {
   Segment& s = segments_[index];
   state_cv_.wait(lk, [&] { return s.writers == 0 || failed_.load(); });
   if (failed_.load()) return false;
+  // Copied under the lock, sorted outside it: a segment of small records
+  // holds a few hundred thousand entries, and every disk operation waits on
+  // `mu_`.
   std::vector<lse::SummaryEntry> entries = s.summary;
-  std::sort(entries.begin(), entries.end(),
-            [](const lse::SummaryEntry& a, const lse::SummaryEntry& b) {
-              return a.offset_blocks < b.offset_blocks;
-            });
   const uint64_t summary_off = s.append_off;
   const uint64_t summary_len = entries.size() * lse::kSummaryEntryBytes;
   const int fd = IoFd(s);
-  const int sync_fd = fd;
   lse::Trailer t;
   t.store_uuid = sb_.store_uuid;
   t.incarnation = s.incarnation;
@@ -2172,14 +2182,18 @@ bool LogStore::SealSegment(Lock& lk, uint32_t index) {
   const bool fits =
       summary_off + SummaryRoom(entries.size()) + kBlockBytes <= sb_.segment_bytes;
   lk.unlock();
-  bool ok = io_->Fdatasync(sync_fd) == 0;  // step 1: every record durable
+  bool ok = io_->Fdatasync(fd) == 0;  // step 1: every record durable
   if (ok && fits) {
+    std::sort(entries.begin(), entries.end(),
+              [](const lse::SummaryEntry& a, const lse::SummaryEntry& b) {
+                return a.offset_blocks < b.offset_blocks;
+              });
     const std::vector<uint8_t> bytes = lse::EncodeSummary(entries);
     t.summary_crc = Crc32c(bytes.data(), bytes.size());
     if (!bytes.empty())
       ok = PwriteBlock(io_.get(), fd, bytes.data(), bytes.size(), summary_off,
                        false) &&
-           io_->Fdatasync(sync_fd) == 0;  // step 2
+           io_->Fdatasync(fd) == 0;  // step 2
     Hook("seal.after_summary");
     const lse::Block tb = lse::EncodeTrailer(t);
     ok = ok && PwriteBlock(io_.get(), fd, tb.data(), kBlockBytes,
