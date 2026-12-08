@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.50.0 — 2026-12-08
+
 - Server (breaking): the slab and file disk engines are removed; the
   log-structured engine (LSE) is the only one. Every production ring already
   runs it. `--store-engine` / `DFKV_STORE_ENGINE` accept only `auto` and `log`;
