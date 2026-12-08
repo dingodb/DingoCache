@@ -1830,7 +1830,9 @@ int RcEndpoint::WaitComp(ibv_wc* out, int max, int timeout_ms, int also_fd) {
       return ObserveCompletions(out, -1);
     }
     if (pr == 0) {
-      if (std::getenv("DFKV_TRN14_QP_DIAG") != nullptr) {
+      // Read once: a 1 ms wait times out on every idle poll.
+      static const bool qp_diag = std::getenv("DFKV_TRN14_QP_DIAG") != nullptr;
+      if (qp_diag) {
         DFKV_LOG_WARN("TRN14_PROVIDER_POLL qp=" + std::to_string(local_.qpn) +
                       " poll_return=" + std::to_string(pr) + " wait_ms=" +
                       std::to_string(wait_ms) + " chan_revents=" +
