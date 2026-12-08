@@ -212,12 +212,46 @@ TEST(LogStore, CreatesAStoreAndRoundTripsEveryReadCall) {
     ASSERT_EQ(s.Lookup(Key(id), &meta), Status::kOk);
     EXPECT_EQ(meta.value_len, v.size());
     EXPECT_GE(meta.generation, 1u);
+    EXPECT_EQ(lease.generation, meta.generation);
   }
   EXPECT_EQ(s.TenantUsedBytes(0), tenant0);
   std::string out;
   EXPECT_EQ(s.Range(Key(99), 0, 0, &out), Status::kNotFound);
   EXPECT_EQ(s.Range(Key(1), Value(1, 0).size() + 1, 0, &out),
             Status::kInvalid);
+  fs::remove_all(dir);
+}
+
+// Segment descriptors: one per segment file, in either write mode (the
+// buffered one is closed once the O_DIRECT one is open), and a prepared read
+// borrows it instead of opening another.
+TEST(LogStore, OneDescriptorPerSegmentAndLeasesBorrowIt) {
+  const fs::path dir = TestDir("onefd");
+  auto open_on_segments = [&] {
+    std::map<std::string, int> per_file;
+    for (const auto& fd : fs::directory_iterator("/proc/self/fd")) {
+      std::error_code ec;
+      const fs::path target = fs::read_symlink(fd.path(), ec);
+      if (!ec && target.string().rfind((dir / "segments").string(), 0) == 0)
+        ++per_file[target.filename().string()];
+    }
+    return per_file;
+  };
+  bool ok = false;
+  LogStore s(Opts(dir), &ok);
+  ASSERT_TRUE(ok) << s.StartupError();
+  const std::string v = Value(5, 0);
+  ASSERT_EQ(s.Cache(Key(5), v.data(), v.size()), Status::kOk);
+  const auto before = open_on_segments();
+  ASSERT_FALSE(before.empty());
+  for (const auto& kv : before) EXPECT_EQ(kv.second, 1) << kv.first;
+  {
+    ReadLease lease;
+    ASSERT_EQ(s.RangeDirectPrep(Key(5), 0, 0, 1 << 20, &lease), Status::kOk);
+    ASSERT_GE(lease.fd(), 0);
+    EXPECT_EQ(open_on_segments(), before);
+  }
+  EXPECT_EQ(open_on_segments(), before);
   fs::remove_all(dir);
 }
 

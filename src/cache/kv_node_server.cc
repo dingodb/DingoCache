@@ -2141,9 +2141,6 @@ PreparedRead KvNodeServer::PrepareReadForKey(
   const StoreEngine::EvictionGhostReadWitness ghost_read =
       group_.CaptureEvictionGhostRead(key);
 
-  // Which disk value is read, taken before the read: a promotion is installed
-  // only if the disk still holds that value when it lands.
-  const uint64_t generation = ram_ ? DiskGeneration(key) : 0;
   ReadLease lease;
   const Status st =
       group_.RangeDirectPrep(key, offset, length, staging_cap, &lease);
@@ -2154,6 +2151,9 @@ PreparedRead KvNodeServer::PrepareReadForKey(
     get_io_err_.fetch_add(1, std::memory_order_relaxed);
   }
   if (st != Status::kOk) return PreparedRead::Result(st);
+  // Which disk value is read, the one the lease pins: a promotion is
+  // installed only if the disk still holds that value when it lands.
+  const uint64_t generation = ram_ ? lease.generation : 0;
 
   const bool whole = offset == 0 && lease.value_len != 0 &&
                      lease.payload_len == lease.value_len;
