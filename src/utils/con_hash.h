@@ -24,6 +24,9 @@ class ConHash {
   static uint32_t KeyHash(const std::string& key);
   static uint32_t KeyHash(std::string_view key);
   bool LookupHash(uint32_t hash, std::string* node) const;
+  // The owner of `hash` as its position in Nodes() (the order AddNode was
+  // called in); false when the ring is empty.
+  bool LookupIndex(uint32_t hash, size_t* index) const;
   // The distinct nodes clockwise from `hash`, the owner first: `visit` is
   // called for each until it returns false or every node was visited.
   template <typename Visit>

@@ -18,7 +18,7 @@
 #include <set>
 #include <shared_mutex>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 #include <vector>
 
 #include "utils/con_hash.h"
@@ -239,7 +239,7 @@ class DiskCacheGroup {
 
   size_t RouteIndex(const BlockKey& key) const;
   // The key's disk while none has failed.
-  size_t HomeIndex(const std::string& name) const;
+  size_t HomeIndex(std::string_view name) const;
   // Puts disk `i`'s failure on record (see Healthy); false if it could not.
   bool FailureOnRecord(size_t i) const;
   bool WriteFailureRecords(const std::set<std::string>& ids) const;
@@ -307,7 +307,6 @@ class DiskCacheGroup {
   std::string write_mode_;  // configured segment I/O mode (see WriteMode)
   std::vector<std::unique_ptr<StoreEngine>> disks_;
   bool tracks_eviction_ghost_ = false;
-  std::unordered_map<std::string, size_t> by_id_;  // disk id -> stable index
   std::vector<std::string> ids_;                   // stable index -> disk id
   std::vector<std::string> canonical_ids_;         // CanonicalDiskId(ids_[i])
   std::vector<uint64_t> opened_counts_;  // pre-reset data votes for ring history
@@ -322,6 +321,8 @@ class DiskCacheGroup {
   // shared lock and its tenant's stripe (lock order: a stripe, then this).
   mutable std::shared_mutex tenant_quotas_mu_;
   std::map<uint64_t, uint64_t> tenant_quotas_;
+  // !tenant_quotas_.empty(), read without tenant_quotas_mu_ (TenantLimit).
+  std::atomic<bool> tenant_quotas_any_{false};
   std::map<uint64_t, uint64_t> tenant_quota_rejections_by_hash_;
   std::atomic<uint64_t> tenant_quota_reloads_{0}, tenant_quota_reload_failures_{0};
   uint64_t tenant_default_quota_bytes_ = 0;

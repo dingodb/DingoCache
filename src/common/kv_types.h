@@ -2,6 +2,7 @@
 #ifndef DFKV_KV_TYPES_H_
 #define DFKV_KV_TYPES_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -28,7 +29,20 @@ struct BlockKey {
 
   // The on-disk name is a strict 48-character lower-case hexadecimal identity:
   // tenant hash first, followed by the 128-bit object digest.
-  std::string Filename() const { return Hex64(tenant_hash) + DigestHex(); }
+  static constexpr size_t kFilenameLen = 48;
+  // Filename() into `out` (kFilenameLen characters and a NUL), without
+  // allocating: the disk group routes every operation by this name.
+  void FormatFilename(char (&out)[kFilenameLen + 1]) const {
+    std::snprintf(out, sizeof(out), "%016llx%016llx%016llx",
+                  static_cast<unsigned long long>(tenant_hash),
+                  static_cast<unsigned long long>(digest_hi),
+                  static_cast<unsigned long long>(digest_lo));
+  }
+  std::string Filename() const {
+    char out[kFilenameLen + 1];
+    FormatFilename(out);
+    return std::string(out, kFilenameLen);
+  }
 
   static bool ParseFilename(const std::string& filename, BlockKey* out) {
     if (out == nullptr || filename.size() != 48) return false;

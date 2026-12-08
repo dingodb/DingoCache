@@ -278,6 +278,43 @@ TEST_F(DiskGroupTest, DeterministicRoutingSameKeySameDisk) {
   EXPECT_EQ(total, 1u);  // exactly one disk holds it, not duplicated
 }
 
+// Routing hashes the key's on-disk name onto a ring of the canonical disk
+// ids: a key's disk must stay where every earlier release put it, or a start
+// would find its disks full of misplaced keys.
+TEST_F(DiskGroupTest, RoutingMatchesTheRingOfCanonicalIds) {
+  ::setenv("DFKV_DISK_HASH_WEIGHT", "10", 1);
+  auto dirs = Dirs(4);
+  DiskCacheGroup g({dirs, 1ull << 30, "log"});
+  ::unsetenv("DFKV_DISK_HASH_WEIGHT");
+  ASSERT_TRUE(g.Healthy()) << g.StartupError();
+  ConHash ring;
+  for (const auto& dir : dirs)
+    ring.AddNode(DiskCacheGroup::CanonicalDiskId(dir), 10);
+  ring.Build();
+  std::array<size_t, 4> seen{};
+  for (uint64_t i = 0; i < 4000; ++i) {
+    const BlockKey key{i * 0x9E3779B97F4A7C15ull, ~i, i % 7};
+    std::string id;
+    ASSERT_TRUE(ring.Lookup(key.Filename(), &id));
+    size_t expected = 0;
+    while (DiskCacheGroup::CanonicalDiskId(dirs[expected]) != id) ++expected;
+    ASSERT_EQ(g.DiskIndexOf(key), expected) << i;
+    ++seen[expected];
+  }
+  for (size_t n : seen) EXPECT_GT(n, 0u);
+}
+
+TEST(BlockKeyName, FormatFilenameIsTheFilename) {
+  const BlockKey key{0x0123456789abcdefull, 0xfedcba9876543210ull, 42};
+  char name[BlockKey::kFilenameLen + 1];
+  key.FormatFilename(name);
+  EXPECT_EQ(std::string(name), BlockKey::Hex64(42) + key.DigestHex());
+  EXPECT_EQ(key.Filename(), std::string(name));
+  BlockKey parsed;
+  ASSERT_TRUE(BlockKey::ParseFilename(name, &parsed));
+  EXPECT_TRUE(parsed == key);
+}
+
 TEST_F(DiskGroupTest, MissReturnsNotFound) {
   auto dirs = Dirs(2);
   DiskCacheGroup g({dirs, 1ull << 30, "log"});
