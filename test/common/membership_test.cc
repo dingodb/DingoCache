@@ -186,6 +186,8 @@ TEST(Membership, StatsRoundTripWithMixedPresence) {
   a.stats.dio_write_fallbacks = 1;
   a.stats.ram_used_bytes = 1 << 30;
   a.stats.ram_hits_total = 900;
+  a.stats.exist_hits_total = 830;
+  a.stats.exist_misses_total = 170;
   a.has_stats = true;
   MemberInfo b{"n2", "10.0.0.2", 28001, 3, 28100, ""};  // no stats (pre-upgrade)
   std::string enc = EncodeMembers({a, b}, 5);
@@ -199,8 +201,43 @@ TEST(Membership, StatsRoundTripWithMixedPresence) {
   EXPECT_EQ(out[0].stats.objects, 42u);
   EXPECT_EQ(out[0].stats.hits_total, 1000u);
   EXPECT_EQ(out[0].stats.ram_hits_total, 900u);
+  EXPECT_EQ(out[0].stats.exist_hits_total, 830u);
+  EXPECT_EQ(out[0].stats.exist_misses_total, 170u);
   EXPECT_EQ(out[0].stats.uptime_seconds, 3600u);
   EXPECT_FALSE(out[1].has_stats);
+}
+
+TEST(Membership, StatsFromOlderEncoderLeaveExistCountersZero) {
+  // A 2.51 node encodes 12 fields (no Exist counters). Emulate it by cutting
+  // the two trailing u64s and patching nfields down: the known fields decode
+  // and the Exist counters read as absent (0), which dfkvctl shows as "-".
+  MemberInfo a{"n1", "10.0.0.1", 28001, 1, 28100, ""};
+  a.stats.capacity_bytes = 77;
+  a.stats.ram_hits_total = 5;
+  a.stats.exist_hits_total = 9;
+  a.has_stats = true;
+  std::string enc = EncodeMembers({a}, 1);
+  const uint32_t tag = 0x31415453u;
+  size_t pos = std::string::npos;
+  for (size_t i = 0; i + 4 <= enc.size(); ++i) {
+    uint32_t v;
+    std::memcpy(&v, enc.data() + i, 4);
+    if (v == tag) pos = i;
+  }
+  ASSERT_NE(pos, std::string::npos);
+  // STA1 is the last extension here: tag, nfields, has, then the u64s.
+  ASSERT_EQ(enc.size(), pos + 4 + 1 + 1 + kMemberStatsFields * 8);
+  enc[pos + 4] = static_cast<char>(12);
+  enc.resize(enc.size() - 2 * 8);
+  std::vector<MemberInfo> out;
+  uint64_t epoch = 0;
+  ASSERT_TRUE(DecodeMembers(enc.data(), enc.size(), &out, &epoch));
+  ASSERT_EQ(out.size(), 1u);
+  ASSERT_TRUE(out[0].has_stats);
+  EXPECT_EQ(out[0].stats.capacity_bytes, 77u);
+  EXPECT_EQ(out[0].stats.ram_hits_total, 5u);
+  EXPECT_EQ(out[0].stats.exist_hits_total, 0u);
+  EXPECT_EQ(out[0].stats.exist_misses_total, 0u);
 }
 
 TEST(Membership, StatsForwardSkipUnknownAppendedFields) {

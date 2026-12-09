@@ -79,6 +79,8 @@ PUBLIC_FAMILIES = {
     "dfkv_mds_group_capacity_bytes",
     "dfkv_mds_group_clients",
     "dfkv_mds_group_degraded_nodes",
+    "dfkv_mds_group_exist_hits_sum",
+    "dfkv_mds_group_exist_misses_sum",
     "dfkv_mds_group_hits_sum",
     "dfkv_mds_group_misses_sum",
     "dfkv_mds_group_stats_missing",

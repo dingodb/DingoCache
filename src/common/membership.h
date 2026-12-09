@@ -31,8 +31,12 @@ struct MemberStats {
   uint64_t dio_write_fallbacks = 0;   // direct-mode buffered fallbacks ("page cache crept back")
   uint64_t ram_used_bytes = 0;        // RAM tier resident slot bytes (0 = tier off)
   uint64_t ram_hits_total = 0;
+  // Exist lookups. Clients probe with Exist and GET only what is present, so
+  // GET misses stay near zero and the lookup hit rate lives here.
+  uint64_t exist_hits_total = 0;
+  uint64_t exist_misses_total = 0;
 };
-constexpr uint32_t kMemberStatsFields = 12;  // == u64 count above, wire order
+constexpr uint32_t kMemberStatsFields = 14;  // == u64 count above, wire order
 
 struct IbDeviceHealth {
   std::string name;
@@ -188,7 +192,8 @@ inline std::string EncodeMembers(const std::vector<MemberInfo>& ms,
         m.stats.capacity_bytes, m.stats.used_bytes, m.stats.objects,
         m.stats.hits_total, m.stats.misses_total, m.stats.evictions_total,
         m.stats.puts_total, m.stats.uptime_seconds, m.stats.put_busy_total,
-        m.stats.dio_write_fallbacks, m.stats.ram_used_bytes, m.stats.ram_hits_total};
+        m.stats.dio_write_fallbacks, m.stats.ram_used_bytes, m.stats.ram_hits_total,
+        m.stats.exist_hits_total, m.stats.exist_misses_total};
     for (uint32_t k = 0; k < kMemberStatsFields; ++k) {
       net::PutU64(u64buf, f[k]);
       out.append(u64buf, 8);
@@ -286,6 +291,7 @@ inline bool DecodeMembers(const char* p, size_t n,
         st.hits_total = f[3]; st.misses_total = f[4]; st.evictions_total = f[5];
         st.puts_total = f[6]; st.uptime_seconds = f[7]; st.put_busy_total = f[8];
         st.dio_write_fallbacks = f[9]; st.ram_used_bytes = f[10]; st.ram_hits_total = f[11];
+        st.exist_hits_total = f[12]; st.exist_misses_total = f[13];
         (*out)[i].has_stats = true;
       }
       if (!ok) break;

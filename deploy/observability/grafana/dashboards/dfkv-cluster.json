@@ -108,7 +108,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(dfkv_cache_hit_total{instance=~\"$node\"}[$__rate_interval])) / clamp_min(sum(rate(dfkv_cache_hit_total{instance=~\"$node\"}[$__rate_interval])) + sum(rate(dfkv_cache_miss_total{instance=~\"$node\"}[$__rate_interval])), 1e-9)",
+          "expr": "sum(rate(dfkv_exist_hit_total{instance=~\"$node\"}[$__rate_interval])) / clamp_min(sum(rate(dfkv_exist_hit_total{instance=~\"$node\"}[$__rate_interval])) + sum(rate(dfkv_exist_miss_total{instance=~\"$node\"}[$__rate_interval])), 1e-9)",
           "instant": true
         }
       ]
@@ -2228,7 +2228,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (group)(dfkv_mds_group_hits_sum) / clamp_min(max by (group)(dfkv_mds_group_hits_sum) + max by (group)(dfkv_mds_group_misses_sum), 1)",
+          "expr": "max by (group)(dfkv_mds_group_exist_hits_sum) / clamp_min(max by (group)(dfkv_mds_group_exist_hits_sum) + max by (group)(dfkv_mds_group_exist_misses_sum), 1)",
           "legendFormat": "{{group}}"
         }
       ]
