@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+## 2.52.0 — 2026-12-10
+
+- Observability (fix): the ring "hit" rate was GETs that hit, and clients
+  only GET keys an Exist found, so it read ~100% everywhere (production
+  misses: 0) while the lookup hit rate was 21–83%. Heartbeat stats (STA1)
+  now carry each node's Exist hits and misses (two appended fields: older
+  decoders skip them, older nodes report none); the MDS exports
+  `dfkv_mds_group_exist_hits_sum` / `dfkv_mds_group_exist_misses_sum`;
+  `dfkvctl stats` adds an `EXIST%` column and `exist-hit` to the group line
+  (`-` for nodes that do not report it); both Grafana "cache hit ratio"
+  panels use the Exist counters.
+- Server (LSE): a write, batch, relocation or seal that cannot allocate a
+  buffer fails alone instead of failing the whole disk. The PUT (or the
+  batch's chunk) answers `kCacheFull` and leaves an unwritten hole that a
+  walk passes over, a relocation is retried by a later pass, a seal leaves
+  the segment without a trailer to be walked at the next open. New
+  `dfkv_lse_alloc_failures_total` counts them.
+- Server (LSE): `dfkv_lse_victims_skipped_pins_total` and
+  `dfkv_evict_skipped_protected_total` count a segment the cleaner passes
+  over once per segment use, not once per cleaner pass.
+- RDMA server: a connection's io_uring and its eventfd are created at its
+  first disk read instead of at accept (2 fds fewer on every connection that
+  never reads from disk); if that fails, the connection reads synchronously.
+  A serve thread that ends is joined by the next one to end, not only at the
+  next accept. Refusals at connection setup log `peer=IP:port`; the
+  v2-negotiation refusal also names the condition that failed.
+- RAM tier: `dfkv_ram_objects` and `dfkv_ram_oldest_dirty_age_seconds` are
+  kept per shard as entries change, instead of walking every shard's index
+  under its lock on each scrape.
+- Server, internal: removed the size-class allocator code only the deleted
+  slab engine used (bulk restore, retention and its expiry wheel, watermark
+  eviction and its global eviction ring, tail-age balancing, persistence
+  callbacks); the RAM tier no longer maintains that ring. Correction to
+  2.50.0: `DFKV_SLAB_COLD_STEAL_WINDOW` was not removed; the RAM tier's
+  allocator still reads it.
+
 ## 2.51.0 — 2026-12-09
 
 - Server (fix): a batched disk write (every RAM-tier flush) routed each item
