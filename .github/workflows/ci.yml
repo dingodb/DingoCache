@@ -342,7 +342,9 @@ jobs:
   rdma-loopback:
     name: RDMA datapath (Soft-RoCE loopback + TSan)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Two full datapath passes (plain, then TSan) plus the runtime image:
+    # ~28 min on a typical runner, so 30 cancelled slower ones.
+    timeout-minutes: 45
     # The loopback tests allowed to skip, each set with its reason. Any other
     # skip fails the step: a skip that spreads (a broken device check, a new
     # blanket skip) must not pass as green again.
