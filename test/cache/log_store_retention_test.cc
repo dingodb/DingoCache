@@ -25,10 +25,10 @@ using namespace dfkv;      // NOLINT
 using namespace lse_test;  // NOLINT
 namespace fs = std::filesystem;
 
-// Slab's retention rules (SlabAllocatorRetention.*, DiskSlabTest.Retention*)
-// over the log engine: codes, REFRESH with the stored TTL, never shortening,
-// the TTL cap, the budget (counted as on-disk footprint), REMOVE releasing
-// it, expiry by 10 s buckets.
+// The retention rules the removed slab engine had, over the log engine:
+// codes, REFRESH with the stored TTL, never shortening, the TTL cap, the
+// budget (counted as on-disk footprint), REMOVE releasing it, expiry by 10 s
+// buckets.
 TEST(LogStoreRetention, FollowsSlabsRules) {
   const fs::path dir = TestDir("retain");
   auto o = Opts(dir);
