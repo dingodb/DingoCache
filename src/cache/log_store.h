@@ -70,6 +70,10 @@ class LogStore : public StoreEngine {
     // Test hook: a key's indexed value was evicted (with its generation).
     // Called with the store's mutex held.
     std::function<void(const BlockKey&, uint64_t)> on_evict;
+    // Test hook: true fails the aligned buffer of `bytes` that a record
+    // write, a relocation or a seal is about to allocate, as an exhausted
+    // heap would.
+    std::function<bool(size_t bytes)> fail_alloc;
     // Seconds on the retention clock; null = the system clock.
     std::function<uint32_t()> clock;
     // false: no cleaner thread (tests of the inline reclaim; retention then
@@ -228,8 +232,13 @@ class LogStore : public StoreEngine {
     uint64_t relocated_reread = 0;
     uint64_t protected_evictions = 0;
     uint64_t budget_exhausted = 0;
+    // Segments the cleaner passed over or gave up on for their pins, each
+    // incarnation once however many passes go by it (§7.2).
     uint64_t victims_skipped_pins = 0;
     uint64_t cache_full = 0;
+    // Writes, relocations and seals that found no memory for a buffer: the
+    // operation failed or did without, the store serves on.
+    uint64_t alloc_failures = 0;
     uint64_t read_crc_failures = 0;
     uint64_t journal_compactions = 0;
     uint64_t journal_resets = 0;
@@ -320,6 +329,10 @@ class LogStore : public StoreEngine {
     bool unsynced = false;      // written since the last periodic sync
     uint64_t protected_bytes = 0;  // footprint of protected live records
     uint64_t last_lsn = 0;      // highest write_lsn placed (seal order)
+    // The incarnation whose pass-over by the cleaner, for its pins or for
+    // its protection, is counted already (§7.2).
+    uint64_t pins_skip_counted = 0;
+    uint64_t protected_skip_counted = 0;
     // Segments holding copies relocated out of this incarnation that may not
     // be synced yet, also by an attempt that gave up: synced before its next
     // header (C20).
@@ -388,6 +401,13 @@ class LogStore : public StoreEngine {
   void RecordEvictionGhostLocked(const BlockKey& key);
 
   // ---- write path ----
+  // A kBlockBytes-aligned I/O buffer; null when none can be had.
+  using AlignedPtr = std::unique_ptr<char, void (*)(void*)>;
+  AlignedPtr AllocAligned(size_t n) const;
+  // What became of a record's write. kNoMemory: no buffer could be
+  // allocated for it, so nothing reached the disk and only the operation
+  // fails; kFailed fails the store.
+  enum class WriteResult { kWritten, kNoMemory, kFailed };
   // A PUT between its reservation and its commit.
   struct PutState {
     BlockKey key;
@@ -405,13 +425,13 @@ class LogStore : public StoreEngine {
                       Status* st, uint32_t only_segment = UINT32_MAX,
                       bool* defer = nullptr, bool* no_room = nullptr,
                       uint64_t* out_generation = nullptr);
-  Status FinishPutLocked(Lock& lk, PutState* ps, bool written, int err,
+  Status FinishPutLocked(Lock& lk, PutState* ps, WriteResult outcome, int err,
                          uint64_t* out_generation = nullptr);
   Status FinishFlightLocked(PutState* ps, Status result);
   bool AppendRecordIov(const lse::RecordHeader& h, const char* payload,
                        size_t len, char* direct_buf, size_t direct_cap,
                        bool direct, bool pad, std::vector<struct iovec>* iov,
-                       std::vector<std::unique_ptr<char, void (*)(void*)>>* keep);
+                       std::vector<AlignedPtr>* keep);
   bool ReserveLocked(Lock& lk, uint64_t footprint, uint32_t* segment,
                      uint64_t* offset);
   bool ReserveRelocationLocked(Lock& lk, uint64_t footprint,
@@ -425,9 +445,9 @@ class LogStore : public StoreEngine {
   // Hands an open segment to the sealer; waits while its queue is full.
   void HandToSealerLocked(Lock& lk, uint32_t segment);
   uint64_t NextLsnLocked();
-  bool WriteRecord(uint32_t segment, uint64_t offset,
-                   const lse::RecordHeader& h, const char* payload,
-                   size_t len, char* direct_buf, size_t direct_cap);
+  WriteResult WriteRecord(uint32_t segment, uint64_t offset,
+                          const lse::RecordHeader& h, const char* payload,
+                          size_t len, char* direct_buf, size_t direct_cap);
   void RecordWrittenLocked(uint32_t segment, const BlockKey& key,
                            const lse::RecordHeader& h, uint64_t offset);
   uint64_t EnqueueKillLocked(const BlockKey& key, const Location& loc,
@@ -441,12 +461,19 @@ class LogStore : public StoreEngine {
   void CleanerLoop();
   bool CleanOnce(Lock& lk);
   bool ReclaimVictim(Lock& lk, uint32_t victim);
-  bool RelocateOne(Lock& lk, const BlockKey& key, const Entry& e);
+  // False with *no_memory: nothing moved for want of a buffer, the record
+  // stays where it is.
+  bool RelocateOne(Lock& lk, const BlockKey& key, const Entry& e,
+                   bool* no_memory);
   bool SyncCopiesLocked(Lock& lk, uint32_t victim);
   bool InlineReclaimLocked(Lock& lk, uint32_t* out);
   void EvictLocked(const BlockKey& key, bool protected_eviction,
                    bool corrupt_drop = false, bool inline_reclaim = false);
   void FinishReclaimLocked(uint32_t victim, uint64_t old_incarnation);
+  // Counts a segment passed over in `counter`, once for its `incarnation`
+  // (`counted` remembers the one counted).
+  static void CountSkip(uint64_t incarnation, uint64_t* counted,
+                        uint64_t* counter);
   bool RelocationBudgetLocked(uint64_t bytes) const;
   void RemoveFromFifoLocked(uint32_t segment);
   void MaybeFreeLocked(uint32_t segment);
