@@ -233,6 +233,8 @@ TEST(MdsServer, StatsFlowThroughEtcdAndAggregateInMetrics) {
   m.stats.objects = 5;
   m.stats.hits_total = 90;
   m.stats.misses_total = 10;
+  m.stats.exist_hits_total = 70;
+  m.stats.exist_misses_total = 30;
   m.has_stats = true;
   Status st; std::string data;
   ASSERT_TRUE(DoReq(port, WireOp::kRegister, EncodeMemberReq(group, m), &st, &data));
@@ -269,6 +271,10 @@ TEST(MdsServer, StatsFlowThroughEtcdAndAggregateInMetrics) {
             std::string::npos);
   EXPECT_NE(mt.find("dfkv_mds_group_stats_missing{group=\"" + group + "\"} 0"),
             std::string::npos);
+  EXPECT_NE(mt.find("dfkv_mds_group_exist_hits_sum{group=\"" + group + "\"} 70"),
+            std::string::npos) << mt;
+  EXPECT_NE(mt.find("dfkv_mds_group_exist_misses_sum{group=\"" + group + "\"} 30"),
+            std::string::npos) << mt;
   EXPECT_NE(mt.find("dfkv_mds_ready 1"), std::string::npos) << mt;
 
   // kListGroups enumerates it.

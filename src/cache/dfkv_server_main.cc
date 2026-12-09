@@ -746,6 +746,8 @@ int main(int argc, char** argv) {
       st.put_busy_total = srv.PutBusyTotal();
       st.ram_used_bytes = srv.RamUsedBytes();
       st.ram_hits_total = srv.RamHits();
+      st.exist_hits_total = srv.m_exist_hit();
+      st.exist_misses_total = srv.m_exist_miss();
       return st;
     });
     // A node whose disk store has failed for good reports itself out of

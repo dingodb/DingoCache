@@ -960,6 +960,8 @@ std::string MdsServer::GroupMetricsText(bool* etcd_reachable) {
     a.sum.dio_write_fallbacks += st.dio_write_fallbacks;
     a.sum.ram_used_bytes += st.ram_used_bytes;
     a.sum.ram_hits_total += st.ram_hits_total;
+    a.sum.exist_hits_total += st.exist_hits_total;
+    a.sum.exist_misses_total += st.exist_misses_total;
   }
   if (groups.empty()) return "";
   std::string s;
@@ -1004,6 +1006,10 @@ std::string MdsServer::GroupMetricsText(bool* etcd_reachable) {
   for (auto& [g, a] : groups) line("dfkv_mds_group_ram_used_bytes", g, a.sum.ram_used_bytes);
   emit("dfkv_mds_group_ram_hits_sum", "Sum of RAM-tier hit counters");
   for (auto& [g, a] : groups) line("dfkv_mds_group_ram_hits_sum", g, a.sum.ram_hits_total);
+  emit("dfkv_mds_group_exist_hits_sum", "Sum of member Exist lookups that hit");
+  for (auto& [g, a] : groups) line("dfkv_mds_group_exist_hits_sum", g, a.sum.exist_hits_total);
+  emit("dfkv_mds_group_exist_misses_sum", "Sum of member Exist lookups that missed");
+  for (auto& [g, a] : groups) line("dfkv_mds_group_exist_misses_sum", g, a.sum.exist_misses_total);
   emit("dfkv_mds_group_stats_missing", "Members without STA1 stats (pre-upgrade nodes)");
   for (auto& [g, a] : groups) line("dfkv_mds_group_stats_missing", g, a.missing);
   emit("dfkv_mds_group_version_skew", "Distinct member versions per group (>1 = drift)");

@@ -205,6 +205,15 @@ static std::string HumanBytes(uint64_t b) {
   return buf;
 }
 
+// hits/(hits+misses) as "83.4%", or "-" when there were no lookups.
+static std::string Percent(uint64_t hits, uint64_t misses) {
+  if (hits + misses == 0) return "-";
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "%.1f%%",
+                100.0 * static_cast<double>(hits) / static_cast<double>(hits + misses));
+  return buf;
+}
+
 static std::string HumanSecs(uint64_t s) {
   char buf[32];
   if (s >= 86400) std::snprintf(buf, sizeof(buf), "%llud%lluh", (unsigned long long)s / 86400, ((unsigned long long)s % 86400) / 3600);
@@ -226,8 +235,10 @@ static int CmdStats(const std::string& mds, const std::string& group) {
     return 1;
   }
   std::printf("group=%s members=%zu (stats as of each node's last heartbeat)\n", group.c_str(), ms.size());
-  std::printf("%-16s %6s %14s %5s %8s %6s %7s %6s %7s %8s %7s\n",
-              "ID", "WEIGHT", "USED/CAP", "UTIL", "OBJ", "HIT%", "EVIC", "BUSY", "DIO-FB", "RAM-USED", "UPTIME");
+  // HIT% counts GETs, which clients send only for keys an Exist found, so it
+  // sits near 100%; EXIST% is the lookup hit rate ("-" from older nodes).
+  std::printf("%-16s %6s %14s %5s %8s %6s %6s %7s %6s %7s %8s %7s\n",
+              "ID", "WEIGHT", "USED/CAP", "UTIL", "OBJ", "HIT%", "EXIST%", "EVIC", "BUSY", "DIO-FB", "RAM-USED", "UPTIME");
   MemberStats sum;
   uint64_t missing = 0;
   for (const auto& m : ms) {
@@ -241,10 +252,11 @@ static int CmdStats(const std::string& mds, const std::string& group) {
         ? 100.0 * static_cast<double>(st.used_bytes) / static_cast<double>(st.capacity_bytes) : 0.0;
     const uint64_t lookups = st.hits_total + st.misses_total;
     const double hitp = lookups ? 100.0 * static_cast<double>(st.hits_total) / static_cast<double>(lookups) : 0.0;
-    std::printf("%-16s %6u %14s %4.0f%% %8llu %5.1f%% %7llu %6llu %7llu %8s %7s\n",
+    std::printf("%-16s %6u %14s %4.0f%% %8llu %5.1f%% %6s %7llu %6llu %7llu %8s %7s\n",
                 m.id.c_str(), m.weight,
                 (HumanBytes(st.used_bytes) + "/" + HumanBytes(st.capacity_bytes)).c_str(), util,
                 (unsigned long long)st.objects, hitp,
+                Percent(st.exist_hits_total, st.exist_misses_total).c_str(),
                 (unsigned long long)st.evictions_total, (unsigned long long)st.put_busy_total,
                 (unsigned long long)st.dio_write_fallbacks,
                 st.ram_used_bytes ? HumanBytes(st.ram_used_bytes).c_str() : "-",
@@ -253,6 +265,7 @@ static int CmdStats(const std::string& mds, const std::string& group) {
     sum.objects += st.objects; sum.hits_total += st.hits_total; sum.misses_total += st.misses_total;
     sum.evictions_total += st.evictions_total; sum.put_busy_total += st.put_busy_total;
     sum.dio_write_fallbacks += st.dio_write_fallbacks; sum.ram_used_bytes += st.ram_used_bytes;
+    sum.exist_hits_total += st.exist_hits_total; sum.exist_misses_total += st.exist_misses_total;
   }
   const uint64_t lk = sum.hits_total + sum.misses_total;
   // Surface registered consumers on the same line so `dfkvctl stats` answers
@@ -261,10 +274,11 @@ static int CmdStats(const std::string& mds, const std::string& group) {
   const bool clients_ok = QueryClients(mds, group, &cs);
   const std::string clients =
       clients_ok ? std::to_string(cs.size()) : std::string("unavailable");
-  std::printf("-- group=%s: %zu nodes  %s/%s (%.0f%%)  hit %.1f%%  evic %llu  busy %llu  dio-fb %llu  ram %s  stats-missing %llu  clients %s\n",
+  std::printf("-- group=%s: %zu nodes  %s/%s (%.0f%%)  hit %.1f%%  exist-hit %s  evic %llu  busy %llu  dio-fb %llu  ram %s  stats-missing %llu  clients %s\n",
               group.c_str(), ms.size(), HumanBytes(sum.used_bytes).c_str(), HumanBytes(sum.capacity_bytes).c_str(),
               sum.capacity_bytes ? 100.0 * (double)sum.used_bytes / (double)sum.capacity_bytes : 0.0,
               lk ? 100.0 * (double)sum.hits_total / (double)lk : 0.0,
+              Percent(sum.exist_hits_total, sum.exist_misses_total).c_str(),
               (unsigned long long)sum.evictions_total, (unsigned long long)sum.put_busy_total,
               (unsigned long long)sum.dio_write_fallbacks, HumanBytes(sum.ram_used_bytes).c_str(),
               (unsigned long long)missing, clients.c_str());
