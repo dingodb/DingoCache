@@ -105,14 +105,24 @@ bool PwriteAll(lse::IoBackend* io, int fd, const struct iovec* iov, int n,
   return true;
 }
 
+// `data` copied into `buf`, aligned and AlignUp(len) long, padded with
+// zeros, and written from there.
+bool PwriteCopy(lse::IoBackend* io, int fd, char* buf, const void* data,
+                size_t len, uint64_t offset, bool dsync) {
+  std::memset(buf, 0, AlignUp(len));
+  std::memcpy(buf, data, len);
+  struct iovec iov = {buf, static_cast<size_t>(AlignUp(len))};
+  return PwriteAll(io, fd, &iov, 1, offset, dsync);
+}
+
 bool PwriteBlock(lse::IoBackend* io, int fd, const void* data, size_t len,
                  uint64_t offset, bool dsync) {
   AlignedBuf buf(AlignUp(len));
-  if (buf.p == nullptr) return false;
-  std::memset(buf.p, 0, AlignUp(len));
-  std::memcpy(buf.p, data, len);
-  struct iovec iov = {buf.p, static_cast<size_t>(AlignUp(len))};
-  return PwriteAll(io, fd, &iov, 1, offset, dsync);
+  if (buf.p == nullptr) {
+    errno = ENOMEM;  // posix_memalign returns its error, errno is stale
+    return false;
+  }
+  return PwriteCopy(io, fd, buf.p, data, len, offset, dsync);
 }
 
 bool PreadAll(lse::IoBackend* io, int fd, void* buf, size_t n,
@@ -1742,11 +1752,13 @@ bool LogStore::ReserveRelocationLocked(Lock& lk, uint64_t footprint,
 // (unless inline) the payload padded to 4 KiB, written from the caller's
 // aligned buffer when direct I/O allows it. `pad`: buffered writes too carry
 // the padding (a batch writes its records back to back in one call).
+// False with errno ENOMEM when a buffer cannot be allocated; it writes
+// nothing either way.
 bool LogStore::AppendRecordIov(const lse::RecordHeader& h, const char* payload,
                                size_t len, char* direct_buf, size_t direct_cap,
                                bool direct, bool pad,
                                std::vector<struct iovec>* iov,
-                               std::vector<std::unique_ptr<char, void (*)(void*)>>* keep) {
+                               std::vector<AlignedPtr>* keep) {
   static const char kZeros[kBlockBytes] = {};
   const bool is_inline = (h.flags & lse::kRecordFlagInline) != 0;
   lse::Block header;
@@ -1755,10 +1767,13 @@ bool LogStore::AppendRecordIov(const lse::RecordHeader& h, const char* payload,
     return false;
   }
   auto aligned = [&](size_t n) -> char* {
-    void* p = nullptr;
-    if (::posix_memalign(&p, kBlockBytes, n) != 0) return nullptr;
-    keep->emplace_back(static_cast<char*>(p), &std::free);
-    return static_cast<char*>(p);
+    AlignedPtr p = AllocAligned(n);
+    if (p == nullptr) {
+      errno = ENOMEM;
+      return nullptr;
+    }
+    keep->push_back(std::move(p));
+    return keep->back().get();
   };
   char* hb = aligned(kBlockBytes);
   if (hb == nullptr) return false;
@@ -1785,18 +1800,30 @@ bool LogStore::AppendRecordIov(const lse::RecordHeader& h, const char* payload,
   return true;
 }
 
-bool LogStore::WriteRecord(uint32_t segment, uint64_t offset,
-                           const lse::RecordHeader& h, const char* payload,
-                           size_t len, char* direct_buf, size_t direct_cap) {
+LogStore::AlignedPtr LogStore::AllocAligned(size_t n) const {
+  void* p = nullptr;
+  if ((opt_.fail_alloc && opt_.fail_alloc(n)) ||
+      ::posix_memalign(&p, kBlockBytes, n) != 0)
+    return AlignedPtr(nullptr, &std::free);
+  return AlignedPtr(static_cast<char*>(p), &std::free);
+}
+
+LogStore::WriteResult LogStore::WriteRecord(uint32_t segment, uint64_t offset,
+                                            const lse::RecordHeader& h,
+                                            const char* payload, size_t len,
+                                            char* direct_buf,
+                                            size_t direct_cap) {
   const Segment& s = segments_[segment];
   const bool direct = s.dio_fd >= 0;
   std::vector<struct iovec> iov;
-  std::vector<std::unique_ptr<char, void (*)(void*)>> keep;
+  std::vector<AlignedPtr> keep;
   if (!AppendRecordIov(h, payload, len, direct_buf, direct_cap, direct,
                        /*pad=*/false, &iov, &keep))
-    return false;
+    return errno == ENOMEM ? WriteResult::kNoMemory : WriteResult::kFailed;
   return PwriteAll(io_.get(), direct ? s.dio_fd : s.fd, iov.data(),
-                   static_cast<int>(iov.size()), offset, /*dsync=*/false);
+                   static_cast<int>(iov.size()), offset, /*dsync=*/false)
+             ? WriteResult::kWritten
+             : WriteResult::kFailed;
 }
 
 void LogStore::RecordWrittenLocked(uint32_t segment, const BlockKey& key,
@@ -1930,11 +1957,12 @@ Status LogStore::FinishFlightLocked(PutState* ps, Status result) {
 }
 
 // The second half, under the mutex again once the record is written.
-Status LogStore::FinishPutLocked(Lock& lk, PutState* ps, bool written, int err,
-                                 uint64_t* out_generation) {
+Status LogStore::FinishPutLocked(Lock& lk, PutState* ps, WriteResult outcome,
+                                 int err, uint64_t* out_generation) {
   if (out_generation != nullptr) *out_generation = 0;
   const BlockKey& key = ps->key;
   const uint32_t segment = ps->segment;
+  const bool written = outcome == WriteResult::kWritten;
   --segments_[segment].pins;
   --segments_[segment].writers;
   // Marked for the periodic sync only now that the write is complete: a
@@ -1942,7 +1970,15 @@ Status LogStore::FinishPutLocked(Lock& lk, PutState* ps, bool written, int err,
   if (written) segments_[segment].unsynced = true;
   state_cv_.notify_all();
   Status result = Status::kOk;
-  if (!written) {
+  if (outcome == WriteResult::kNoMemory) {
+    // Nothing reached the disk: the reserved space stays a hole, which the
+    // summary leaves out and a walk passes over, as a cancelled PUT's does.
+    // A REMOVE's kill of the hole is harmless. Only this PUT fails, as one
+    // the store had no room for: kIOError would make clients avoid the node,
+    // and the RAM tier retries kCacheFull flushes.
+    ++stats_.alloc_failures;
+    result = Status::kCacheFull;
+  } else if (!written) {
     FailStore("cannot write a record", err);
     result = Status::kIOError;
   } else {
@@ -2022,7 +2058,7 @@ Status LogStore::Put(const BlockKey& key, size_t len, const WriteFn& write,
     return st;
   lk.unlock();
   Hook("put.after_reserve");
-  const bool written = write(&ps.h, ps.segment, ps.offset);
+  const WriteResult written = write(&ps.h, ps.segment, ps.offset);
   const int err = errno;
   Hook("put.after_write");
   lk.lock();
@@ -2119,20 +2155,24 @@ std::vector<Status> LogStore::CacheDirectBatch(
     const int fd = direct ? seg.dio_fd : seg.fd;
     lk.unlock();
     std::vector<struct iovec> iov;
-    std::vector<std::unique_ptr<char, void (*)(void*)>> keep;
-    bool written = true;
+    std::vector<AlignedPtr> keep;
+    // A buffer that cannot be allocated fails the chunk before anything is
+    // written: its PUTs fail, the store serves on.
+    WriteResult written = WriteResult::kWritten;
     for (auto& c : chunk) {
       const auto& it = items[c.first];
       c.second.h.payload_crc = Crc32c(it.data, it.len);
-      written = written && AppendRecordIov(c.second.h, it.data, it.len, it.data,
-                                           it.cap, direct, /*pad=*/true, &iov,
-                                           &keep);
+      if (written == WriteResult::kWritten &&
+          !AppendRecordIov(c.second.h, it.data, it.len, it.data, it.cap, direct,
+                           /*pad=*/true, &iov, &keep))
+        written = errno == ENOMEM ? WriteResult::kNoMemory : WriteResult::kFailed;
     }
     Hook("batch.before_write");
     // Placed back to back by PlaceLocked: one write covers them all.
-    written = written && PwriteAll(io_.get(), fd, iov.data(),
-                                   static_cast<int>(iov.size()),
-                                   chunk.front().second.offset, false);
+    if (written == WriteResult::kWritten &&
+        !PwriteAll(io_.get(), fd, iov.data(), static_cast<int>(iov.size()),
+                   chunk.front().second.offset, false))
+      written = WriteResult::kFailed;
     const int err = errno;
     Hook("batch.after_write");
     lk.lock();
@@ -2163,42 +2203,70 @@ bool LogStore::SealSegment(Lock& lk, uint32_t index) {
   Segment& s = segments_[index];
   state_cv_.wait(lk, [&] { return s.writers == 0 || failed_.load(); });
   if (failed_.load()) return false;
+  const uint64_t summary_off = s.append_off;
+  // A walked segment's summary always fits (its room was reserved with its
+  // records); if it did not, it stays without a trailer and is walked again.
+  // So does a segment whose summary finds no memory: its records are as
+  // durable, only the next open walks it.
+  const bool fits =
+      summary_off + SummaryRoom(s.summary.size()) + kBlockBytes <= sb_.segment_bytes;
+  bool no_memory = false;
   // Copied under the lock, sorted outside it: a segment of small records
   // holds a few hundred thousand entries, and every disk operation waits on
   // `mu_`.
-  std::vector<lse::SummaryEntry> entries = s.summary;
-  const uint64_t summary_off = s.append_off;
-  const uint64_t summary_len = entries.size() * lse::kSummaryEntryBytes;
+  std::vector<lse::SummaryEntry> entries;
+  if (fits) {
+    try {
+      entries = s.summary;
+    } catch (const std::bad_alloc&) {
+      no_memory = true;
+    }
+  }
   const int fd = IoFd(s);
   lse::Trailer t;
   t.store_uuid = sb_.store_uuid;
   t.incarnation = s.incarnation;
   t.record_count = static_cast<uint32_t>(entries.size());
   t.summary_offset = summary_off;
-  t.summary_length = summary_len;
+  t.summary_length = entries.size() * lse::kSummaryEntryBytes;
   t.last_write_lsn = s.last_lsn;
-  // A walked segment's summary always fits (its room was reserved with its
-  // records); if it did not, it stays without a trailer and is walked again.
-  const bool fits =
-      summary_off + SummaryRoom(entries.size()) + kBlockBytes <= sb_.segment_bytes;
   lk.unlock();
   bool ok = io_->Fdatasync(fd) == 0;  // step 1: every record durable
-  if (ok && fits) {
+  if (ok && fits && !no_memory) {
     std::sort(entries.begin(), entries.end(),
               [](const lse::SummaryEntry& a, const lse::SummaryEntry& b) {
                 return a.offset_blocks < b.offset_blocks;
               });
-    const std::vector<uint8_t> bytes = lse::EncodeSummary(entries);
-    t.summary_crc = Crc32c(bytes.data(), bytes.size());
-    if (!bytes.empty())
-      ok = PwriteBlock(io_.get(), fd, bytes.data(), bytes.size(), summary_off,
-                       false) &&
-           io_->Fdatasync(fd) == 0;  // step 2
-    Hook("seal.after_summary");
-    const lse::Block tb = lse::EncodeTrailer(t);
-    ok = ok && PwriteBlock(io_.get(), fd, tb.data(), kBlockBytes,
-                           sb_.segment_bytes - kBlockBytes, true);  // step 3
-    Hook("seal.after_trailer");
+    std::vector<uint8_t> bytes;
+    AlignedPtr buf(nullptr, &std::free);
+    try {
+      bytes = lse::EncodeSummary(entries);
+    } catch (const std::bad_alloc&) {
+      no_memory = true;
+    }
+    if (!no_memory && !bytes.empty()) {
+      buf = AllocAligned(AlignUp(bytes.size()));
+      no_memory = buf == nullptr;
+    }
+    AlignedPtr trailer_buf(nullptr, &std::free);
+    if (!no_memory) {
+      trailer_buf = AllocAligned(kBlockBytes);
+      no_memory = trailer_buf == nullptr;
+    }
+    // Nothing is written without the summary's and the trailer's buffers.
+    if (!no_memory) {
+      t.summary_crc = Crc32c(bytes.data(), bytes.size());
+      if (!bytes.empty())
+        ok = PwriteCopy(io_.get(), fd, buf.get(), bytes.data(), bytes.size(),
+                        summary_off, false) &&
+             io_->Fdatasync(fd) == 0;  // step 2
+      Hook("seal.after_summary");
+      const lse::Block tb = lse::EncodeTrailer(t);
+      ok = ok && PwriteCopy(io_.get(), fd, trailer_buf.get(), tb.data(),
+                            kBlockBytes, sb_.segment_bytes - kBlockBytes,
+                            true);  // step 3
+      Hook("seal.after_trailer");
+    }
   }
   const int err = errno;
   lk.lock();
@@ -2206,6 +2274,7 @@ bool LogStore::SealSegment(Lock& lk, uint32_t index) {
     FailStore("cannot seal a segment", err);
     return false;
   }
+  if (no_memory) ++stats_.alloc_failures;
   s.state = SegState::kSealed;
   fifo_.push_back(index);
   ++stats_.segments_sealed;
@@ -2288,6 +2357,13 @@ void LogStore::EvictLocked(const BlockKey& key, bool protected_eviction,
   }
 }
 
+void LogStore::CountSkip(uint64_t incarnation, uint64_t* counted,
+                         uint64_t* counter) {
+  if (*counted == incarnation) return;
+  *counted = incarnation;
+  ++*counter;
+}
+
 void LogStore::FinishReclaimLocked(uint32_t victim, uint64_t old_incarnation) {
   Segment& s = segments_[victim];
   for (auto it = shadows_.begin(); it != shadows_.end();) {
@@ -2303,7 +2379,9 @@ void LogStore::FinishReclaimLocked(uint32_t victim, uint64_t old_incarnation) {
   RemoveFromFifoLocked(victim);
 }
 
-bool LogStore::RelocateOne(Lock& lk, const BlockKey& key, const Entry& e) {
+bool LogStore::RelocateOne(Lock& lk, const BlockKey& key, const Entry& e,
+                           bool* no_memory) {
+  *no_memory = false;
   const uint64_t fp = Footprint(e);
   uint32_t dseg = 0;
   uint64_t doff = 0;
@@ -2333,28 +2411,31 @@ bool LogStore::RelocateOne(Lock& lk, const BlockKey& key, const Entry& e) {
   bool read_ok = false;
   bool io_error = false;
   lse::RecordHeader h;
-  std::unique_ptr<AlignedBuf> data;
+  AlignedPtr data(nullptr, &std::free);
   {
-    AlignedBuf hb(kBlockBytes);
+    AlignedPtr hb = AllocAligned(kBlockBytes);
     lse::RecordHeader src_h;
-    if (hb.p == nullptr || !PreadAll(io_.get(), src_fd, hb.p, kBlockBytes, src_off)) {
+    if (hb == nullptr) {
+      *no_memory = true;
+    } else if (!PreadAll(io_.get(), src_fd, hb.get(), kBlockBytes, src_off)) {
       io_error = true;
-    } else if (lse::DecodeRecordHeader(reinterpret_cast<const uint8_t*>(hb.p),
+    } else if (lse::DecodeRecordHeader(reinterpret_cast<const uint8_t*>(hb.get()),
                                        sb_.store_uuid, src_inc,
                                        sb_.segment_bytes,
                                        &src_h) == lse::DecodeError::kOk &&
                src_h.key == key && src_h.generation == e.generation &&
                src_h.value_len == e.value_len) {
-      data = std::make_unique<AlignedBuf>(AlignUp(e.value_len) + kBlockBytes);
-      if (data->p == nullptr) {
-        io_error = true;
+      data = AllocAligned(AlignUp(e.value_len) + kBlockBytes);
+      if (data == nullptr) {
+        *no_memory = true;
       } else if (src_h.flags & lse::kRecordFlagInline) {
-        std::memcpy(data->p, hb.p + src_h.header_len, e.value_len);
-      } else if (!PreadAll(io_.get(), src_fd, data->p, AlignUp(e.value_len),
+        std::memcpy(data.get(), hb.get() + src_h.header_len, e.value_len);
+      } else if (!PreadAll(io_.get(), src_fd, data.get(), AlignUp(e.value_len),
                            src_off + kBlockBytes)) {
         io_error = true;
       }
-      read_ok = !io_error && Crc32c(data->p, e.value_len) == e.payload_crc;
+      read_ok = data != nullptr && !io_error &&
+                Crc32c(data.get(), e.value_len) == e.payload_crc;
     }
   }
   bool written = false;
@@ -2369,9 +2450,12 @@ bool LogStore::RelocateOne(Lock& lk, const BlockKey& key, const Entry& e) {
     h.generation = e.generation;
     h.write_lsn = lsn;
     h.payload_crc = e.payload_crc;
-    written = WriteRecord(dseg, doff, h, data->p, e.value_len, data->p,
-                          AlignUp(e.value_len) + kBlockBytes);
-    io_error = !written;
+    const WriteResult w = WriteRecord(dseg, doff, h, data.get(), e.value_len,
+                                      data.get(),
+                                      AlignUp(e.value_len) + kBlockBytes);
+    written = w == WriteResult::kWritten;
+    io_error = w == WriteResult::kFailed;
+    *no_memory = w == WriteResult::kNoMemory;
   }
   const int err = errno;
   Hook("relocate.after_copy");
@@ -2385,6 +2469,12 @@ bool LogStore::RelocateOne(Lock& lk, const BlockKey& key, const Entry& e) {
   relocs_.erase(key);
   if (io_error) {
     FailStore("cannot relocate a record", err ? err : EIO);
+    return false;
+  }
+  if (*no_memory) {
+    // Nothing was written: the reserved space stays a hole, as when the key
+    // is gone meanwhile, and the record stays in its source.
+    ++stats_.alloc_failures;
     return false;
   }
   if (!read_ok) {
@@ -2468,7 +2558,7 @@ bool LogStore::ReclaimVictim(Lock& lk, uint32_t victim) {
                            [&] { return s.pins == 0 || failed_.load(); }) &&
         !failed_.load())
       return true;
-    ++stats_.victims_skipped_pins;
+    CountSkip(s.incarnation, &s.pins_skip_counted, &stats_.victims_skipped_pins);
     s.reclaiming = false;
     return false;
   };
@@ -2498,8 +2588,19 @@ bool LogStore::ReclaimVictim(Lock& lk, uint32_t victim) {
     }
     if (!is_protected) e.referenced = false;
     const Entry copy = e;
-    if (!RelocateOne(lk, kv.first, copy)) {
+    bool no_memory = false;
+    if (!RelocateOne(lk, kv.first, copy, &no_memory)) {
       if (failed_.load()) return false;
+      if (no_memory) {
+        // Given up as for pins: the victim keeps what it still holds and is
+        // tried again at a later pass; what was copied stays in `copies`.
+        // The record keeps its second chance.
+        auto again = index_.find(kv.first);
+        if (!is_protected && again != index_.end() && again->second.loc == copy.loc)
+          again->second.referenced = true;
+        s.reclaiming = false;
+        return false;
+      }
       // No room to relocate: the last resort of §7.3.
       auto again = index_.find(kv.first);
       if (again != index_.end() && again->second.loc == copy.loc)
@@ -2534,18 +2635,19 @@ bool LogStore::CleanOnce(Lock& lk) {
   // A fallback not pinned comes first: a long lease on the oldest segment
   // must not stall the cleaner while unpinned ones could be reclaimed.
   uint32_t pick = UINT32_MAX, unpinned = UINT32_MAX, pinned = UINT32_MAX;
+  std::vector<uint32_t> passed;
   for (uint32_t i : fifo_) {
     const Segment& s = segments_[i];
     if (s.state != SegState::kSealed || s.reclaiming) continue;
     uint32_t& fallback = s.pins != 0 ? pinned : unpinned;
     if (s.protected_bytes * 2 > sb_.segment_bytes) {
       if (fallback == UINT32_MAX) fallback = i;
-      ++retain_evict_skipped_;
+      passed.push_back(i);
       continue;
     }
     if (s.pins != 0) {  // passed over for now, retried at the next pass
       if (pinned == UINT32_MAX) pinned = i;
-      ++stats_.victims_skipped_pins;
+      passed.push_back(i);
       continue;
     }
     pick = i;
@@ -2553,6 +2655,17 @@ bool LogStore::CleanOnce(Lock& lk) {
   }
   if (pick == UINT32_MAX) pick = unpinned != UINT32_MAX ? unpinned : pinned;
   if (pick == UINT32_MAX) return false;
+  // What was passed over for another victim counts once per incarnation: a
+  // segment that stays pinned or protected is passed again at every pass,
+  // several a second while the cleaner is short of space.
+  for (uint32_t i : passed) {
+    if (i == pick) continue;
+    Segment& s = segments_[i];
+    if (s.protected_bytes * 2 > sb_.segment_bytes)
+      CountSkip(s.incarnation, &s.protected_skip_counted, &retain_evict_skipped_);
+    else
+      CountSkip(s.incarnation, &s.pins_skip_counted, &stats_.victims_skipped_pins);
+  }
   return ReclaimVictim(lk, pick);
 }
 
@@ -3000,6 +3113,9 @@ void LogStore::EngineMetrics(std::vector<EngineMetric>* out) const {
       "Victims skipped because their pins did not clear in time",
       st.victims_skipped_pins);
   add("dfkv_lse_cache_full_total", "counter", "PUTs answered kCacheFull", st.cache_full);
+  add("dfkv_lse_alloc_failures_total", "counter",
+      "Writes, relocations and seals that found no memory for a buffer",
+      st.alloc_failures);
   add("dfkv_lse_read_crc_failures_total", "counter",
       "Reads and relocation reads that failed the payload checksum",
       st.read_crc_failures);

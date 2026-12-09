@@ -335,6 +335,57 @@ TEST(LogStoreCleaner, APinnedVictimKeepsItsValues) {
   fs::remove_all(dir);
 }
 
+// The cleaner passes a mostly protected segment and a pinned one at every
+// pass; each counts once (dfkv_evict_skipped_protected_total,
+// dfkv_lse_victims_skipped_pins_total), not once per pass.
+TEST(LogStoreCleaner, ASegmentPassedOverAtEveryPassCountsOnce) {
+  const fs::path dir = TestDir("skiponce");
+  auto o = Opts(dir);
+  o.pin_wait_ms = 100;
+  bool ok = false;
+  LogStore s(o, &ok);
+  ASSERT_TRUE(ok) << s.StartupError();
+  constexpr size_t kLen = 600000;  // six to a segment
+  const uint32_t now = static_cast<uint32_t>(::time(nullptr));
+  // The first segment: four of six protected, more than half its size.
+  for (uint64_t id = 0; id < 6; ++id) {
+    const std::string v = Val(id, kLen);
+    ASSERT_EQ(s.Cache(Key(id), v.data(), v.size()), Status::kOk);
+    if (id < 4) ASSERT_EQ(s.Retain(Key(id), 600, 0, now), kProtectedNew) << id;
+  }
+  // The second: leased.
+  for (uint64_t id = 6; id < 12; ++id) {
+    const std::string v = Val(id, kLen);
+    ASSERT_EQ(s.Cache(Key(id), v.data(), v.size()), Status::kOk);
+  }
+  ReadLease lease;
+  ASSERT_EQ(s.RangeDirectPrep(Key(6), 0, 0, 1 << 20, &lease), Status::kOk);
+  // Each PUT waits for the cleaner to restore its reserve, so that every
+  // reclaim is a cleaner pass that went by both segments.
+  auto wait_for_cleaner = [&s] {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (s.GetStats().segments_free <= 2u &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return s.GetStats().segments_free > 2u;
+  };
+  for (uint64_t id = 100; id < 140; ++id) {
+    const std::string v = Val(id, kLen);
+    const Status st = s.Cache(Key(id), v.data(), v.size());
+    ASSERT_TRUE(st == Status::kOk || st == Status::kCacheFull) << id;
+    ASSERT_TRUE(wait_for_cleaner()) << "after PUT " << id;
+  }
+  const LogStore::Stats st = s.GetStats();
+  ASSERT_GE(st.segments_reclaimed - st.inline_reclaims, 3u)
+      << "fewer cleaner passes than the test needs";
+  EXPECT_EQ(s.GetRetentionStats().evict_skipped, 1u);
+  EXPECT_EQ(st.victims_skipped_pins, 1u);
+  EXPECT_TRUE(Has(s, 0, kLen));
+  EXPECT_TRUE(Has(s, 6, kLen));
+  fs::remove_all(dir);
+}
+
 // S3 of the #512 review: a store reopened full, every sealed segment
 // holding a protected value, has nothing to reclaim inline; the first PUTs
 // that need space wait for the cleaner just armed instead of getting
