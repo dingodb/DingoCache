@@ -634,7 +634,7 @@ void RamTier::EraseEvictedLocked(
     NoteEvicted(it->second);
     ReleaseBudget(it->second.cap);
     payload_bytes_.fetch_sub(it->second.len, std::memory_order_relaxed);
-    s.index.erase(it);
+    EraseLocked(s, it);
   }
 }
 
@@ -694,7 +694,7 @@ void RamTier::ReclaimLargeFor(uint64_t bytes) {
         NoteEvicted(entry);
         ReleaseLargeBudget(entry.cap);
         payload_bytes_.fetch_sub(entry.len, std::memory_order_relaxed);
-        s.index.erase(it);
+        EraseLocked(s, it);
         large_evictions_.fetch_add(1, std::memory_order_relaxed);
       } else {
         s.large_keys.push_back(item);
@@ -866,7 +866,7 @@ RamTier::Admission RamTier::Admit(
       // duplicate of a stored value. The stale copy goes, and the PUT goes
       // to the disk like any new key there.
       if (existing->second.durable && opt_.is_persisted && !persisted) {
-        existing->second.remove_pending = true;
+        HideLocked(s, existing->second);
         existing->second.stale = true;
         DropLocked(s, key);
         return Admission::kBypass;
@@ -1023,9 +1023,9 @@ RamTier::Admission RamTier::Admit(
       payload_bytes_.fetch_add(len, std::memory_order_relaxed);
       // Every index insert is new (the writing set and the existing entry stop
       // a duplicate earlier); the payload gauge relies on it.
-      const bool inserted = s.index.emplace(key, std::move(e)).second;
-      assert(inserted);
-      (void)inserted;
+      const auto placed = s.index.emplace(key, std::move(e));
+      assert(placed.second);
+      NoteInsertedLocked(s, placed.first->second);
       QItem queued;
       queued.key = key;
       queued.lane = lane;
@@ -1173,9 +1173,9 @@ bool RamTier::CommitReservation(
       payload_bytes_.fetch_add(entry.len, std::memory_order_relaxed);
       // Every index insert is new (the writing set and the existing entry stop
       // a duplicate earlier); the payload gauge relies on it.
-      const bool inserted = s.index.emplace(state.key, std::move(entry)).second;
-      assert(inserted);
-      (void)inserted;
+      const auto placed = s.index.emplace(state.key, std::move(entry));
+      assert(placed.second);
+      NoteInsertedLocked(s, placed.first->second);
       state.installed = true;
     } else {
       // Remove() canceled the promotion while storage was filling the slot.
@@ -1447,9 +1447,9 @@ bool RamTier::PutDurableImpl(const BlockKey& key, const void* data, size_t len,
       payload_bytes_.fetch_add(len, std::memory_order_relaxed);
       // Every index insert is new (the writing set and the existing entry stop
       // a duplicate earlier); the payload gauge relies on it.
-      const bool inserted = s.index.emplace(key, std::move(e)).second;
-      assert(inserted);
-      (void)inserted;
+      const auto placed = s.index.emplace(key, std::move(e));
+      assert(placed.second);
+      NoteInsertedLocked(s, placed.first->second);
       if (large) NoteLargeLocked(s, key);
       if (!large) s.alloc->Unpin(key, slot_handle);
     } else if (!large) {
@@ -1569,7 +1569,7 @@ bool RamTier::Remove(const BlockKey& key) {
       if (it == s.index.end() || it->second.remove_pending) return false;
       had = true;
       Entry& e = it->second;
-      e.remove_pending = true;  // visibility fence precedes every wait
+      HideLocked(s, e);  // visibility fence precedes every wait
       completion = e.completion;
       for (auto& lane_queue : s.flushq) {
         for (auto q = lane_queue.begin(); q != lane_queue.end();) {
@@ -1601,7 +1601,7 @@ bool RamTier::Remove(const BlockKey& key) {
     if (it != s.index.end() && it->second.completion == completion) {
       Entry& e = it->second;
       if (!e.remove_pending) {
-        e.remove_pending = true;
+        HideLocked(s, e);
         for (auto& lane_queue : s.flushq) {
           for (auto q = lane_queue.begin(); q != lane_queue.end();) {
             if (q->key == key) {
@@ -1635,7 +1635,7 @@ bool RamTier::DropDurableCopy(const BlockKey& key) {
   if (it == s.index.end() || it->second.remove_pending ||
       !it->second.durable)
     return false;
-  it->second.remove_pending = true;  // hidden now; gone with its last send
+  HideLocked(s, it->second);  // hidden now; gone with its last send
   DropLocked(s, key);
   return true;
 }
@@ -1662,7 +1662,7 @@ bool RamTier::RetireStaleDurableBeforeDiskPut(const BlockKey& key) {
       it->second.completion.get() != seen) {
     return false;
   }
-  it->second.remove_pending = true;
+  HideLocked(s, it->second);
   it->second.stale = true;
   DropLocked(s, key);
   return true;
@@ -1697,7 +1697,7 @@ bool RamTier::ReconcileDurableWithDisk(const BlockKey& key) {
       it->second.completion.get() != seen) {
     return false;
   }
-  it->second.remove_pending = true;
+  HideLocked(s, it->second);
   it->second.stale = true;
   DropLocked(s, key);
   return true;
@@ -1708,7 +1708,7 @@ void RamTier::DropLocked(Shard& s, const BlockKey& key) {
   if (it == s.index.end()) return;
   Entry& e = it->second;
   if (e.send_pins != 0 || e.flushing) {
-    e.remove_pending = true;
+    HideLocked(s, e);
     return;
   }
   const uint64_t cap = e.cap;
@@ -1716,11 +1716,49 @@ void RamTier::DropLocked(Shard& s, const BlockKey& key) {
   if (!e.durable) SubDirty(e.lane, cap);
   if (!large) s.alloc->Remove(e.key);
   payload_bytes_.fetch_sub(e.len, std::memory_order_relaxed);
-  s.index.erase(it);
+  EraseLocked(s, it);
   if (large)
     ReleaseLargeBudget(cap);
   else
     ReleaseBudget(cap);
+}
+
+void RamTier::NoteInsertedLocked(Shard& s, Entry& e) {
+  ++s.visible;
+  if (e.durable) return;
+  // Appended in the lock hold that set dirty_since: the list stays in
+  // dirty_since order, and its head is the oldest dirty value.
+  e.dirty_prev = s.dirty_tail;
+  e.dirty_next = nullptr;
+  (s.dirty_tail != nullptr ? s.dirty_tail->dirty_next : s.dirty_head) = &e;
+  s.dirty_tail = &e;
+}
+
+void RamTier::HideLocked(Shard& s, Entry& e) {
+  if (e.remove_pending) return;
+  e.remove_pending = true;
+  --s.visible;
+  if (!e.durable) UnlinkDirtyLocked(s, e);
+}
+
+void RamTier::MarkDurableLocked(Shard& s, Entry& e) {
+  if (!e.remove_pending && !e.durable) UnlinkDirtyLocked(s, e);
+  e.durable = true;
+}
+
+void RamTier::EraseLocked(
+    Shard& s, std::unordered_map<BlockKey, Entry, KeyHash>::iterator it) {
+  HideLocked(s, it->second);
+  s.index.erase(it);
+}
+
+void RamTier::UnlinkDirtyLocked(Shard& s, Entry& e) {
+  (e.dirty_prev != nullptr ? e.dirty_prev->dirty_next : s.dirty_head) =
+      e.dirty_next;
+  (e.dirty_next != nullptr ? e.dirty_next->dirty_prev : s.dirty_tail) =
+      e.dirty_prev;
+  e.dirty_prev = nullptr;
+  e.dirty_next = nullptr;
 }
 
 void RamTier::FlushLoop(Shard& s) {
@@ -1849,7 +1887,7 @@ void RamTier::FlushLoop(Shard& s) {
           CompletePut(entry.completion, false);
           if (entry.send_pins == 0) DropLocked(s, batch[i].key);
         } else if (result[i] == Status::kOk) {
-          entry.durable = true;
+          MarkDurableLocked(s, entry);
           entry.disk_generation = flushed_gen[i];
           if (entry.client_acked) {
             const double seconds =
@@ -2070,8 +2108,7 @@ size_t RamTier::Count() const {
   size_t n = 0;
   for (const auto& sh : shards_) {
     std::lock_guard<std::mutex> lk(sh->mu);
-    for (const auto& entry : sh->index)
-      if (!entry.second.remove_pending) ++n;
+    n += sh->visible;
   }
   return n;
 }
@@ -2128,11 +2165,8 @@ uint64_t RamTier::OldestDirtyAgeSeconds() const {
   std::chrono::steady_clock::duration oldest{};
   for (const auto& sh : shards_) {
     std::lock_guard<std::mutex> lk(sh->mu);
-    for (const auto& [_, entry] : sh->index) {
-      if (!entry.durable && !entry.remove_pending) {
-        oldest = std::max(oldest, now - entry.dirty_since);
-      }
-    }
+    if (sh->dirty_head != nullptr)
+      oldest = std::max(oldest, now - sh->dirty_head->dirty_since);
   }
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::seconds>(oldest).count());

@@ -529,7 +529,7 @@ class RamTier {
   uint64_t PayloadBytes() const {
     return payload_bytes_.load(std::memory_order_relaxed);
   }
-  size_t Count() const;
+  size_t Count() const;  // resident values (not remove_pending)
   size_t FlushBacklog() const;  // queued or flushing, not-yet-durable items
   uint64_t DirtyBytes() const {
     return dirty_bytes_.load(std::memory_order_relaxed);
@@ -625,6 +625,7 @@ class RamTier {
     uint64_t cap = 0;      // charged/aligned allocation size
     uint64_t disk_generation = 0;  // backing disk generation when durable
     SlabAllocator::SlotHandle slot_handle;
+    uint32_t lane = 0;  // Options::flush_lane
     AlignedBuffer large;   // non-null iff this entry is outside the arena
     std::shared_ptr<PutCompletion> completion;
     uint32_t send_pins = 0;
@@ -632,8 +633,11 @@ class RamTier {
     bool flushing = false;
     bool flush_pin = false;
     bool client_acked = false;
-    uint32_t lane = 0;  // Options::flush_lane
     std::chrono::steady_clock::time_point dirty_since;
+    // The shard's dirty list (Shard::dirty_head), while the value is still
+    // to be written and not remove_pending.
+    Entry* dirty_prev = nullptr;
+    Entry* dirty_next = nullptr;
     uint64_t large_seq = 0;  // see Shard::large_keys
     // When the value was taken in, and whether RAM has served it since.
     std::chrono::steady_clock::time_point admitted_at =
@@ -682,6 +686,15 @@ class RamTier {
     std::unique_ptr<SlabAllocator> alloc;
     mutable std::mutex mu;
     std::unordered_map<BlockKey, Entry, KeyHash> index;
+    // What Count() and OldestDirtyAgeSeconds() report, kept as the index
+    // changes so that a metrics scrape does not walk it: the entries that
+    // are not remove_pending, and those of them still to be written, oldest
+    // dirty_since first (it is set when the entry is linked, under this
+    // lock). Changed only by NoteInsertedLocked, HideLocked,
+    // MarkDurableLocked and EraseLocked.
+    size_t visible = 0;
+    Entry* dirty_head = nullptr;
+    Entry* dirty_tail = nullptr;
     std::unordered_map<BlockKey, std::shared_ptr<PutCompletion>, KeyHash> writing;
     // One queue per disk (Options::flush_lane), the batches in flight for
     // each, how many a disk may have (lane_limit), and where the next pick
@@ -799,6 +812,17 @@ class RamTier {
   // extents; converges in well under a second at the 10 ms tick).
   static constexpr size_t kGrowExtentsPerTick = 8;
   void DropLocked(Shard& s, const BlockKey& key);  // s.mu held
+  // The only changes of an entry's visibility and dirtiness, with s.mu held;
+  // they keep Shard::visible and the dirty list. NoteInsertedLocked: right
+  // after the entry is placed in the index. HideLocked: sets remove_pending
+  // (no-op if already set). MarkDurableLocked: a visible dirty entry is
+  // written. EraseLocked: hides the entry and erases it from the index.
+  void NoteInsertedLocked(Shard& s, Entry& e);
+  void HideLocked(Shard& s, Entry& e);
+  void MarkDurableLocked(Shard& s, Entry& e);
+  void EraseLocked(Shard& s,
+                   std::unordered_map<BlockKey, Entry, KeyHash>::iterator it);
+  static void UnlinkDirtyLocked(Shard& s, Entry& e);
 
   Options opt_;
   FlushFn flush_;
