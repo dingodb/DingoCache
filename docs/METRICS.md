@@ -168,8 +168,9 @@ dfkvctl stat <ip:port>                        # 单节点原始 /metrics 文本�
 | `dfkv_lse_inline_reclaim_microseconds_total` / `dfkv_lse_sealer_queue_waits_total` / `dfkv_lse_sealer_queue_wait_microseconds_total` / `dfkv_lse_cleaner_waits_total` / `dfkv_lse_cleaner_wait_microseconds_total` | counter | 仅 `log` 引擎盘：写入路径上的等待。PUT 自行回收段的耗时；写入者（PUT 或搬迁）因待封队列已满而等待封段器的次数 / 耗时；PUT 找不到空间、等待刚启动的清理器的次数 / 耗时（启动后 1 秒内）。用两者之比看平均等待 |
 | `dfkv_lse_segment_open_waits_total` / `dfkv_lse_segment_open_wait_microseconds_total` / `dfkv_lse_preopened_taken_total` | counter | 仅 `log` 引擎盘：PUT 等待另一个 PUT 写新段头（段头在锁外写，设计 §6.7）的次数 / 耗时；直接用上预开段（不必写段头）的开段次数 |
 | `dfkv_lse_preopen_waits_total` / `dfkv_lse_preopen_wait_microseconds_total` | counter | 仅 `log` 引擎盘：写满当前段的 PUT 等预开段写完段头（一次写）的次数 / 耗时；不等就只能内联回收（只淘汰不搬迁）别的段 |
-| `dfkv_lse_records_relocated_total` / `dfkv_lse_relocated_bytes_total` / `dfkv_lse_relocated_reread_total` / `dfkv_lse_records_evicted_total` / `dfkv_lse_evicted_unread_total` / `dfkv_lse_inline_evicted_records_total` / `dfkv_lse_protected_evictions_total` / `dfkv_lse_relocate_budget_exhausted_total` / `dfkv_lse_victims_skipped_pins_total` | counter | 仅 `log` 引擎盘：清理器搬迁记录 / 字节 / 搬迁后实际被再次读取的记录数，淘汰记录 / 本轮启动后写入且一次都未被读即被淘汰的污染记录数（不含重启恢复存量）/ 前台内联紧急回收直接丢弃的记录数，作为最后手段淘汰的受保护记录，因搬迁预算用尽而淘汰的被读过的记录，因 pin 未在时限内释放而跳过的段 |
+| `dfkv_lse_records_relocated_total` / `dfkv_lse_relocated_bytes_total` / `dfkv_lse_relocated_reread_total` / `dfkv_lse_records_evicted_total` / `dfkv_lse_evicted_unread_total` / `dfkv_lse_inline_evicted_records_total` / `dfkv_lse_protected_evictions_total` / `dfkv_lse_relocate_budget_exhausted_total` / `dfkv_lse_victims_skipped_pins_total` | counter | 仅 `log` 引擎盘：清理器搬迁记录 / 字节 / 搬迁后实际被再次读取的记录数，淘汰记录 / 本轮启动后写入且一次都未被读即被淘汰的污染记录数（不含重启恢复存量）/ 前台内联紧急回收直接丢弃的记录数，作为最后手段淘汰的受保护记录，因搬迁预算用尽而淘汰的被读过的记录，因 pin 未在时限内释放而跳过的段（v2.52.0 起每段每次复用只计一次，不再每轮扫描累加） |
 | `dfkv_lse_cache_full_total` / `dfkv_lse_read_crc_failures_total` | counter | 仅 `log` 引擎盘：回答 `kCacheFull` 的 PUT / 载荷校验失败的读与搬迁读 |
+| `dfkv_lse_alloc_failures_total` | counter | 仅 `log` 引擎盘（v2.52.0 起）：因缓冲区分配失败而失败的操作数（每个 PUT 或批写条目、每次搬迁、每次封段各计一次）。只让该次操作失败（PUT/批写回 kCacheFull，客户端不会因此避开该节点，RAM 层照常重试；搬迁稍后重试、封段不写 summary 下次打开时扫描），不再把整盘标为故障 |
 | `dfkv_lse_journal_compactions_total` / `dfkv_lse_journal_integrity_resets_total` / `dfkv_lse_journal_bytes` | counter / counter / gauge | 仅 `log` 引擎盘：元数据日志压缩次数 / 因日志损坏清空存储的次数 / 日志大小 |
 | `dfkv_lse_recovery_segments_walked` / `dfkv_lse_recovery_records_rejected` | gauge | 仅 `log` 引擎盘：上次打开时逐块扫描的段 / 因头或载荷校验失败丢弃的记录 |
 | `dfkv_lse_eviction_ghost_capacity` / `dfkv_lse_eviction_ghost_retained` / `dfkv_lse_eviction_ghost_capacity_limited` | gauge | 仅 `log` 引擎盘，且仅在 Ghost 开启时导出（本行至窗口各行的 `dfkv_lse_eviction_ghost_*` 均如此；关闭时整组不出现）：每盘淘汰历史 Ghost 容量（`DFKV_EVICTION_GHOST_CAPACITY_PER_DISK` / `--eviction-ghost-capacity-per-disk`，默认 0 关闭）/ 当前保留的唯一被淘汰 Key 数 / 是否因达容量上限挤出过旧记录（粘性 0/1） |
@@ -372,7 +373,8 @@ TTL-debounced etcd probe 判定（`DFKV_MDS_PROBE_CACHE_MS`，默认 2500 ms 内
 | `dfkv_mds_group_ring_eligible_nodes{group}` / `dfkv_mds_group_degraded_nodes{group}` | 当前可参与 placement 的节点数 / 自报不可 placement（无健康 rail，或 disk store 终态故障）但 lease 仍在线的节点数；后者 >0 触发 `DfkvGroupMembersOutOfPlacement` |
 | `dfkv_mds_group_capacity_bytes{group}` / `dfkv_mds_group_used_bytes{group}` | 环总容量 / **环水位**（direct 模式下 df 已失真，此为唯一真值） |
 | `dfkv_mds_group_objects{group}` | 环内常驻块数 |
-| `dfkv_mds_group_hits_sum{group}` / `dfkv_mds_group_misses_sum{group}` | 环级命中率 = hits/(hits+misses) |
+| `dfkv_mds_group_hits_sum{group}` / `dfkv_mds_group_misses_sum{group}` | GET 命中/未命中。客户端先 Exist、只对存在的 key 发 GET，故 misses 近 0、比值恒近 100%，**不是缓存命中率** |
+| `dfkv_mds_group_exist_hits_sum{group}` / `dfkv_mds_group_exist_misses_sum{group}` | **v2.52.0 起**。Exist 查询命中/未命中；环级查询命中率 = exist_hits/(exist_hits+exist_misses)（`dfkvctl stats` 的 `EXIST%` / `exist-hit`；旧版本节点不上报，计 0） |
 | `dfkv_mds_group_evictions_sum{group}` / `dfkv_mds_group_puts_sum{group}` | 容量压力 / 写入量 |
 | `dfkv_mds_group_put_busy_sum{group}` | 准入门拒绝总数（过载信号） |
 | `dfkv_mds_group_dio_fallbacks_sum{group}` | direct 模式 buffered 回退总数（**>0 = page cache 悄悄回来了**，舰队级告警位） |
