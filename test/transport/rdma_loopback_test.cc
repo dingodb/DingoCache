@@ -3141,6 +3141,48 @@ uint64_t FusedTestFnv1a64(const std::string& value) {
   return hash;
 }
 
+// A bootstrap refused for its negotiation names the peer and the condition
+// that failed: without them, thousands of such lines on one center could not
+// be traced to a client.
+TEST(RdmaLoopback, NegotiationRefusalNamesPeerAndReason) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+  RdmaNode node("negotiation-refusal-log");
+  const struct {
+    uint64_t declared;
+    const char* reason;
+  } cases[] = {
+      // Dynamic-only without the mandatory pull-read request.
+      {rdma::kV2ControlCap | rdma::kDevFrameRequestDynamicOnly |
+           rdma::kDevFrameRequestDynamicPull,
+       "reason=missing_pull_read protocol=2 "},
+      // No declaration: EncodeDevFrame writes no capability trailer.
+      {0, "reason=no_v2_trailer protocol=0 "},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.reason);
+    const int fd = net::Dial(node.addr, 5000, 5000);
+    ASSERT_GE(fd, 0);
+    sockaddr_in local{};
+    socklen_t local_len = sizeof(local);
+    ASSERT_EQ(::getsockname(fd, reinterpret_cast<sockaddr*>(&local),
+                            &local_len), 0);
+    char frame[rdma::kDevNameBytes];
+    rdma::EncodeDevFrame("", c.declared, frame, rdma::kDevProtoV2);
+    testing::internal::CaptureStderr();
+    const bool sent = net::WriteAll(fd, frame, sizeof(frame));
+    char byte = 0;
+    const ssize_t got = ::recv(fd, &byte, 1, 0);  // refused: closed unanswered
+    ::close(fd);
+    const std::string logs = testing::internal::GetCapturedStderr();
+    ASSERT_TRUE(sent);
+    EXPECT_EQ(got, 0);
+    const std::string expected =
+        "rejecting peer without required v2 negotiation peer=127.0.0.1:" +
+        std::to_string(ntohs(local.sin_port)) + " " + c.reason;
+    EXPECT_NE(logs.find(expected), std::string::npos) << logs;
+  }
+}
+
 TEST(RdmaFusedServer, DefaultProbeRefusesExperimentalRequest) {
   if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
   ScopedEnv ram_off("DFKV_RAM_TIER", "0");
@@ -7618,6 +7660,46 @@ TEST(RdmaLoopback, ReclaimsAndReapsIdleConnThreads) {
   ::unsetenv("DFKV_RDMA_IDLE_MS");
 }
 
+// An ended Serve thread is joined by the next one to end, not only at the next
+// accept: a server that accepts nothing more does not keep ended threads (and
+// their stacks) until it does.
+TEST(RdmaLoopback, EndedServeThreadsAreJoinedWithoutANewAccept) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+  RdmaNode node("reap-on-exit");
+  constexpr size_t kConnections = 3;
+  const auto wait_live = [&](size_t want) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    size_t live = node.rsrv->live_conn_count();
+    while (live != want && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      live = node.rsrv->live_conn_count();
+    }
+    return live;
+  };
+  int fds[kConnections];
+  for (int& fd : fds) {
+    fd = net::Dial(node.addr, 5000, 5000);
+    ASSERT_GE(fd, 0);
+  }
+  // Every connection is accepted, its thread waiting for the frame, before
+  // any ends: no later accept is left to reap them.
+  ASSERT_EQ(wait_live(kConnections), kConnections);
+  for (const int fd : fds) {
+    char probe[rdma::kDevNameBytes], reply[rdma::kV2ProbeReplyBytes];
+    rdma::EncodeDevFrame(rdma::kV2ProbeDevice, kMaxMsg, probe);
+    ASSERT_TRUE(net::WriteAll(fd, probe, sizeof(probe)));
+    ASSERT_TRUE(net::ReadAll(fd, reply, sizeof(reply)));
+    char byte = 0;
+    EXPECT_EQ(::recv(fd, &byte, 1, 0), 0);
+    ::close(fd);
+    // Past that thread's last act, so the next to end finds it done.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  // The last to end cannot join itself; every earlier one has been joined.
+  EXPECT_EQ(wait_live(1), 1u) << "ended Serve threads wait for an accept";
+}
+
 // Regression: a BATCH op whose pooled connection the server reclaimed on idle
 // must transparently re-dial and succeed — NOT return kIOError for the batch.
 // Before the fix only the single-op RoundTrip retried a stale pooled conn; the
@@ -10417,6 +10499,94 @@ TEST(RdmaLoopback, ARequestDuringADiskReadIsTakenAtOnce) {
               " behind a read in flight\n", alone, behind);
   EXPECT_LT(behind - alone, 200.0)
       << "a request behind a disk read in flight waited for the ring wait";
+}
+
+// A connection creates its io_uring (an io_uring fd, an eventfd and the
+// rings' memory) at its first disk read, not at accept: requests that never
+// touch the disk leave it uncreated, and later reads reuse the one ring.
+TEST(RdmaLoopback, UringRingIsCreatedAtTheFirstDiskRead) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+  ScopedEnv uring("DFKV_SERVER_URING", "1");
+  ScopedEnv ram("DFKV_RAM_TIER", "0");
+  RdmaUringNode node("uring-lazy-ring", kMaxMsg,
+                     [](ControlledRdmaUringBackend*) {});
+  const BlockKey key{92011, 1};
+  const std::string value = PatternValue(4096, 59);
+  std::string ignored;
+  ASSERT_EQ(node.srv->ProcessRequestForKey(
+                static_cast<uint8_t>(WireOp::kCache), key, 0, 0,
+                value.data(), value.size(), &ignored), Status::kOk);
+  PinnedPullPeer peer;
+  ASSERT_TRUE(peer.Open(node));
+  ASSERT_TRUE(PinnedExists(peer, key));
+  EXPECT_TRUE(node.BackendSnapshot().empty())
+      << "a connection that has not read from disk created a ring";
+  for (size_t round = 1; round <= 2; ++round) {
+    SCOPED_TRACE(round);
+    rdma::DynamicPullReady ready;
+    std::future<bool> prepared = std::async(std::launch::async, [&] {
+      return peer.Prepare(key, 0, value.size(), &ready);
+    });
+    ControlledRdmaUringBackend* backend =
+        node.WaitForBackendWithSubmitted(round);
+    ASSERT_NE(backend, nullptr) << "the disk read was not submitted";
+    ASSERT_TRUE(backend->CompleteRead(backend->History()[round - 1].token));
+    ASSERT_TRUE(prepared.get());
+    std::string bytes;
+    ASSERT_TRUE(peer.Read(ready, &bytes));
+    EXPECT_EQ(bytes, value);
+    ASSERT_TRUE(peer.Release(key, ready));
+    EXPECT_EQ(node.BackendSnapshot().size(), 1u)
+        << "one ring per connection, created once";
+  }
+  EXPECT_EQ(CounterVal(node.rsrv->MetricsText(),
+                       "dfkv_uring_init_fallbacks_total"), 0);
+}
+
+// A ring that cannot be created at the first disk read is not an error for
+// the GET: it is served synchronously, as the sync loop would, and the
+// connection does not retry the ring for its later reads.
+TEST(RdmaLoopback, UringRingInitFailureAtFirstDiskReadServesSynchronously) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+  ScopedEnv uring("DFKV_SERVER_URING", "1");
+  ScopedEnv ram("DFKV_RAM_TIER", "0");
+  RdmaUringNode node("uring-lazy-ring-fail", kMaxMsg,
+                     [](ControlledRdmaUringBackend* backend) {
+                       backend->queue_init_result = -ENOMEM;
+                     });
+  const BlockKey key{92012, 1};
+  const std::string value = PatternValue(4096, 61);
+  std::string ignored;
+  ASSERT_EQ(node.srv->ProcessRequestForKey(
+                static_cast<uint8_t>(WireOp::kCache), key, 0, 0,
+                value.data(), value.size(), &ignored), Status::kOk);
+  PinnedPullPeer peer;
+  ASSERT_TRUE(peer.Open(node));
+  ASSERT_TRUE(PinnedExists(peer, key));
+  EXPECT_EQ(CounterVal(node.rsrv->MetricsText(),
+                       "dfkv_uring_init_fallbacks_total"), 0);
+  const auto range_calls = [&] {
+    std::lock_guard<std::mutex> lock(node.observation_mu);
+    return node.range_calls[key.Filename()];
+  };
+  const size_t range_calls_before = range_calls();
+  for (int round = 0; round < 2; ++round) {
+    SCOPED_TRACE(round);
+    rdma::DynamicPullReady ready;
+    ASSERT_TRUE(peer.Prepare(key, 0, value.size(), &ready));
+    std::string bytes;
+    ASSERT_TRUE(peer.Read(ready, &bytes));
+    EXPECT_EQ(bytes, value);
+    ASSERT_TRUE(peer.Release(key, ready));
+  }
+  EXPECT_EQ(range_calls() - range_calls_before, 2u)
+      << "both reads are served by the synchronous range handler";
+  EXPECT_EQ(node.BackendSnapshot().size(), 1u)
+      << "a failed ring is not retried by the same connection";
+  EXPECT_EQ(CounterVal(node.rsrv->MetricsText(),
+                       "dfkv_uring_init_fallbacks_total"), 1);
+  EXPECT_EQ(node.AggregateSubmissions().size(), 0u);
+  EXPECT_EQ(node.rsrv->CompletionErrors(), 0u);
 }
 
 TEST(RdmaLoopback, PressurePreservesSubmittedUringRead) {
