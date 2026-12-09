@@ -15,6 +15,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <cerrno>
+#include <cstdio>
 #include <deque>
 #include <chrono>
 #include <cstdlib>
@@ -901,10 +902,12 @@ void RdmaServer::UnwatchSession(uint64_t id, int fd) {
   ::epoll_ctl(session_epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
 }
 
-// Join and drop any Serve threads that have already finished. Called from
-// AcceptLoop under conn_mu_; only threads whose `done` is set are touched, and a
-// thread sets `done` only after its final conn_mu_ release, so join() never
-// blocks here. This keeps conns_ bounded by the live (not lifetime) conn count.
+// Join and drop any Serve threads that have already finished. Called under
+// conn_mu_ from AcceptLoop and by each Serve thread as it ends; only threads
+// whose `done` is set are touched, and a thread sets `done` only after its
+// final conn_mu_ release, so join() never blocks here (nor joins its caller).
+// This keeps conns_ bounded by the live (not lifetime) conn count, and an
+// ended thread's stack is not kept until the next accept.
 void RdmaServer::ReapDoneLocked() {
   for (auto it = conns_.begin(); it != conns_.end();) {
     if (it->done->load(std::memory_order_acquire)) {
@@ -960,6 +963,10 @@ void RdmaServer::AcceptLoop() {
     if (!net::StartThread(&serving, [this, fd, done, bootstrap_deadline] {
           NameThisThread("rdma-serve");
           Serve(fd, bootstrap_deadline, &pending_handshakes_);
+          {
+            std::lock_guard<std::mutex> lock(conn_mu_);
+            ReapDoneLocked();
+          }
           done->store(true, std::memory_order_release);  // last act
         })) {
       pending_handshakes_.fetch_sub(1, std::memory_order_relaxed);
@@ -1359,6 +1366,10 @@ void RdmaServer::Serve(
     return;
   }
 
+  // Resolved once per real connection, while the bootstrap socket is still
+  // open, so a refusal below or a later failed completion names its peer.
+  const std::string peer_addr = net::PeerAddress(boot_fd);
+
   // Parse capability and payload geometry from the same raw u64, but never
   // allow the request bit to leak into max-block checks or slot arithmetic.
   const bool writer_retirement_requested =
@@ -1383,11 +1394,31 @@ void RdmaServer::Serve(
       rdma::V2FusedPullReleaseReadiness(
           fused_pull_release_offered_ && dynamic_only_requested, devbuf) != 0;
   const uint64_t declared = rdma::ParseDevFrameMaxBlock(devbuf);
-  if (rdma::ParseDevFrameProtocol(devbuf) != rdma::kDevProtoV2 ||
-      declared == 0 || !dynamic_pull_requested || !pull_read_requested ||
-      (dynamic_only_requested ? writer_retirement_requested
-                              : !writer_retirement_requested)) {
-    DFKV_LOG_ERROR("rdma: rejecting peer without required v2 negotiation");
+  const uint8_t protocol = rdma::ParseDevFrameProtocol(devbuf);
+  const char* negotiation_failure =
+      protocol != rdma::kDevProtoV2 ? "no_v2_trailer"
+      : declared == 0               ? "zero_max_block"
+      : !dynamic_pull_requested     ? "missing_dynamic_pull"
+      : !pull_read_requested        ? "missing_pull_read"
+      : dynamic_only_requested && writer_retirement_requested
+          ? "dynamic_only_with_writer_retirement"
+      : !dynamic_only_requested && !writer_retirement_requested
+          ? "missing_dynamic_only_or_writer_retirement"
+          : nullptr;
+  if (negotiation_failure != nullptr) {
+    // The raw declaration carries every request bit (dev_frame.h); a
+    // missing trailer (protocol=0) is most often a device name too long
+    // for the frame, so its length is named too.
+    char caps[19];
+    std::snprintf(caps, sizeof(caps), "0x%016llx",
+                  static_cast<unsigned long long>(
+                      rdma::ParseDevFrameCaps(devbuf)));
+    DFKV_LOG_ERROR("rdma: rejecting peer without required v2 negotiation"
+                   " peer=" + peer_addr + " reason=" + negotiation_failure +
+                   " protocol=" + std::to_string(protocol) +
+                   " declared=" + std::to_string(declared) + " caps=" + caps +
+                   " dev_len=" +
+                   std::to_string(::strnlen(devbuf, rdma::kDevNameBytes)));
     close_boot();
     return;
   }
@@ -1397,7 +1428,7 @@ void RdmaServer::Serve(
     DFKV_LOG_ERROR("rdma: client declared max block " + std::to_string(declared) +
                    "B, above this server's cap " + std::to_string(max_msg_) +
                    "B; refusing the connection. Raise --max-msg or lower "
-                   "DFKV_RDMA_MAX_BLOCK_BYTES.");
+                   "DFKV_RDMA_MAX_BLOCK_BYTES. peer=" + peer_addr);
     close_boot();
     return;
   }
@@ -1411,7 +1442,7 @@ void RdmaServer::Serve(
       std::find(anchor_devs_.begin(), anchor_devs_.end(), dev);
   if (rail_it == anchor_devs_.end()) {
     DFKV_LOG_ERROR("rdma: client requested device outside the fixed topology: " +
-                   dev);
+                   dev + " peer=" + peer_addr);
     close_boot();
     return;
   }
@@ -1435,15 +1466,13 @@ void RdmaServer::Serve(
       DFKV_LOG_WARN("rdma: refusing new bootstrap on retry-peer suspect "
                     "rail dev=" + dev + " threshold_peers=" +
                     std::to_string(rail_suspect_peers_) +
-                    " window_ms=30000 refusals=" + std::to_string(n + 1));
+                    " window_ms=30000 refusals=" + std::to_string(n + 1) +
+                    " peer=" + peer_addr);
     close_boot();
     return;
   }
   RailStats& rail_stats = *rail_stats_[rail_index];
   const int rail_numa = anchors_[rail_index]->numa_node();
-  // Resolved once per real connection, while the bootstrap socket is still
-  // open, so a later failed completion can be attributed to its peer.
-  const std::string peer_addr = net::PeerAddress(boot_fd);
   const uint64_t accepted_us = SteadyUs();
 
   // The client sends QpInfo first. Read and validate its mandatory v2 depth
@@ -1459,7 +1488,10 @@ void RdmaServer::Serve(
   const rdma::QpInfo peer_info = rdma::ParseQpInfo(peer);
   if (peer_info.protocol_version != rdma::kDevProtoV2 ||
       peer_info.depth == 0) {
-    DFKV_LOG_ERROR("rdma: rejecting incompatible v2 QP negotiation");
+    DFKV_LOG_ERROR("rdma: rejecting incompatible v2 QP negotiation peer=" +
+                   peer_addr + " protocol=" +
+                   std::to_string(peer_info.protocol_version) + " depth=" +
+                   std::to_string(peer_info.depth));
     close_boot();
     return;
   }
@@ -1505,7 +1537,8 @@ void RdmaServer::Serve(
         " connection_free=" +
         std::to_string(stats.connection_free_bytes) +
         " committed=" + std::to_string(stats.committed_bytes) +
-        " max=" + std::to_string(stats.max_bytes) + ")");
+        " max=" + std::to_string(stats.max_bytes) + " peer=" + peer_addr +
+        ")");
     close_boot();
     return;
   }
@@ -3074,23 +3107,39 @@ void RdmaServer::Serve(
     std::vector<UringReader::ReadDesc> submit_descs;
     std::vector<UringReader::Token> submit_tokens;
     std::vector<Queued*> submit_owners;
-    UringReader::Backend* uring_backend =
-        uring_backend_factory_for_test_
-            ? uring_backend_factory_for_test_()
-            : nullptr;
-    UringReader ring(static_cast<unsigned>(uring_depth), uring_backend);
-    if (!ring.ok()) {
-      // This is the only synchronous fallback. No async SQE or payload has been
-      // exposed, so the original loop remains safe for this connection.
-      uring_init_fallbacks_.fetch_add(1, std::memory_order_relaxed);
-      DFKV_LOG_WARN("io_uring ring init failed (depth=" +
-                    std::to_string(uring_depth) +
-                    "); this connection serves on the SYNC path");
-      goto sync_serve_loop;
-    }
     submit_descs.reserve(uring_depth);
     submit_tokens.resize(uring_depth);
     submit_owners.reserve(uring_depth);
+    // Created at this connection's first staged GET, not at accept: a ring
+    // costs an io_uring fd, an eventfd and its SQ/CQ memory, which a
+    // connection that never reads from disk (control, PUT-only, RAM hits)
+    // need not hold.
+    std::optional<UringReader> ring;
+    bool ring_failed = false;
+    auto ring_inflight = [&]() -> size_t {
+      return ring ? ring->inflight() : 0;
+    };
+    auto ensure_ring = [&]() -> bool {
+      if (ring) return true;
+      if (ring_failed) return false;
+      UringReader::Backend* uring_backend =
+          uring_backend_factory_for_test_
+              ? uring_backend_factory_for_test_()
+              : nullptr;
+      ring.emplace(static_cast<unsigned>(uring_depth), uring_backend);
+      if (ring->ok()) return true;
+      // The only synchronous fallback. No SQE has been accepted on this
+      // connection, so every later GET is served by build_reply's synchronous
+      // read, as on the sync loop.
+      ring.reset();
+      ring_failed = true;
+      uring_init_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+      DFKV_LOG_WARN("io_uring ring init failed (depth=" +
+                    std::to_string(uring_depth) +
+                    "); this connection serves its disk reads on the SYNC "
+                    "path peer=" + peer_addr);
+      return false;
+    };
 
     uint64_t next_sequence = 0;
     uint64_t next_emit_sequence = 0;
@@ -3223,7 +3272,7 @@ void RdmaServer::Serve(
           request.contiguous_payload != nullptr &&
           rdma::DecodePullPrepareControl(request.contiguous_payload, &control) &&
           control.slot_index < K && control.release_generation == 0 &&
-          !pull_slots[control.slot_index].busy && running_) {
+          !pull_slots[control.slot_index].busy && running_ && !ring_failed) {
         if (try_pinned_pull(qd.send_slot, request, control.slot_index,
                             &qd.reply)) {
           handled = true;
@@ -3237,7 +3286,7 @@ void RdmaServer::Serve(
           qd.reply.first_len = response_prefix;
           handled = true;
           qd.ready = true;
-        } else {
+        } else if (ensure_ring()) {  // else served below, synchronously
           PullSlotState& state = pull_slots[control.slot_index];
           const size_t capacity = rdma::V2SlotSize(fields.length);
           state.lease = AllocateReceiveWithPressure(
@@ -3322,7 +3371,8 @@ void RdmaServer::Serve(
     };
 
     auto submit_waiting = [&]() -> bool {
-      const size_t count_limit = ring.capacity();
+      if (!ring) return true;  // nothing waits for a ring not yet created
+      const size_t count_limit = ring->capacity();
       if (count_limit == 0) return true;
       submit_descs.clear();
       submit_owners.clear();
@@ -3333,8 +3383,8 @@ void RdmaServer::Serve(
         if (submit_descs.size() == count_limit) break;
       }
       if (submit_descs.empty()) return true;
-      if (!ring.Submit(submit_descs.data(), submit_descs.size(),
-                       submit_tokens.data()))
+      if (!ring->Submit(submit_descs.data(), submit_descs.size(),
+                        submit_tokens.data()))
         return false;
 
       const uint64_t count = static_cast<uint64_t>(submit_descs.size());
@@ -3360,7 +3410,7 @@ void RdmaServer::Serve(
 
     auto reap_event = [&](UringReader::Event* event) -> int {
       UringReader::Completion completion;
-      const int reaped = ring.Reap(event, &completion);
+      const int reaped = ring->Reap(event, &completion);
       if (reaped <= 0) return reaped;
       Queued* qd = nullptr;
       for (Queued& candidate : queue) {
@@ -3380,7 +3430,7 @@ void RdmaServer::Serve(
 
     auto finish_sync_waiting = [&]() -> bool {
       if (!has_sync_fallbacks) return true;
-      if (ring.inflight() != 0 ||
+      if (ring_inflight() != 0 ||
           std::any_of(queue.begin(), queue.end(), [](const Queued& qd) {
             return qd.disk_state == DiskState::kWaiting;
           })) return true;
@@ -3435,7 +3485,7 @@ void RdmaServer::Serve(
       // Serve on while running, and during Stop()'s drain for as long as a
       // grant waits for the client.
       const GrantView grants = grant_view(
-          !queue.empty() || ring.inflight() != 0 || posted_sends != 0 ||
+          !queue.empty() || ring_inflight() != 0 || posted_sends != 0 ||
           revoking_slots != 0);
       if (fail || (!running_ && !grants.holding)) {
         if (!fail) exit_reason = "stopped_without_grants";
@@ -3467,7 +3517,7 @@ void RdmaServer::Serve(
                 [&] {
                   // A queued descriptor or unretired SEND still owns data
                   // even if all receive slots appear free.
-                  return !queue.empty() || ring.inflight() != 0 ||
+                  return !queue.empty() || ring_inflight() != 0 ||
                          posted_sends != 0 || revoking_slots != 0;
                 }))
           fail = true;
@@ -3485,9 +3535,9 @@ void RdmaServer::Serve(
 
       // Drain every ready disk CQE without blocking. Out-of-order completions
       // only mark their own queue entry ready; emit_ready gates the prefix.
-      for (;;) {
+      while (ring) {
         UringReader::Event event;
-        const int ready = ring.Peek(&event);
+        const int ready = ring->Peek(&event);
         if (ready < 0) {
           exit_reason = "ring_peek";
           fail = true;
@@ -3508,12 +3558,12 @@ void RdmaServer::Serve(
       }
       if (progressed) continue;
 
-      if (ring.inflight() != 0 && ring.event_fd() < 0) {
+      if (ring_inflight() != 0 && ring->event_fd() < 0) {
         // No completion event from this ring: wait on the ring for at most a
         // millisecond at a time, so the verbs CQ and Stop()'s Wake are seen
         // that late at worst.
         UringReader::Event event;
-        const int ready = ring.Wait(&event, /*timeout_ms=*/1);
+        const int ready = ring->Wait(&event, /*timeout_ms=*/1);
         if (ready < 0 ||
             (ready > 0 && reap_event(&event) < 0)) {
           exit_reason = "ring_wait_or_reap";
@@ -3542,7 +3592,7 @@ void RdmaServer::Serve(
           posted_sends != 0 || revoking_slots != 0 || reorder_cq_for_test_
               ? 1
               : bound_ms;
-      const bool disk_wait = ring.inflight() != 0;
+      const bool disk_wait = ring_inflight() != 0;
       const uint64_t wait_started_us = trace_qp ? SteadyUs() : 0;
       if (trace_qp) qp_trace("TRN14_SERVER_WAIT enter qp=" +
                     std::to_string(ep.Local().qpn) + " max=" +
@@ -3555,7 +3605,7 @@ void RdmaServer::Serve(
                     std::to_string(posted_sends) + " revoking_slots=" +
                     std::to_string(revoking_slots));
       g = ep.WaitComp(wcs.data(), static_cast<int>(K), verbs_wait_ms,
-                      disk_wait ? ring.event_fd() : -1);
+                      disk_wait ? ring->event_fd() : -1);
       if (trace_qp) qp_trace("TRN14_SERVER_WAIT result qp=" +
                     std::to_string(ep.Local().qpn) + " return=" +
                     std::to_string(g) + " elapsed_us=" +
@@ -3563,7 +3613,7 @@ void RdmaServer::Serve(
                     " bound_ms=" + std::to_string(bound_ms) + " grant_wait=" +
                     std::to_string(grant_wait) + " disk_wait=" +
                     std::to_string(disk_wait));
-      if (disk_wait) ring.ClearEvent();
+      if (disk_wait) ring->ClearEvent();
       if (g >= 0 && reorder_cq_for_test_)
         reorder_cq_for_test_(wcs.data(), &g, K);
       if (g > 0)
@@ -3585,7 +3635,7 @@ void RdmaServer::Serve(
       if (!dispatch_completions(
               wcs.data(), g, process_wc,
               [&] {
-                return !queue.empty() || ring.inflight() != 0 ||
+                return !queue.empty() || ring_inflight() != 0 ||
                        posted_sends != 0 || revoking_slots != 0;
               })) {
         exit_reason = "wait_dispatch_completions";
@@ -3608,14 +3658,13 @@ void RdmaServer::Serve(
     // No synchronous retry is allowed after successful ring initialization:
     // an accepted SQE may have modified staging. Drain kernel ownership while
     // queue/PreparedRead and the endpoint remain alive, then abort the queue.
-    if (ring.inflight() != 0 || ring.poisoned())
-      ring.Drain();
+    if (ring && (ring->inflight() != 0 || ring->poisoned()))
+      ring->Drain();
     if (metric_inflight != 0)
       uring_inflight_.fetch_sub(metric_inflight, std::memory_order_relaxed);
     { std::lock_guard<std::mutex> lk(conn_mu_); live_eps_.erase(&ep); }
     return;
   }
-sync_serve_loop:;
 #endif  // DFKV_WITH_URING
 
   auto process_sync_wc = [&](const ibv_wc& wc) -> bool {
