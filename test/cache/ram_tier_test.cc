@@ -95,6 +95,54 @@ class RamTierTestPeer {
     for (const auto& shard : tier.shards_) n += shard->alloc->ColdSteals();
     return n;
   }
+  // What each shard keeps for Count() and OldestDirtyAgeSeconds() against
+  // a walk of its index: the count of entries not remove_pending, and a
+  // dirty list that holds exactly those of them not durable, each once,
+  // linked both ways and in dirty_since order. Also returns the walked count.
+  static ::testing::AssertionResult KeptMatchesWalk(const RamTier& tier,
+                                                    size_t* walked) {
+    size_t total = 0;
+    for (size_t i = 0; i < tier.shards_.size(); ++i) {
+      const RamTier::Shard& s = *tier.shards_[i];
+      std::lock_guard<std::mutex> lock(s.mu);
+      size_t visible = 0;
+      std::set<const RamTier::Entry*> dirty;
+      for (const auto& item : s.index) {
+        if (item.second.remove_pending) continue;
+        ++visible;
+        if (!item.second.durable) dirty.insert(&item.second);
+      }
+      total += visible;
+      if (visible != s.visible)
+        return ::testing::AssertionFailure()
+               << "shard " << i << ": kept " << s.visible << ", walked "
+               << visible;
+      const RamTier::Entry* prev = nullptr;
+      for (const RamTier::Entry* e = s.dirty_head; e != nullptr;
+           e = e->dirty_next) {
+        if (e->dirty_prev != prev)
+          return ::testing::AssertionFailure()
+                 << "shard " << i << ": broken back link";
+        if (dirty.erase(e) == 0)
+          return ::testing::AssertionFailure()
+                 << "shard " << i
+                 << ": listed entry is not a visible dirty one, or listed "
+                    "twice";
+        if (prev != nullptr && e->dirty_since < prev->dirty_since)
+          return ::testing::AssertionFailure()
+                 << "shard " << i << ": dirty list out of order";
+        prev = e;
+      }
+      if (s.dirty_tail != prev)
+        return ::testing::AssertionFailure() << "shard " << i << ": bad tail";
+      if (!dirty.empty())
+        return ::testing::AssertionFailure()
+               << "shard " << i << ": " << dirty.size()
+               << " visible dirty entries not listed";
+    }
+    if (walked != nullptr) *walked = total;
+    return ::testing::AssertionSuccess();
+  }
 };
 }  // namespace dfkv
 using dfkv::RamTierTestPeer;
@@ -3406,4 +3454,122 @@ TEST(RamTier, BatchedFlushUsesReturnedGenerationWithoutDiskProbe) {
   disk_gen.store(43, std::memory_order_relaxed);
   EXPECT_TRUE(rt.ReconcileDurableWithDisk(K(301)));
   EXPECT_FALSE(rt.Contains(K(301)));
+}
+
+// Count() and OldestDirtyAgeSeconds() read what the shards keep as entries
+// come and go instead of walking the index on every scrape. After a mixed
+// workload -- inserts of every kind, flushes that succeed, fail, find no
+// room or are refused, removals with and without a reader holding the value,
+// stale and durable copies retired, arena and dedicated evictions, cold-read
+// reservations committed and abandoned -- what is kept matches a walk, also
+// while flushes, retries and readers are still in flight.
+TEST(RamTier, ResidentCountAndDirtyListMatchAWalkAfterAMixedWorkload) {
+  ScopedEnv extent("DFKV_RAM_TIER_EXTENT_BYTES", "1048576");
+  std::mutex disk_mu;
+  std::set<uint64_t> on_disk;
+  RamTier::Options o = Opts(uint64_t{16} << 20);
+  o.large_reserve_bytes = uint64_t{3} << 20;  // two 1.5 MiB values
+  o.reclaim_interval_ms = 0;
+  o.flush_retries = 2;
+  o.flush_retry_base_ms = 1;
+  o.flush_no_room_hold_ms = 20;
+  o.health_recovery_min_ms = 0;
+  o.is_persisted = [&](const BlockKey& key) {
+    std::lock_guard<std::mutex> lk(disk_mu);
+    return on_disk.count(key.digest_hi) != 0;
+  };
+  RamTier rt(o, [&](const BlockKey& key, char*, size_t, size_t) {
+    switch (key.digest_hi % 11) {
+      case 3: return Status::kIOError;    // fails, dropped after retries
+      case 5: return Status::kCacheFull;  // no room, held, then dropped
+      case 7: return Status::kInvalid;    // refused, dropped at once
+      default: break;
+    }
+    std::lock_guard<std::mutex> lk(disk_mu);
+    on_disk.insert(key.digest_hi);
+    return Status::kOk;
+  });
+  ASSERT_TRUE(rt.ok());
+
+  std::atomic<bool> done{false};
+  std::thread scraper([&] {
+    while (!done.load()) {
+      (void)rt.Count();
+      (void)rt.OldestDirtyAgeSeconds();
+      EXPECT_TRUE(RamTierTestPeer::KeptMatchesWalk(rt, nullptr));
+      std::this_thread::sleep_for(1ms);
+    }
+  });
+  std::thread writer([&] {  // a second writer on keys of its own
+    const std::string v(8192, 'w');
+    for (uint64_t id = 500000; id < 500300; ++id) {
+      if (id % 2 == 0)
+        (void)rt.PutWriteBack(K(id), v.data(), v.size());
+      else
+        (void)rt.Put(K(id), v.data(), v.size());
+      if (id % 9 == 0) (void)rt.Remove(K(id - 4));
+    }
+  });
+
+  const std::string small(4096, 's');
+  const std::string mid(64 * 1024, 'm');
+  const std::string big(1536 * 1024, 'b');
+  std::vector<RamTier::Hit> held;
+  for (uint64_t i = 1; i <= 600; ++i) {
+    const std::string& v = i % 2 == 0 ? mid : small;
+    if (i % 5 == 0)
+      (void)rt.PutWriteBack(K(i), v.data(), v.size());
+    else
+      (void)rt.Put(K(i), v.data(), v.size());
+    if (i % 7 == 0) (void)rt.Remove(K(i - 3));
+    if (i % 13 == 0)
+      (void)rt.PutDurable(K(100000 + i), small.data(), small.size());
+    if (i % 17 == 0) (void)rt.DropDurableCopy(K(100000 + i - 4));
+    if (i % 26 == 0) {
+      // A written copy the disk does not have: retired before a disk PUT,
+      // after one, or by a PUT of the key.
+      (void)rt.RetireStaleDurableBeforeDiskPut(K(100000 + i - 13));
+      (void)rt.ReconcileDurableWithDisk(K(100000 + i));
+      (void)rt.Put(K(100000 + i - 26), small.data(), small.size());
+    }
+    if (i % 19 == 0) {
+      // Removed while a reader holds it: hidden now, gone with the reader.
+      RamTier::Hit h;
+      if (rt.GetPrep(K(i - 1), 0, 0, &h)) held.push_back(std::move(h));
+      (void)rt.Remove(K(i - 1));
+    }
+    if (i % 23 == 0) {
+      RamTier::DurableReservation r;
+      if (rt.ReserveDurable(K(200000 + i), small.size(), &r) && i % 2 == 0) {
+        std::memset(r.data(), 'r', small.size());
+        (void)r.Commit();
+      }  // else abandoned
+    }
+    if (i % 100 == 0) {
+      // Dedicated values, the third evicting the oldest once it is written.
+      (void)rt.Put(K(300000 + i), big.data(), big.size());
+      WaitFor([&] { return rt.FlushBacklog() == 0; });
+      if (held.size() > 4) held.erase(held.begin(), held.begin() + 2);
+      EXPECT_TRUE(RamTierTestPeer::KeptMatchesWalk(rt, nullptr)) << i;
+    }
+  }
+  writer.join();
+  EXPECT_GT(rt.Evictions(), 0u) << "the workload should have evicted";
+  EXPECT_GT(rt.FlushNoRoom(), 0u);
+  EXPECT_GT(rt.FlushRefused(), 0u);
+  EXPECT_GT(rt.FlushDropped(), 0u);
+  size_t walked = 0;
+  EXPECT_TRUE(RamTierTestPeer::KeptMatchesWalk(rt, &walked));
+  EXPECT_EQ(rt.Count(), walked);
+
+  held.clear();
+  const bool quiet = WaitFor(
+      [&] { return rt.FlushBacklog() == 0 && rt.DirtyObjects() == 0; });
+  done = true;
+  scraper.join();  // before any ASSERT can return with it joinable
+  ASSERT_TRUE(quiet);
+  EXPECT_TRUE(RamTierTestPeer::KeptMatchesWalk(rt, &walked));
+  EXPECT_EQ(rt.Count(), walked);
+  EXPECT_GT(walked, 0u);
+  EXPECT_EQ(rt.OldestDirtyAgeSeconds(), 0u);
 }
