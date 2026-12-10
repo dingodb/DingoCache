@@ -476,6 +476,9 @@ class KvNodeServer {
   // exist on the same connection) is a separate, connection-ordered cost the
   // client's control-lane QP split is meant to avoid.
   LatencyHist exist_lat_;
+  // Every kExistBatch / kRetain request, not sampled: each waits for the lock
+  // of every disk its keys are on, so a disk holding it stalls them all.
+  LatencyHist exist_batch_lat_, retain_lat_;
   mutable std::mutex members_mu_;
   std::string members_;  // advertised cluster membership (kMembers)
   uint64_t max_request_payload_ = 0;  // 0 = resolve default lazily (see .cc)

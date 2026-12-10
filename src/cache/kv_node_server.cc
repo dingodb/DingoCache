@@ -1086,12 +1086,18 @@ std::string KvNodeServer::MetricsText() const {
   {
     std::string get_lbl = std::string("op=\"get\"") + (idlabels.empty() ? "" : "," + idlabels);
     std::string put_lbl = std::string("op=\"put\"") + (idlabels.empty() ? "" : "," + idlabels);
-    s += "# HELP dfkv_op_latency_seconds Sampled server op latency seconds\n";
+    s += "# HELP dfkv_op_latency_seconds Server op latency seconds (get/put/exist sampled 1 in 64)\n";
     s += "# TYPE dfkv_op_latency_seconds histogram\n";
     std::string exist_lbl = std::string("op=\"exist\"") + (idlabels.empty() ? "" : "," + idlabels);
     s += get_lat_.RenderBody("dfkv_op_latency_seconds", get_lbl);
     s += put_lat_.RenderBody("dfkv_op_latency_seconds", put_lbl);
     s += exist_lat_.RenderBody("dfkv_op_latency_seconds", exist_lbl);
+    std::string exist_batch_lbl =
+        std::string("op=\"exist_batch\"") + (idlabels.empty() ? "" : "," + idlabels);
+    s += exist_batch_lat_.RenderBody("dfkv_op_latency_seconds", exist_batch_lbl);
+    std::string retain_lbl =
+        std::string("op=\"retain\"") + (idlabels.empty() ? "" : "," + idlabels);
+    s += retain_lat_.RenderBody("dfkv_op_latency_seconds", retain_lbl);
   }
   if (put_busy_limit_ > 0)
     metric("dfkv_put_busy_total", "counter",
@@ -1744,6 +1750,7 @@ Status KvNodeServer::ProcessExistBatch(const BlockKey& prefix_key,
       net::GetU32(payload) != count)
     return Status::kInvalid;
   exist_batch_requests_.fetch_add(1, std::memory_order_relaxed);
+  const double t0 = NowSec();
   out_data->assign(static_cast<size_t>(count), '\0');
   const char* k = payload + kExistBatchHeaderBytes;
   size_t hit = 0, miss = 0;
@@ -1758,6 +1765,7 @@ Status KvNodeServer::ProcessExistBatch(const BlockKey& prefix_key,
   }
   exist_hit_.fetch_add(hit, std::memory_order_relaxed);
   exist_miss_.fetch_add(miss, std::memory_order_relaxed);
+  exist_batch_lat_.Observe(NowSec() - t0);
   return Status::kOk;
 }
 
@@ -1773,6 +1781,7 @@ Status KvNodeServer::ProcessRetain(const BlockKey& prefix_key, uint64_t count,
   const uint8_t mode = static_cast<uint8_t>(payload[4]);
   if (mode > kRetainModeRefresh) return Status::kInvalid;
   retain_requests_.fetch_add(1, std::memory_order_relaxed);
+  const double t0 = NowSec();
   const uint32_t now = RetainWallNowS();
   const uint32_t max_ttl = group_.RetainMaxTtl();
   out_data->assign(static_cast<size_t>(count) + kRetainTrailerBytes, '\0');
@@ -1835,6 +1844,7 @@ Status KvNodeServer::ProcessRetain(const BlockKey& prefix_key, uint64_t count,
   trailer.headroom_pct = static_cast<uint8_t>(
       std::min<uint32_t>(group_.RetainHeadroomPct(), 100));
   EncodeRetainTrailer(&(*out_data)[static_cast<size_t>(count)], trailer);
+  retain_lat_.Observe(NowSec() - t0);
   return Status::kOk;
 }
 
