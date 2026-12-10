@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## 2.52.1 — 2026-12-11
+
+- Server (LSE, fix): the journal's compaction check walked the whole index
+  under the disk's mutex every 16 MiB of journal growth to gather the entries
+  a compaction keeps, then mostly decided not to compact. Every lookup and
+  write of the disk waited for the walk; with ~3.4M retained entries per disk
+  (bj11) that is a 0.5–1 s stall that returns all its waiters at once. The
+  check now counts what compaction keeps (an incremental count of entries
+  with a retention TTL, plus the live kills) and walks the index only for a
+  compaction that goes ahead. New `dfkv_lse_journal_index_walks_total`,
+  `dfkv_lse_journal_index_walk_microseconds_total` and
+  `dfkv_lse_journal_index_walk_max_microseconds`; a walk of 50 ms or more
+  logs a WARN.
+- Server: `dfkv_op_latency_seconds` adds `op="exist_batch"` and
+  `op="retain"`, every request timed (not sampled): the request takes the
+  lock of every disk its keys are on, so a disk holding its lock stalls it.
+- HiCache connector: a v2 backup probes only the KV objects for existence
+  before writing; side-pool objects (Mamba state, DSA indexer) are written
+  without the probe (a node keeps the first copy of a key, so a copy already
+  there costs only its transfer). One round trip, and a journaled renewal on
+  every node, fewer per backup.
+- HiCache connector: `batch_exists_v2` renews what its answer used on a
+  background thread instead of before returning; with 8 renewals queued a
+  new one is dropped (`dfkv_hicache_renew_dropped_keys_total`), the next
+  lookup of the prefix renews it.
+
 ## 2.52.0 — 2026-12-10
 
 - Observability (fix): the ring "hit" rate was GETs that hit, and clients
