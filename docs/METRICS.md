@@ -172,6 +172,7 @@ dfkvctl stat <ip:port>                        # 单节点原始 /metrics 文本�
 | `dfkv_lse_cache_full_total` / `dfkv_lse_read_crc_failures_total` | counter | 仅 `log` 引擎盘：回答 `kCacheFull` 的 PUT / 载荷校验失败的读与搬迁读 |
 | `dfkv_lse_alloc_failures_total` | counter | 仅 `log` 引擎盘（v2.52.0 起）：因缓冲区分配失败而失败的操作数（每个 PUT 或批写条目、每次搬迁、每次封段各计一次）。只让该次操作失败（PUT/批写回 kCacheFull，客户端不会因此避开该节点，RAM 层照常重试；搬迁稍后重试、封段不写 summary 下次打开时扫描），不再把整盘标为故障 |
 | `dfkv_lse_journal_compactions_total` / `dfkv_lse_journal_integrity_resets_total` / `dfkv_lse_journal_bytes` | counter / counter / gauge | 仅 `log` 引擎盘：元数据日志压缩次数 / 因日志损坏清空存储的次数 / 日志大小 |
+| `dfkv_lse_journal_index_walks_total` / `dfkv_lse_journal_index_walk_microseconds_total` / `dfkv_lse_journal_index_walk_max_microseconds` | counter / counter / gauge | 仅 `log` 引擎盘（v2.52.1 起）：为日志压缩收集存活条目而持盘锁遍历整个索引的次数 / 累计持锁微秒 / 单次最长。遍历期间该盘所有 Lookup 与写入都在等锁；v2.52.1 起只在确定要压缩时遍历（此前每 16 MiB 日志增长检查一次就遍历一次，多半不压缩），故应约等于 `journal_compactions_total`。单次 ≥50 ms 另打 WARN |
 | `dfkv_lse_recovery_segments_walked` / `dfkv_lse_recovery_records_rejected` | gauge | 仅 `log` 引擎盘：上次打开时逐块扫描的段 / 因头或载荷校验失败丢弃的记录 |
 | `dfkv_lse_eviction_ghost_capacity` / `dfkv_lse_eviction_ghost_retained` / `dfkv_lse_eviction_ghost_capacity_limited` | gauge | 仅 `log` 引擎盘，且仅在 Ghost 开启时导出（本行至窗口各行的 `dfkv_lse_eviction_ghost_*` 均如此；关闭时整组不出现）：每盘淘汰历史 Ghost 容量（`DFKV_EVICTION_GHOST_CAPACITY_PER_DISK` / `--eviction-ghost-capacity-per-disk`，默认 0 关闭）/ 当前保留的唯一被淘汰 Key 数 / 是否因达容量上限挤出过旧记录（粘性 0/1） |
 | `dfkv_lse_eviction_ghost_recorded_total` / `dfkv_lse_eviction_ghost_dropped_total` | counter | 仅 `log` 引擎盘：写入 Ghost 的成功容量淘汰事件数（含重复 Key 刷新）/ 因时钟回退或内存分配失败丢弃的淘汰证据数 |
@@ -182,7 +183,7 @@ dfkvctl stat <ip:port>                        # 单节点原始 /metrics 文本�
 | `dfkv_tenant_quota_limit_bytes{tenant_hash}` | gauge | 配置文件中该 16 位小写 hex tenant hash 的 per-node limit；0=无限 |
 | `dfkv_tenant_used_bytes{tenant_hash}` | gauge | 该显式配置 tenant 在本节点的 committed payload bytes |
 | `dfkv_tenant_quota_rejections_by_hash_total{tenant_hash}` | counter | 该显式配置 tenant 在本节点的 quota rejection |
-| `dfkv_op_latency_seconds{op}` | histogram | **1/64 采样**的 **get / put / exist** 服务端延迟（50µs–60s 桶，另有 `+Inf`）。`op="exist"` 是 exist handler 体延迟（Contains + IsCached 的锁），L3 预取停滞时先查它的尾；serve-loop 排队（大 GET 挡在同连接的 exist 前）是另一回事，靠客户端 control-lane QP 隔离规避 |
+| `dfkv_op_latency_seconds{op}` | histogram | `op="exist_batch"` / `op="retain"`（v2.52.1 起）：**每个** kExistBatch / kRetain 请求的处理耗时（不采样）。一个请求要依次拿它的 key 所在各盘的锁，任一盘持锁（如日志压缩遍历）就卡住所有带该盘 key 的请求，故按请求计尾延迟。其余为 **1/64 采样**的 **get / put / exist** 服务端延迟（50µs–60s 桶，另有 `+Inf`）。`op="exist"` 是 exist handler 体延迟（Contains + IsCached 的锁），L3 预取停滞时先查它的尾；serve-loop 排队（大 GET 挡在同连接的 exist 前）是另一回事，靠客户端 control-lane QP 隔离规避 |
 
 Tenant 标签**只**来自启动时有界配置文件中的 16-hex hash；默认 quota 命中的
 未列 tenant 不生成动态 label。容量余量为
