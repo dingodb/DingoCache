@@ -114,6 +114,7 @@ _SPECS = [
     # reads; each such key is rewritten once per process. A steady rise means
     # two layouts share a namespace.
     ("length_mismatch_keys", "dfkv_hicache_length_mismatch_keys_total", "keys a read found stored with another length"),
+    ("renew_dropped_keys", "dfkv_hicache_renew_dropped_keys_total", "keys whose background renewal was dropped (queue full)"),
 ]
 
 # Prometheus Counters are process-global singletons (re-creating the same name
@@ -255,6 +256,9 @@ class Metrics:
             for result, n in counts.items():
                 _RETAIN_RESULT_PROM.labels(self._rank, result).inc(n)
         return counts
+
+    def on_renew_dropped(self, keys):
+        self._add(renew_dropped_keys=keys)
 
     def on_length_mismatch(self, keys):
         self._add(length_mismatch_keys=keys)
