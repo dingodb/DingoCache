@@ -854,6 +854,7 @@ class ConnectorPrefixTest(unittest.TestCase):
         with mock.patch.object(dfkv_hicache.dfkv_cabi, "call_batch_retain",
                                return_value=[3, 3, 3]) as retain:
             combined = connector.batch_exists_v2(self.keys, [transfer])
+            connector._renew_q.join()  # the renewal runs in the background
         self.assertEqual(combined.kv_hit_pages, 1)
         # One lookup of the KV and side keys of every page, then one REFRESH
         # of the KV and side keys found within the prefix.

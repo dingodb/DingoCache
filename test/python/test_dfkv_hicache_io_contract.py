@@ -565,6 +565,7 @@ class ExistsV2Window(unittest.TestCase):
         st._batch_exist_flat = lambda sks, renew=True: (
             probes.append((renew, list(sks))) or [present(sk) for sk in sks])
         res = st.batch_exists_v2(self.PAGES, self._transfers())
+        st._renew_q.join()  # the renewal runs in the background
         self.assertEqual(res.kv_hit_pages, 0)
         self.assertNotIn("swa", res.extra_pool_hit_pages)
         self.assertNotIn("dsa", res.extra_pool_hit_pages)
@@ -593,6 +594,7 @@ class ExistsV2Window(unittest.TestCase):
         st._batch_exist_flat = lambda sks, renew=True: (
             probes.append((renew, list(sks))) or [present(sk) for sk in sks])
         res = st.batch_exists_v2(self.PAGES, self._transfers())
+        st._renew_q.join()  # the renewal runs in the background
         self.assertEqual(res.kv_hit_pages, 4)
         self.assertEqual([renew for renew, _ in probes], [False, True])
         renewed = probes[1][1]
@@ -971,7 +973,7 @@ class ConcurrentV2Transfers(unittest.TestCase):
             _pool_replicated={"state": False, "index": False},
             _metrics=metrics,
         )
-        st._put_flat = lambda sks, _ptrs, _sizes: ([True] * len(sks), 0)
+        st._put_flat = lambda sks, _ptrs, _sizes, _gated=None: ([True] * len(sks), 0)
         outcome = {}
 
         def backup():
@@ -1315,7 +1317,7 @@ class DeviceV2SetMetrics(unittest.TestCase):
             _sidecar_device_pools={"indexer": object()},
             _metrics=metrics,
         )
-        st._put_flat = lambda sks, _ptrs, _sizes: ([True] * len(sks), 1)
+        st._put_flat = lambda sks, _ptrs, _sizes, _gated=None: ([True] * len(sks), 1)
         return st, metrics
 
     def _set(self, st):

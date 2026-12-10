@@ -760,13 +760,14 @@ class TestDeviceDirectEndToEnd(unittest.TestCase):
             self.assertEqual(
                 st.batch_exists_v2(pages, transfers).kv_hit_pages, 256)
         ms = (time.perf_counter() - t0) / rounds * 1e3
+        st._renew_q.join()  # the renewals run in the background
         calls = (self._native_counter(st, sample) - before) / rounds
         sys.stderr.write(
             f"[measure] batch_exists_v2, 256 pages x 5 side pools: "
             f"{calls:g} native exist calls, {ms:.2f} ms "
             f"(retention {st._has_retain})\n")
         # One probe for the KV and every side pool (lookups only), and one
-        # REFRESH renewing what the answer used.
+        # REFRESH renewing what the answer used, off the lookup's path.
         self.assertEqual(calls, 2)
 
     def test_marker_io_registers_no_memory_per_batch(self):

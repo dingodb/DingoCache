@@ -23,6 +23,7 @@ import threading
 import logging
 import math
 import os
+import queue
 import sys
 import time
 from typing import List, Optional
@@ -2695,6 +2696,39 @@ class DfkvHiCache(HiCacheStorage):
         del key_owners
         return [out[i] == 1 for i in range(len(subkeys))]
 
+    # batch_exists_v2's renewal runs off the lookup path: one worker per
+    # instance, started on first use (class-level defaults until then).
+    _RENEW_QUEUE_MAX = 8
+    _renew_q: "Optional[queue.Queue]" = None
+    _renew_lock = threading.Lock()
+
+    def _renew_async(self, keys) -> None:
+        """REFRESH ``keys`` on a background thread: the caller (SGLang's
+        prefetch decision) does not wait a round trip for a renewal. Best
+        effort: with the queue full the renewal is dropped; the next lookup
+        of the prefix renews it."""
+        with self._renew_lock:
+            if self._renew_q is None:
+                self._renew_q = queue.Queue(maxsize=self._RENEW_QUEUE_MAX)
+                threading.Thread(target=self._renew_loop, name="dfkv-renew",
+                                 daemon=True).start()
+            q = self._renew_q
+        try:
+            q.put_nowait(keys)
+        except queue.Full:
+            self._metrics.on_renew_dropped(len(keys))
+
+    def _renew_loop(self) -> None:
+        q = self._renew_q
+        while True:
+            keys = q.get()
+            try:
+                self._batch_exist_flat(keys)
+            except Exception as e:  # a renewal never stops the next ones
+                self._warn_retain("async renewal", e)
+            finally:
+                q.task_done()
+
     def _note_device_host_read_once(self):
         """One-time warning: a host read of device-direct KV loads nothing."""
         if getattr(self, "_device_host_read_noted", False):
@@ -3399,17 +3433,17 @@ class DfkvHiCache(HiCacheStorage):
         return len(self._pool_components(pool_name)) * (
             len(segments) if segments else 1)
 
-    def _put_flat(self, sks, sp, ss):
+    def _put_flat(self, sks, sp, ss, gated=None):
         """(stored per sub-key, objects recovered by the retry).
 
         The recovery count is returned with the result, not left on the
         instance, where a concurrent put would overwrite it.
         """
-        stored, recovered = self._put_flat_impl(sks, sp, ss)
+        stored, recovered = self._put_flat_impl(sks, sp, ss, gated)
         self._retain_after_write(sks, stored)
         return stored, recovered
 
-    def _put_flat_impl(self, sks, sp, ss):
+    def _put_flat_impl(self, sks, sp, ss, gated=None):
         """batch_put with the phase-9 exist gate (sub-objects already in L3
         are reported stored without rewriting) and a single retry of failed
         keys. Under a cold-round write burst ~0.1% of puts fail transiently,
@@ -3417,13 +3451,20 @@ class DfkvHiCache(HiCacheStorage):
         an unretried miss becomes a phantom "backed" page that the hot round
         then fails to retrieve (R1 finding, 2026-07-17). The burst is
         momentary, so one delayed retry recovers almost all of them; keys
-        still failing stay False (honest result, as before)."""
+        still failing stay False (honest result, as before).
+
+        ``gated`` (per sub-key) limits the gate to those sub-keys; the others
+        are written without a probe. The node keeps the first copy of a key,
+        so writing one already there only costs its transfer."""
         recovered = 0
         if not sks:
             return [], 0
         heal = self._take_length_heal(sks, ss)
         if self._backup_exist_gate:
-            present = list(self._batch_exist_flat(sks))
+            probe = [i for i in range(len(sks)) if gated is None or gated[i]]
+            present = [False] * len(sks)
+            for i, p in zip(probe, self._batch_exist_flat([sks[i] for i in probe])):
+                present[i] = p
             for i in heal:
                 present[i] = False
             todo = [i for i, p in enumerate(present) if not p]
@@ -3516,7 +3557,15 @@ class DfkvHiCache(HiCacheStorage):
         t0 = time.perf_counter()
         recovered = 0
         if sks and putting:
-            flat, recovered = self._put_flat(sks, sp, ss)
+            # Only the KV goes through the existence gate: a side pool's
+            # objects (Mamba state, DSA indexer) are a fraction of a page's
+            # bytes, and their probe is a round trip -- and a retention
+            # renewal journaled by every node -- ahead of every backup.
+            gated = [False] * len(sks)
+            for name, _nkeys, _sub, start, end in segments:
+                if name in ("kv", "__default__"):
+                    gated[start:end] = [True] * (end - start)
+            flat, recovered = self._put_flat(sks, sp, ss, gated)
         elif sks:
             flat = self._get_flat(sks, sp, ss)
         else:
@@ -4021,7 +4070,7 @@ class DfkvHiCache(HiCacheStorage):
                 renew = [sks[i] for start, end in spans
                          for i in range(start, end) if found[i]]
                 if renew:
-                    self._batch_exist_flat(renew)
+                    self._renew_async(renew)
             final = max(restorable, default=0)
             result = _pool_transfer_result(
                 PoolTransferResult, final, hit, sorted(restorable))
