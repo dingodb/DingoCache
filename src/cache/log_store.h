@@ -241,6 +241,11 @@ class LogStore : public StoreEngine {
     uint64_t alloc_failures = 0;
     uint64_t read_crc_failures = 0;
     uint64_t journal_compactions = 0;
+    // Gatherings of the entries a compaction keeps: each walks the index under
+    // the store's mutex, so it happens only for a compaction that goes ahead.
+    uint64_t journal_index_walks = 0;
+    uint64_t journal_index_walk_us = 0;
+    uint64_t journal_index_walk_max_us = 0;
     uint64_t journal_resets = 0;
     uint64_t segments_grown = 0;
     uint64_t segments_shrunk = 0;
@@ -479,9 +484,11 @@ class LogStore : public StoreEngine {
   void MaybeFreeLocked(uint32_t segment);
   uint32_t FreeCountLocked() const;
   std::vector<lse::JournalEntry> LiveJournalEntries();
-  size_t LiveKillCount();  // the kill entries of LiveJournalEntries()
+  // LiveJournalEntries().size(), without walking the index.
+  size_t LiveJournalCount();
 
   // ---- retention ----
+  void SetRetainTtlLocked(Entry* e, uint32_t ttl);
   void ProtectLocked(Entry* e);
   void UnprotectLocked(Entry* e);
   uint64_t RetainBudget() const;
@@ -541,6 +548,8 @@ class LogStore : public StoreEngine {
   // KILL entries in the journal whose segment still has the incarnation
   // they name: what a compaction keeps (§4.5).
   std::unordered_map<uint32_t, std::vector<lse::JournalEntry>> live_kills_;
+  // Index entries with a retention TTL: the RETAIN entries a compaction keeps.
+  size_t retain_entries_ = 0;
   // Relocation budget window (§7.3).
   uint64_t window_client_bytes_ = 0;
   uint64_t window_relocated_bytes_ = 0;

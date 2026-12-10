@@ -211,6 +211,12 @@ class LogStore::Journal {
     std::lock_guard<std::mutex> lk(mu_);
     return compactions_;
   }
+  void WalkStats(Stats* st) {
+    std::lock_guard<std::mutex> lk(mu_);
+    st->journal_index_walks = walks_;
+    st->journal_index_walk_us = walk_us_;
+    st->journal_index_walk_max_us = walk_max_us_;
+  }
   uint64_t Bytes() {
     std::lock_guard<std::mutex> lk(mu_);
     return offset_;
@@ -293,11 +299,25 @@ class LogStore::Journal {
       next_check_ = offset_ + compact_bytes_ / 4 + kBlockBytes;
       return true;
     };
-    // The kills alone are a lower bound of what compaction keeps, and
-    // counting them is cheap; gathering the retained entries walks the whole
-    // index under the store's mutex.
-    if (written <= 4 * store_->LiveKillCount()) return not_yet();
+    // What compaction keeps is counted, not gathered: gathering walks the
+    // whole index under the store's mutex, which stalls every lookup and
+    // write of the disk for as long, so it happens only when compacting.
+    if (written <= 4 * store_->LiveJournalCount()) return not_yet();
+    const auto t0 = std::chrono::steady_clock::now();
     std::vector<lse::JournalEntry> live = store_->LiveJournalEntries();
+    const uint64_t us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      ++walks_;
+      walk_us_ += us;
+      walk_max_us_ = std::max(walk_max_us_, us);
+    }
+    if (us >= 50000)
+      DFKV_LOG_WARN("lse: " + store_->opt_.dir + ": journal compaction gathered " +
+                    std::to_string(live.size()) + " entries under the store lock in " +
+                    std::to_string(us / 1000) + " ms");
     if (written <= 4 * live.size()) return not_yet();
     store_->Hook("compact.begin");
     const fs::path root(store_->opt_.dir);
@@ -363,6 +383,7 @@ class LogStore::Journal {
   const uint64_t compact_bytes_;
   uint64_t next_check_;
   uint64_t compactions_ = 0;
+  uint64_t walks_ = 0, walk_us_ = 0, walk_max_us_ = 0;
   bool failed_ = false;
   bool stop_ = false;
   std::thread thread_;
@@ -1014,7 +1035,7 @@ bool LogStore::OpenStore() {
           it->second.generation != kv.second.generation)
         continue;
       Entry& e = it->second;
-      e.retain_ttl = std::min(kv.second.retain_ttl, opt_.retain_max_ttl_s);
+      SetRetainTtlLocked(&e, std::min(kv.second.retain_ttl, opt_.retain_max_ttl_s));
       const uint64_t cap = uint64_t(now) + opt_.retain_max_ttl_s;
       const uint32_t until = static_cast<uint32_t>(
           std::min<uint64_t>(kv.second.retain_until, cap));
@@ -1169,6 +1190,7 @@ bool LogStore::ResetToEmpty() {
   tenant_bytes_.clear();
   recovered_kills_.clear();
   live_kills_.clear();
+  retain_entries_ = 0;
   wheel_.clear();
   wheel_entries_ = 0;
   protected_bytes_ = protected_count_ = 0;
@@ -1464,6 +1486,7 @@ void LogStore::EraseEntryLocked(const BlockKey& key) {
     r->second.dest_shadowed = true;
   }
   index_.erase(it);
+  if (e.retain_ttl != 0) --retain_entries_;
   used_bytes_ -= Footprint(e);
   auto t = tenant_bytes_.find(key.tenant_hash);
   if (t != tenant_bytes_.end()) t->second -= e.value_len;
@@ -1508,9 +1531,9 @@ uint64_t LogStore::EnqueueKillLocked(const BlockKey& key, const Location& loc,
   return journal_->Enqueue(e);
 }
 
-size_t LogStore::LiveKillCount() {
+size_t LogStore::LiveJournalCount() {
   std::lock_guard<std::mutex> lk(mu_);
-  size_t n = 0;
+  size_t n = retain_entries_;
   for (const auto& kv : live_kills_) n += kv.second.size();
   return n;
 }
@@ -2811,6 +2834,12 @@ uint64_t LogStore::RetainBudget() const {
   return usable / 100 * opt_.retain_max_pct;
 }
 
+void LogStore::SetRetainTtlLocked(Entry* e, uint32_t ttl) {
+  if (e->retain_ttl == 0 && ttl != 0) ++retain_entries_;
+  if (e->retain_ttl != 0 && ttl == 0) --retain_entries_;
+  e->retain_ttl = ttl;
+}
+
 void LogStore::ProtectLocked(Entry* e) {
   const uint64_t fp = Footprint(*e);
   protected_bytes_ += fp;
@@ -2870,7 +2899,7 @@ uint8_t LogStore::Retain(const BlockKey& key, uint32_t ttl_s, uint8_t mode,
     wheel_[new_until / kWheelTickS].push_back({key, m.generation});
     ++wheel_entries_;
   }
-  m.retain_ttl = eff;
+  SetRetainTtlLocked(&m, eff);
   m.retain_until = new_until;
   // Persisted for a new or raised TTL, and for renewals once the deadline
   // moved far enough that losing it matters; the call does not wait (C17).
@@ -2968,7 +2997,10 @@ LogStore::Stats LogStore::GetStats() const {
   st.preopened = preopened_ != UINT32_MAX ? 1 : 0;
   st.shadows = shadows_.size();
   st.segment_count = static_cast<uint32_t>(segments_.size());
-  if (journal_) st.journal_compactions = journal_->Compactions();
+  if (journal_) {
+    st.journal_compactions = journal_->Compactions();
+    journal_->WalkStats(&st);
+  }
   return st;
 }
 
@@ -3124,6 +3156,13 @@ void LogStore::EngineMetrics(std::vector<EngineMetric>* out) const {
   add("dfkv_lse_journal_integrity_resets_total", "counter",
       "Stores reset to empty after journal damage", st.journal_resets);
   add("dfkv_lse_journal_bytes", "gauge", "Size of the metadata journal", journal_bytes);
+  add("dfkv_lse_journal_index_walks_total", "counter",
+      "Index walks under the store lock to gather a journal compaction",
+      st.journal_index_walks);
+  add("dfkv_lse_journal_index_walk_microseconds_total", "counter",
+      "Time the store lock was held for those index walks", st.journal_index_walk_us);
+  add("dfkv_lse_journal_index_walk_max_microseconds", "gauge",
+      "Longest of those index walks", st.journal_index_walk_max_us);
   add("dfkv_lse_recovery_segments_walked", "gauge", "Segments the last open walked",
       recovery_.segments_walked);
   add("dfkv_lse_recovery_records_rejected", "gauge",

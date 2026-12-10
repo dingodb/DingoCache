@@ -247,3 +247,45 @@ TEST(LogStoreRetention, CompactionKeepsTheRetainEntries) {
   EXPECT_EQ(s.GetRetentionStats().protected_slots, 1u) << "the RETAIN entry was kept";
   fs::remove_all(dir);
 }
+
+// The compaction check counts what compaction keeps instead of gathering it:
+// gathering walks the whole index under the store's mutex (bj11: ~3.4M
+// entries per disk, every 16 MiB of journal, 0.5-1 s stalls), so the index is
+// walked only for a compaction that goes ahead. The count follows retention
+// set on a value and values removed with their retention.
+TEST(LogStoreRetention, TheCompactionCheckWalksTheIndexOnlyToCompact) {
+  const fs::path dir = TestDir("retaincount");
+  auto o = Opts(dir);
+  o.cleaner = false;
+  o.retain_max_pct = 50;
+  o.journal_compact_bytes = 4 * 4096;  // a check every other block
+  bool ok = false;
+  LogStore s(o, &ok);
+  ASSERT_TRUE(ok) << s.StartupError();
+  const uint32_t now = static_cast<uint32_t>(::time(nullptr));
+  for (uint64_t id = 1; id <= 100; ++id) {
+    const std::string v = Val(id, 100);
+    ASSERT_EQ(s.Cache(Key(id), v.data(), v.size()), Status::kOk);
+    ASSERT_EQ(s.Retain(Key(id), 100, 0, now), kProtectedNew);
+  }
+  // Removed with their retention: 50 RETAIN entries fewer, 50 KILLs more.
+  for (uint64_t id = 51; id <= 100; ++id) s.Remove(Key(id));
+  // Journal: 100 RETAIN + 50 KILL written; compaction keeps 50 + 50, so it
+  // goes ahead once more than 400 entries are written.
+  auto raise = [&](uint32_t from, uint32_t to) {
+    for (uint32_t i = from; i < to; ++i) {
+      ASSERT_EQ(s.Retain(Key(1), 100 + i, 0, now), kUpgraded);
+      if (i % 4 == 0) s.Remove(Key(999));  // waits: one block per few raises
+    }
+  };
+  raise(1, 151);  // 300 written
+  EXPECT_EQ(s.GetStats().journal_compactions, 0u);
+  EXPECT_EQ(s.GetStats().journal_index_walks, 0u)
+      << "the index was walked for a compaction that did not go ahead";
+  raise(151, 301);  // 450 written
+  const auto st = s.GetStats();
+  EXPECT_GE(st.journal_compactions, 1u);
+  EXPECT_EQ(st.journal_index_walks, st.journal_compactions)
+      << "every walk gathered a compaction that went ahead";
+  fs::remove_all(dir);
+}
