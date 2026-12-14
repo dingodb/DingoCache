@@ -15,6 +15,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -608,6 +609,45 @@ class DingoFSHiCacheTest(unittest.TestCase):
         self._shape_put(*anchor, "page-up", 0xD4, 0x4D)
         self.assertEqual(self._shape_get(*group, "page-up"),
                          (True, True, kv_b, idx_b))
+
+    def test_close_waits_for_the_renewal_in_flight(self):
+        """__del__ closes the native handle only after the background renewal
+        using it returns; queued renewals are dropped, none starts later."""
+        members, _, _ = self._node("renewclose")
+        st = self._plugin(self._cfg(members),
+                          FakeMlaPool(2, self.PAGE_BYTES, self.PAGE_SIZE))
+        started, release, events = threading.Event(), threading.Event(), []
+
+        def slow_renewal(keys):
+            events.append(("renew", keys))
+            started.set()
+            release.wait(5)
+            events.append(("renewed", keys))
+            return [False] * len(keys)
+
+        st._batch_exist_flat = slow_renewal
+        original_close = st._lib.dfkv_close
+
+        def close(handle):
+            events.append(("close",))
+            return original_close(handle)
+
+        with patch.object(st._lib, "dfkv_close", close):
+            st._renew_async(["a"])
+            self.assertTrue(started.wait(5))
+            st._renew_async(["b"])
+            st._renew_async(["c"])
+            closer = threading.Thread(target=st.__del__)
+            closer.start()
+            closer.join(0.3)
+            self.assertNotIn(("close",), events)
+            release.set()
+            closer.join(5)
+            self.assertFalse(closer.is_alive())
+        self.assertEqual(events, [("renew", ["a"]), ("renewed", ["a"]),
+                                  ("close",)])
+        st._renew_async(["d"])
+        self.assertIsNone(st._renew_q)
 
     def test_per_rank_state_misses_across_tp_sizes(self):
         """A head-split pool (Kimi KDA state) keys each rank's share with the

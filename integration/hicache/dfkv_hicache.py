@@ -1291,6 +1291,10 @@ class DfkvHiCache(HiCacheStorage):
         except Exception:
             pass
         try:
+            self._stop_renewals()
+        except Exception:
+            pass
+        try:
             if getattr(self, "_h", None):
                 self._lib.dfkv_close(self._h)
                 self._h = None
@@ -2722,26 +2726,53 @@ class DfkvHiCache(HiCacheStorage):
         effort: with the queue full the renewal is dropped; the next lookup
         of the prefix renews it."""
         with self._renew_lock:
+            if getattr(self, "_renew_stopped", False):
+                return
             if self._renew_q is None:
                 self._renew_q = queue.Queue(maxsize=self._RENEW_QUEUE_MAX)
-                threading.Thread(target=self._renew_loop, name="dfkv-renew",
-                                 daemon=True).start()
+                self._renew_thread = threading.Thread(
+                    target=self._renew_loop, args=(self._renew_q,),
+                    name="dfkv-renew", daemon=True)
+                self._renew_thread.start()
             q = self._renew_q
         try:
             q.put_nowait(keys)
         except queue.Full:
             self._metrics.on_renew_dropped(len(keys))
 
-    def _renew_loop(self) -> None:
-        q = self._renew_q
+    def _renew_loop(self, q) -> None:
         while True:
             keys = q.get()
+            if keys is None:  # _stop_renewals: the handle is about to close
+                q.task_done()
+                return
             try:
                 self._batch_exist_flat(keys)
             except Exception as e:  # a renewal never stops the next ones
                 self._warn_retain("async renewal", e)
             finally:
                 q.task_done()
+
+    def _stop_renewals(self) -> None:
+        """Stop the renewal worker before the native handle is closed: drop
+        the queued renewals (best effort, as a full queue does) and wait for
+        the one in flight, which uses the handle."""
+        with self._renew_lock:
+            self._renew_stopped = True
+            q, self._renew_q = self._renew_q, None
+            thread = getattr(self, "_renew_thread", None)
+        if q is None:
+            return
+        while True:
+            try:
+                keys = q.get_nowait()
+            except queue.Empty:
+                break
+            q.task_done()
+            self._metrics.on_renew_dropped(len(keys))
+        q.put(None)
+        if thread is not threading.current_thread():
+            thread.join()
 
     def _note_device_host_read_once(self):
         """One-time warning: a host read of device-direct KV loads nothing."""
