@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- HiCache connector (fix): SGLang branches that pass the `HostPoolGroup`
+  itself to `register_mem_pool_host` (the Kunlunxin P800 0517 line; current
+  SGLang passes the group's anchor pool) failed HiCache setup with
+  `pool 'kv' registered again with another layout`: the group's class became
+  pool `kv`'s layout facts, and the v2 registration of the real anchor pool
+  contradicted them. The connector now registers the group's anchor pool, so
+  both registration orders give the same keys. A pool without an
+  `anchor_entry` registers as before.
+
 ## 2.52.1 — 2026-12-11
 
 - Server (LSE, fix): the journal's compaction check walked the whole index

@@ -1519,6 +1519,20 @@ class DfkvHiCache(HiCacheStorage):
                 f"page_size is {declared}; set it to the SGLang --page-size")
 
     def register_mem_pool_host(self, mem_pool_host):
+        # SGLang registers the hybrid stack's anchor pool here
+        # (storage_host_pool = mem_pool_host.anchor_entry.host_pool) and then
+        # every entry, the anchor included, through register_mem_host_pool_v2.
+        # Older SGLang branches (the Kunlunxin P800 0517 line) pass the
+        # HostPoolGroup itself. Its class would become pool "kv"'s layout facts
+        # and contradict the v2 registration of the real anchor pool. Register
+        # the anchor pool, as SGLang does.
+        anchor = getattr(getattr(mem_pool_host, "anchor_entry", None),
+                         "host_pool", None)
+        if anchor is not None:
+            _log.info("dfkv: primary host pool is a %s; registering its "
+                      "anchor pool %s", type(mem_pool_host).__name__,
+                      type(anchor).__name__)
+            mem_pool_host = anchor
         self._check_pool_dcp(mem_pool_host, "HiCache primary host pool")
         self._check_pool_page_size(mem_pool_host)
         self._note_stage_layers(mem_pool_host)

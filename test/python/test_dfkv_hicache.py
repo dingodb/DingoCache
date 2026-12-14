@@ -215,6 +215,22 @@ class FakeTupleNoneAnchorPool:
         return (None, None)
 
 
+class HostPoolGroup:
+    """Stand-in for SGLang's HostPoolGroup (the class name is part of a pool's
+    layout facts): entries of named host pools, one of them the primary index
+    anchor, whose layout and page meta the group forwards."""
+
+    def __init__(self, entries):
+        self.entries = entries
+        self.anchor_entry = next(
+            (e for e in entries if e.is_primary_index_anchor), entries[0])
+        self.page_size = self.anchor_entry.host_pool.page_size
+        self.layout = getattr(self.anchor_entry.host_pool, "layout", None)
+
+    def get_page_buffer_meta(self, host_indices):
+        return self.anchor_entry.host_pool.get_page_buffer_meta(host_indices)
+
+
 def _unused_tcp_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -543,6 +559,55 @@ class DingoFSHiCacheTest(unittest.TestCase):
         other = self._shape(members, tp_rank=0, tp_size=1,
                             revision="glm-shared-other-quant")
         self.assertFalse(self._shape_get(*other, "page-a")[0])
+
+    # --- a HostPoolGroup passed as the primary pool (Kunlunxin 0517 SGLang) ---
+    def _group_stack(self, members, *, as_group):
+        """The anchor+indexer stack of a DSA model (GLM-5.3), registered the
+        way SGLang does (anchor pool first, then every entry through v2) or the
+        way the Kunlunxin P800 0517 branch does (the HostPoolGroup itself
+        first, then every entry through v2)."""
+        cfg = self._cfg(members, tp_rank=0, tp_size=1, model="glm-5.3-int4")
+        kv = FakeMlaPool(2, self.PAGE_BYTES, self.PAGE_SIZE)
+        indexer = FakeDSAIndexerPool(2, 1024, self.PAGE_SIZE)
+        group = HostPoolGroup([
+            SimpleNamespace(name="kv", host_pool=kv,
+                            is_primary_index_anchor=True),
+            SimpleNamespace(name="indexer", host_pool=indexer,
+                            is_primary_index_anchor=False),
+        ])
+        st = dfkv_hicache.DfkvHiCache(cfg, cfg.extra_config)
+        st.register_mem_pool_host(group if as_group else kv)
+        for entry in group.entries:
+            st.register_mem_host_pool_v2(entry.host_pool, entry.name)
+        return st, kv, indexer
+
+    def test_host_pool_group_primary_registers_its_anchor_pool(self):
+        members, _, _ = self._node("klxgroup")
+        st, kv, _ = self._group_stack(members, as_group=True)
+        self.assertIs(st.mem_pool_host, kv)
+        self.assertEqual(st._host_layout_facts["kv"][0],
+                         ("class", "FakeMlaPool"))
+
+    def test_host_pool_group_primary_shares_objects_with_anchor_primary(self):
+        """Both registration orders name the same objects: what one writes the
+        other reads, byte for byte, in the KV and in the indexer pool."""
+        members, _, _ = self._node("klxgroupshare")
+        group = self._group_stack(members, as_group=True)
+        anchor = self._group_stack(members, as_group=False)
+        self.assertEqual(group[0]._host_layout_facts,
+                         anchor[0]._host_layout_facts)
+        self.assertEqual(group[0]._pool_component_names,
+                         anchor[0]._pool_component_names)
+        kv_a = bytes([0xC3]) * self.PAGE_BYTES
+        idx_a = bytes([0x3C]) * 1024
+        self._shape_put(*group, "page-klx", 0xC3, 0x3C)
+        self.assertEqual(self._shape_get(*anchor, "page-klx"),
+                         (True, True, kv_a, idx_a))
+        kv_b = bytes([0xD4]) * self.PAGE_BYTES
+        idx_b = bytes([0x4D]) * 1024
+        self._shape_put(*anchor, "page-up", 0xD4, 0x4D)
+        self.assertEqual(self._shape_get(*group, "page-up"),
+                         (True, True, kv_b, idx_b))
 
     def test_per_rank_state_misses_across_tp_sizes(self):
         """A head-split pool (Kimi KDA state) keys each rank's share with the
