@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.52.2 — 2026-12-14
+
 - HiCache connector (fix): SGLang branches that pass the `HostPoolGroup`
   itself to `register_mem_pool_host` (the Kunlunxin P800 0517 line; current
   SGLang passes the group's anchor pool) failed HiCache setup with
