@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.52.3 — 2026-12-14
+
 - HiCache connector (fix): closing a connector (`__del__`) closed the native
   handle while the `batch_exists_v2` renewal worker (2.52.1) could still be
   using it: a renewal in flight, or one still queued, then ran on the closed
@@ -11,6 +13,9 @@
 
 ## 2.52.2 — 2026-12-14
 
+- Not released: tag `v2.52.2` exists, but its Release workflow failed on
+  the renewal-worker crash fixed in 2.52.3 and published no assets. 2.52.3
+  carries every change listed here.
 - HiCache connector (fix): SGLang branches that pass the `HostPoolGroup`
   itself to `register_mem_pool_host` (the Kunlunxin P800 0517 line; current
   SGLang passes the group's anchor pool) failed HiCache setup with
