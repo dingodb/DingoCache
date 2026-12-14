@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- HiCache connector (fix): closing a connector (`__del__`) closed the native
+  handle while the `batch_exists_v2` renewal worker (2.52.1) could still be
+  using it: a renewal in flight, or one still queued, then ran on the closed
+  handle, and the process died. Closing now drops the queued renewals and
+  waits for the one in flight before the handle is closed; no renewal starts
+  after that.
+
 ## 2.52.2 — 2026-12-14
 
 - HiCache connector (fix): SGLang branches that pass the `HostPoolGroup`
