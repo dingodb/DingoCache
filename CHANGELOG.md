@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- HiCache releases idle renewal and statistics workers when the connector
+  is collected. After draining foreground requests, callers can also use
+  `close()` to wait for background I/O before freeing the native client.
+  Renewals discarded during shutdown count toward `renew_dropped_keys`.
+
 ## 2.52.3 — 2026-12-14
 
 - HiCache connector (fix): closing a connector (`__del__`) closed the native

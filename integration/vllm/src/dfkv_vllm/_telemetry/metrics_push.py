@@ -51,6 +51,7 @@ from urllib.parse import urlsplit
 from typing import Any, Optional
 
 from . import config
+from dfkv_common.background import SKIP_SNAPSHOT, SnapshotPoller
 from dfkv_common.client_metrics import CLIENT_METRIC_SPECS, parse_snapshot
 
 # Latency histogram bucket boundaries (seconds); same family the SGLang plugin
@@ -946,7 +947,7 @@ def parse_client_status(text: str) -> list:
     return out
 
 
-class PeerLatencyPoller:
+class PeerLatencyPoller(SnapshotPoller):
     """Poll one complete C snapshot off-path and forward bounded metrics.
 
     Per-peer averages are windowed; peer sum/count, operations, dedup, and
@@ -956,16 +957,17 @@ class PeerLatencyPoller:
     """
 
     def __init__(self, get_text, recorder, interval_s=10.0):
+        super().__init__("dfkv-peer-latency", interval_s)
         self._get_text = get_text
         self._rec = recorder
-        self._interval = float(interval_s)
         self._last = {}  # peer -> (sum, count) at the previous poll
-        self._stop = threading.Event()
-        self._thread = None
 
     def poll_once(self):
         try:
-            text = self._get_text() or ""
+            text = self._get_text()
+            if text is SKIP_SNAPSHOT:
+                return {}
+            text = text or ""
             client_ops = parse_client_ops(text)
             dedup = parse_client_dedup(text)
             status = parse_client_status(text)
@@ -1006,30 +1008,6 @@ class PeerLatencyPoller:
             self._rec.record_client_poll(False)
             raise
 
-    def _loop(self):
-        while not self._stop.wait(self._interval):
-            try:
-                self.poll_once()
-            except Exception:
-                pass  # never let a transient snapshot error kill the thread
-
-    def start(self):
-        if self._interval <= 0:
-            return
-        try:
-            self.poll_once()
-        except Exception:
-            pass
-        self._thread = threading.Thread(target=self._loop, name="dfkv-peer-latency",
-                                        daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-            self._thread = None
-
 
 _peer_poller = None
 
@@ -1041,9 +1019,12 @@ def start_peer_latency_poller(get_text, interval_s=10.0):
     global _peer_poller
     if not _recorder.enabled:
         return None
-    _peer_poller = PeerLatencyPoller(get_text, _recorder, interval_s)
-    _peer_poller.start()
-    return _peer_poller
+    poller = PeerLatencyPoller(get_text, _recorder, interval_s)
+    _peer_poller = poller
+    # Another connector can replace the global during the first snapshot.
+    # Each caller must stop the reader that borrows its own handle.
+    poller.start()
+    return poller
 
 
 def is_enabled() -> bool:

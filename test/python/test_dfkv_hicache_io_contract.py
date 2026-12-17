@@ -6,13 +6,16 @@ in for libdfkv and small stubs for the SGLang pools the connector is handed.
 
 import contextlib
 import ctypes
+import gc
 import os
+import subprocess
 import sys
 import threading
 import time
 import types
 import unittest
 import unittest.mock
+import weakref
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -46,6 +49,9 @@ class _FakeLib:
     def dfkv_max_sg_segs(self, _handle):
         return 4
 
+    def dfkv_close(self, _handle):
+        pass
+
     def dfkv_batch_get(self, _handle, _keys, _lens, _ptrs, _sizes, n, out):
         self.gets += 1
         for i in range(n):
@@ -56,6 +62,7 @@ class _FakeLib:
 def _plugin(**attrs):
     """A DfkvHiCache with only what a unit needs (no client opened)."""
     st = object.__new__(dfkv_hicache.DfkvHiCache)
+    st._renew_lock = threading.Lock()
     st.model = "m"
     st.tp_rank = 0
     st.tp_size = 1
@@ -630,6 +637,215 @@ class ExistsV2Window(unittest.TestCase):
         self.assertEqual(res.restorable_prefix_pages, [4, 10])
 
 
+class RenewalShutdown(unittest.TestCase):
+    def test_instances_do_not_share_the_submission_lock(self):
+        # Allocation under this lock can trigger another client's __del__.
+        cfg = HiCacheStorageConfig(
+            tp_rank=0, tp_size=1, is_mla_model=True, model_name="renew-lock",
+            extra_config={"members": "n0=127.0.0.1:1", "interface_v1": 1,
+                          "model_revision": "rev", "client_stats_poll_s": 0,
+                          "peer_latency_poll_s": 0})
+        with unittest.mock.patch.dict(os.environ, DFKV_CLIENT_NODE_DEDUP="0"), \
+                unittest.mock.patch.object(dfkv_hicache, "_load_lib", return_value=_OpenOnlyLib()):
+            first = dfkv_hicache.DfkvHiCache(cfg)
+            self.addCleanup(first.close)
+            second = dfkv_hicache.DfkvHiCache(cfg)
+            self.addCleanup(second.close)
+        self.assertIsNot(first._renew_lock, second._renew_lock)
+
+    def test_failed_worker_start_still_allows_close(self):
+        st = _plugin()
+        closed = []
+        st._lib.dfkv_close = closed.append
+        with unittest.mock.patch.object(threading.Thread, "start",
+                                        side_effect=RuntimeError("no threads")):
+            with self.assertRaisesRegex(RuntimeError, "no threads"):
+                st._renew_async(["a"])
+        st.close()
+        self.assertEqual(closed, [1])
+
+    def test_last_reference_during_renewal(self):
+        started, release, closed = (threading.Event() for _ in range(3))
+
+        def renew(keys):
+            started.set()
+            release.wait(5)
+
+        st = _plugin(_batch_exist_flat=renew)
+        st._lib.dfkv_close = lambda h: closed.set()
+        st._renew_async(["a"])
+        worker = st._renew_thread
+        self.assertTrue(started.wait(5))
+        ref = weakref.ref(st)
+        del st
+        self.assertFalse(closed.is_set())
+        release.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(closed.wait(5))
+        self.assertIsNone(ref())
+
+    def test_submit_overlapping_close(self):
+        renewed = []
+        st = _plugin(_batch_exist_flat=renewed.append)
+        st._renew_async(["first"])
+        q, worker = st._renew_q, st._renew_thread
+        q.join()
+        closing = threading.Event()
+        put = q.put_nowait
+
+        def shutdown():
+            closing.set()
+            st.close()
+
+        stop = threading.Thread(target=shutdown)
+
+        def paused_put(keys):
+            # If the producer released the lock early, force shutdown to
+            # finish before enqueue. Otherwise shutdown must wait for it.
+            locked = st._renew_lock.locked()
+            stop.start()
+            self.assertTrue(closing.wait(5))
+            if not locked:
+                stop.join(5)
+            put(keys)
+
+        keys = ["a", "b"]
+        with unittest.mock.patch.object(q, "put_nowait", paused_put):
+            st._renew_async(keys)
+        stop.join(5)
+        self.assertFalse(stop.is_alive() or worker.is_alive())
+        self.assertEqual((q.qsize(), q.unfinished_tasks), (0, 0))
+        dropped = st._metrics.snapshot()["renew_dropped_keys"]
+        self.assertIn((renewed, dropped),
+                      [([["first"], keys], 0), ([["first"]], 2)])
+
+    def test_metrics_failure_does_not_interrupt_shutdown(self):
+        started, release = threading.Event(), threading.Event()
+
+        def renew(keys):
+            started.set()
+            release.wait(5)
+
+        def fail_report(n):
+            release.set()
+            raise OSError("metrics unavailable")
+
+        st = _plugin(_batch_exist_flat=renew)
+        st._metrics.on_renew_dropped = fail_report
+        st._renew_async(["in flight"])
+        self.assertTrue(started.wait(5))
+        st._renew_async(["pending"])
+        with self.assertLogs("dfkv_hicache", level="ERROR"):
+            st.close()
+        self.assertFalse(st._renew_thread.is_alive())
+        self.assertIsNone(st._h)
+
+    def test_queue_full_and_shutdown_count_each_dropped_key_once(self):
+        running, release = threading.Event(), threading.Event()
+        renewed = []
+
+        def renew(keys):
+            renewed.append(keys)
+            running.set()
+            release.wait(5)
+
+        st = _plugin(_batch_exist_flat=renew, _RENEW_QUEUE_MAX=1)
+        st._renew_async(["in flight"])
+        q = st._renew_q
+        drained = threading.Event()
+        stop = threading.Thread(target=st.close)
+        try:
+            self.assertTrue(running.wait(5))
+            st._renew_async(["queued"])
+            st._renew_async(["full1", "full2"])
+            self.assertEqual(st._metrics.snapshot()["renew_dropped_keys"], 2)
+            count = st._metrics.on_renew_dropped
+
+            def record_drop(n):
+                count(n)
+                drained.set()
+
+            st._metrics.on_renew_dropped = record_drop
+            stop.start()
+            self.assertTrue(drained.wait(5))
+            self.assertTrue(stop.is_alive())
+        finally:
+            release.set()
+        stop.join(5)
+        self.assertFalse(stop.is_alive())
+        self.assertEqual(st._metrics.snapshot()["renew_dropped_keys"], 3)
+        st._renew_async(["late1", "late2"])
+        self.assertEqual(st._metrics.snapshot()["renew_dropped_keys"], 5)
+        self.assertIsNone(st._renew_q)
+        self.assertEqual((q.qsize(), q.unfinished_tasks), (0, 0))
+        self.assertEqual(renewed, [["in flight"]])
+
+    def test_only_first_close_drains_inflight_renewal(self):
+        started, release, stopping = (threading.Event() for _ in range(3))
+        closed = []
+
+        def renew(keys):
+            started.set()
+            release.wait(5)
+
+        st = _plugin(_batch_exist_flat=renew)
+        st._lib.dfkv_close = closed.append
+        st._renew_async(["in flight"])
+        self.assertTrue(started.wait(2))
+        st._renew_async(["queued"])
+        st._metrics.on_renew_dropped = lambda keys: stopping.set()
+        first = threading.Thread(target=st.close, daemon=True)
+        again = threading.Thread(target=st.close, daemon=True)
+        try:
+            first.start()
+            self.assertTrue(stopping.wait(2))
+            again.start()
+            again.join(1)
+            self.assertFalse(again.is_alive())
+            self.assertTrue(first.is_alive())
+            self.assertEqual(closed, [])
+        finally:
+            release.set()
+            first.join(2)
+            if again.ident is not None:
+                again.join(2)
+        st.close()
+        self.assertFalse(first.is_alive() or st._renew_thread.is_alive())
+        self.assertEqual(closed, [1])
+
+    def test_close_owner_can_reenter_during_cleanup(self):
+        st = _plugin()
+        events = []
+
+        def close_trace():
+            st.close()
+            events.append("trace closed")
+
+        st._replay_trace = types.SimpleNamespace(close=close_trace)
+        st._lib.dfkv_close = lambda h: events.append("client closed")
+        closer = threading.Thread(target=st.close, daemon=True)
+        closer.start()
+        closer.join(2)
+        self.assertFalse(closer.is_alive(), "close waited for itself")
+        self.assertEqual(events, ["trace closed", "client closed"])
+
+    def test_interrupted_close_does_not_repeat_native_release(self):
+        st = _plugin()
+        closed = []
+
+        def close_handle(handle):
+            closed.append(handle)
+            raise KeyboardInterrupt
+
+        st._lib.dfkv_close = close_handle
+        with self.assertRaises(KeyboardInterrupt):
+            st.close()
+        st.close()
+        self.assertEqual(closed, [1])
+        self.assertIsNone(st._h)
+
+
 class ExtraConfigValidation(unittest.TestCase):
     """extra_config checks that fail startup instead of serving under a
     wrong identity or crashing with an unrelated message."""
@@ -701,6 +917,351 @@ class _OpenOnlyLib:
 
     def dfkv_version(self, *_a):
         return b"0.0.0"
+
+
+class BackgroundLifetime(unittest.TestCase):
+    def test_unconfirmed_worker_exit_never_frees_the_handle(self):
+        st = _plugin(_batch_exist_flat=lambda keys: None)
+        closed = []
+        st._lib.dfkv_close = closed.append
+        st._renew_async(["a"])
+        with unittest.mock.patch.object(st._renew_thread, "wait_for_exit",
+                                        return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "worker did not exit"):
+                st.close()
+        st._renew_thread.join(2)
+        st.close()
+        self.assertFalse(st._renew_thread.is_alive())
+        self.assertEqual(closed, [])
+        self.assertIsNotNone(st._h)
+
+    def test_shutdown_skips_polls_without_reporting_snapshot_failures(self):
+        metrics = dfkv_hicache._push_metrics
+        recorder = unittest.mock.Mock()
+        cfg = HiCacheStorageConfig(
+            tp_rank=0, tp_size=1, is_mla_model=True, model_name="shutdown",
+            extra_config={"members": "n0=127.0.0.1:1", "interface_v1": 1,
+                          "model_revision": "rev", "client_stats_poll_s": 60,
+                          "peer_latency_poll_s": 0})
+
+        def peer_poller(snapshot, interval):
+            return metrics.PeerLatencyPoller(snapshot, recorder, interval)
+
+        with unittest.mock.patch.dict(os.environ, DFKV_CLIENT_NODE_DEDUP="0"), \
+                unittest.mock.patch.object(dfkv_hicache, "_load_lib", return_value=_OpenOnlyLib()), \
+                unittest.mock.patch.object(metrics, "start_peer_latency_poller", peer_poller), \
+                unittest.mock.patch.object(dfkv_hicache, "_read_snapshot") as read:
+            read.return_value = "dfkv_client_ops_served_total 1\n"
+            st = dfkv_hicache.DfkvHiCache(cfg)
+            self.addCleanup(st.close)
+            stats, peer = st._poller, st._peer_lat_poller
+            assert stats is not None and peer is not None
+            peer.poll_once()
+            recorder.record_client_poll.assert_called_once_with(True)
+            health = stats.health()
+            read.reset_mock()
+            recorder.reset_mock()
+            # Force a tick after close has been claimed but before either
+            # poller receives its stop request.
+            request_stop = stats.request_stop
+            ticks = []
+
+            def tick_before_stop():
+                if not ticks:
+                    ticks.append(True)
+                    stats._poll()
+                    peer._poll()
+                request_stop()
+
+            with unittest.mock.patch.object(stats, "request_stop", tick_before_stop):
+                st.close()
+            self.assertTrue(ticks)
+            read.assert_not_called()
+            self.assertEqual(stats.health(), health)
+            recorder.record_client_poll.assert_not_called()
+
+    def test_worker_timeout_includes_thread_teardown(self):
+        draining, release = threading.Event(), threading.Event()
+
+        class SlowExit(dfkv_hicache.ClientWorker):
+            def run(self):
+                super().run()
+                # As with thread-local destructors, the work is finished
+                # but the thread itself has not exited yet.
+                draining.set()
+                release.wait(2)
+
+        worker = SlowExit(daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(draining.wait(2))
+            self.assertFalse(worker.wait_for_exit(0.01))
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertTrue(worker.wait_for_exit(0))
+
+    def test_finalizing_does_not_free_busy_client_or_wait_for_a_closer(self):
+        for mode in ("renewal", "snapshot", "pending"):
+            with self.subTest(mode=mode):
+                busy, release, stopping = (threading.Event() for _ in range(3))
+                closed = []
+
+                def use_handle(*args):
+                    if threading.current_thread() is not threading.main_thread():
+                        busy.set()
+                        release.wait(5)
+                    return ""
+
+                st = _plugin(_batch_exist_flat=use_handle)
+                st._lib.dfkv_close = closed.append
+                if mode == "snapshot":
+                    st._poller = dfkv_hicache._ClientStatsPoller(use_handle, 0, 0.005)
+                    st._poller.start()
+                else:
+                    st._renew_async(["a"])
+                owner = None
+                try:
+                    self.assertTrue(busy.wait(2))
+                    if mode == "pending":
+                        wait = st._renew_thread.wait_for_exit
+
+                        def wait_for_exit():
+                            stopping.set()
+                            return wait()
+
+                        with unittest.mock.patch.object(st._renew_thread, "wait_for_exit",
+                                                        wait_for_exit):
+                            owner = threading.Thread(target=st.close, daemon=True)
+                            owner.start()
+                            self.assertTrue(stopping.wait(2))
+                    finished = threading.Event()
+
+                    def finalize():
+                        st.close()
+                        finished.set()
+
+                    with unittest.mock.patch.object(sys, "is_finalizing", return_value=True):
+                        finalizer = threading.Thread(target=finalize, daemon=True)
+                        finalizer.start()
+                        finalizer.join(1)
+                        self.assertTrue(finished.is_set())
+                        self.assertEqual(closed, [])
+                        self.assertIsNotNone(st._h)
+                finally:
+                    release.set()
+                    if owner is not None:
+                        owner.join(2)
+                    st.close()
+                self.assertEqual(closed, [1])
+
+    def test_shutdown_from_inside_snapshot_defers_close_until_return(self):
+        st = _plugin()
+        events = []
+        st._lib.dfkv_close = lambda h: events.append("close")
+
+        def snapshot():
+            if threading.current_thread() is not threading.main_thread():
+                st.close()
+                events.append("read_complete")
+            return "dfkv_client_ops_served_total 1\n"
+
+        poller = st._poller = dfkv_hicache._ClientStatsPoller(snapshot, 0, 0.01)
+        poller.start()
+        worker = poller._thread
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(events, ["read_complete", "close"])
+        st.close()
+        self.assertIsNone(st._h)
+
+    def test_last_reference_releases_background_workers(self):
+        env = unittest.mock.patch.dict(os.environ, DFKV_CLIENT_NODE_DEDUP="0")
+        env.start()
+        self.addCleanup(env.stop)
+        for renew, stats in ((False, False), (True, False), (False, True),
+                             (True, True)):
+            with self.subTest(renew=renew, stats=stats):
+                cfg = HiCacheStorageConfig(
+                    tp_rank=0, tp_size=1, is_mla_model=True, model_name="gc",
+                    extra_config={"members": "n0=127.0.0.1:1", "interface_v1": 1,
+                                  "model_revision": "rev", "peer_latency_poll_s": 0,
+                                  "client_stats_poll_s": 60 if stats else 0})
+                lib = _OpenOnlyLib()
+                closed = []
+                lib.dfkv_close = closed.append
+                with unittest.mock.patch.object(dfkv_hicache, "_load_lib",
+                                                return_value=lib):
+                    st = dfkv_hicache.DfkvHiCache(cfg)
+                threads = [st._poller._thread] if stats else []
+                if renew:
+                    st._batch_exist_flat = lambda keys: [True] * len(keys)
+                    st._renew_async([b"key"])
+                    st._renew_q.join()
+                    threads.append(st._renew_thread)
+                ref = weakref.ref(st)
+                del st
+                gc.collect()
+                try:
+                    for thread in threads:
+                        thread.join(1)
+                        self.assertFalse(thread.is_alive())
+                    self.assertIsNone(ref())
+                    self.assertEqual([h.value for h in closed], [0xBEEF])
+                finally:
+                    if ref() is not None:
+                        ref().close()
+
+    def test_close_waits_for_both_snapshot_readers(self):
+        reading, release = threading.Event(), threading.Event()
+        events = []
+
+        def snapshot():
+            if threading.current_thread() is not threading.main_thread():
+                events.append("reading")
+                reading.set()
+                release.wait(10)
+                events.append("read_complete")
+                raise RuntimeError("snapshot failed")
+            return "dfkv_client_ops_served_total 1\n"
+
+        for peer in (False, True):
+            with self.subTest(peer=peer):
+                events.clear()
+                reading.clear()
+                release.clear()
+                st = _plugin()
+                st._lib.dfkv_close = lambda h: events.append("close")
+                if peer:
+                    metrics = dfkv_hicache._push_metrics
+                    poller = metrics.PeerLatencyPoller(snapshot, metrics._NoopRecorder(), 0.01)
+                    st._peer_lat_poller = poller
+                else:
+                    poller = dfkv_hicache._ClientStatsPoller(snapshot, 0, 0.01)
+                    st._poller = poller
+                poller.start()
+                worker = poller._thread
+                closer = threading.Thread(target=st.close)
+                try:
+                    self.assertTrue(reading.wait(5))
+                    closer.start()
+                    self.assertTrue(poller._stop.wait(5))
+                    closer.join(2.2)
+                    self.assertIs(poller._thread, worker)
+                    self.assertEqual(events, ["reading"])
+                finally:
+                    release.set()
+                    worker.join(5)
+                    if closer.ident is not None:
+                        closer.join(5)
+                self.assertFalse(worker.is_alive() or closer.is_alive())
+                st.close()
+                self.assertEqual(events, ["reading", "read_complete", "close"])
+                self.assertIsNone(st._h)
+
+    def test_reentrant_close_from_worker_does_not_deadlock(self):
+        st = _plugin()
+        events = []
+        st._lib.dfkv_close = lambda h: events.append("close")
+
+        def snapshot():
+            if threading.current_thread() is not threading.main_thread():
+                st.close()
+                st.close()
+                events.append("read_complete")
+            return "dfkv_client_ops_served_total 1\n"
+
+        poller = st._poller = dfkv_hicache._ClientStatsPoller(snapshot, 0, 0.01)
+        poller.start()
+        worker = poller._thread
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(events, ["read_complete", "close"])
+        self.assertIsNone(st._h)
+
+    def test_last_reference_releases_peer_latency_poller(self):
+        metrics = dfkv_hicache._push_metrics
+        metrics._reset_for_test()
+        self.addCleanup(metrics._reset_for_test)
+        env = unittest.mock.patch.dict(os.environ, DFKV_CLIENT_NODE_DEDUP="0")
+        env.start()
+        self.addCleanup(env.stop)
+
+        class _EnabledNoopRecorder(metrics._NoopRecorder):
+            enabled = True
+
+            def shutdown(self, flush=True):
+                pass
+
+        metrics._configured = True
+        metrics._recorder = _EnabledNoopRecorder()
+        cfg = HiCacheStorageConfig(
+            tp_rank=0, tp_size=1, is_mla_model=True, model_name="gc-peer",
+            extra_config={"members": "n0=127.0.0.1:1", "interface_v1": 1,
+                          "model_revision": "rev", "peer_latency_poll_s": 60,
+                          "client_stats_poll_s": 0})
+        lib = _OpenOnlyLib()
+        closed = []
+        lib.dfkv_close = closed.append
+        with unittest.mock.patch.object(dfkv_hicache, "_load_lib",
+                                        return_value=lib):
+            st = dfkv_hicache.DfkvHiCache(cfg)
+        peer_thread = st._peer_lat_poller._thread
+        self.assertIsNotNone(peer_thread)
+        self.assertIs(metrics._peer_poller, st._peer_lat_poller)
+        ref = weakref.ref(st)
+        del st
+        gc.collect()
+        try:
+            peer_thread.join(1)
+            self.assertFalse(peer_thread.is_alive())
+            self.assertIsNone(ref())
+            self.assertEqual([h.value for h in closed], [0xBEEF])
+        finally:
+            if ref() is not None:
+                ref().close()
+
+    def test_process_exit_does_not_hang_with_live_background_workers(self):
+        common = os.path.join(HERE, "..", "..", "integration", "common", "src")
+        hicache = os.path.join(HERE, "..", "..", "integration", "hicache")
+        script = """
+import ctypes, os, unittest.mock
+import dfkv_hicache
+from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
+
+class _Lib:
+    def dfkv_open_v2(self, *_a):
+        return ctypes.c_void_p(0xBEEF)
+    def dfkv_transport_mode(self, *_a):
+        return b"tcp"
+    def dfkv_close(self, *_a):
+        return None
+    def dfkv_version(self, *_a):
+        return b"0.0.0"
+
+os.environ["DFKV_CLIENT_NODE_DEDUP"] = "0"
+cfg = HiCacheStorageConfig(
+    tp_rank=0, tp_size=1, is_mla_model=True, model_name="exit-gc",
+    extra_config={"members": "n0=127.0.0.1:1", "interface_v1": 1,
+                  "model_revision": "rev", "peer_latency_poll_s": 0,
+                  "client_stats_poll_s": 0.01})
+with unittest.mock.patch.object(dfkv_hicache, "_load_lib", return_value=_Lib()):
+    st = dfkv_hicache.DfkvHiCache(cfg)
+st._batch_exist_flat = lambda keys: [True] * len(keys)
+st._renew_async([b"key"])
+st._renew_q.join()
+st._self_cycle = st
+"""
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join([HERE, hicache, common])
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class DpAttentionKeysAreShared(unittest.TestCase):

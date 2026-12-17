@@ -40,6 +40,7 @@ exist_v2_hit_pages_total / exist_v2_probe_pages_total.
 import threading
 import time
 
+from dfkv_common.background import SKIP_SNAPSHOT, SnapshotPoller
 from dfkv_common.client_metrics import CLIENT_METRIC_SPECS, SnapshotDelta
 
 try:
@@ -114,7 +115,7 @@ _SPECS = [
     # reads; each such key is rewritten once per process. A steady rise means
     # two layouts share a namespace.
     ("length_mismatch_keys", "dfkv_hicache_length_mismatch_keys_total", "keys a read found stored with another length"),
-    ("renew_dropped_keys", "dfkv_hicache_renew_dropped_keys_total", "keys whose background renewal was dropped (queue full)"),
+    ("renew_dropped_keys", "dfkv_hicache_renew_dropped_keys_total", "keys whose background renewal was dropped (queue full or shutdown)"),
 ]
 
 # Prometheus Counters are process-global singletons (re-creating the same name
@@ -349,21 +350,19 @@ if _HAVE_NATIVE_PROM:
         _NATIVE_POLL_PROM = {}
 
 
-class ClientStatsPoller:
+class ClientStatsPoller(SnapshotPoller):
     """Mirror every allow-listed native client metric off the request path."""
 
     def __init__(self, get_text, tp_rank, interval_s=10.0):
+        super().__init__("dfkv-client-stats", interval_s)
         self._get_text = get_text
         self._rank = str(int(tp_rank))
-        self._interval = float(interval_s)
         self._mirror = SnapshotDelta()
         self._health = {
             "success": 0,
             "timestamp_seconds": 0.0,
             "errors_total": 0,
         }
-        self._stop = threading.Event()
-        self._thread = None
 
     def _record_failure(self):
         self._health["success"] = 0
@@ -374,7 +373,9 @@ class ClientStatsPoller:
 
     def poll_once(self):
         try:
-            text = self._get_text() or ""
+            text = self._get_text()
+            if text is SKIP_SNAPSHOT:
+                return
             if not text:
                 raise RuntimeError("empty dfkv client metrics snapshot")
             updates = self._mirror.prepare(text)
@@ -407,27 +408,3 @@ class ClientStatsPoller:
 
     def health(self):
         return dict(self._health)
-
-    def _loop(self):
-        while not self._stop.wait(self._interval):
-            try:
-                self.poll_once()
-            except Exception:
-                pass  # failure is exported; never kill the poll thread
-
-    def start(self):
-        if self._interval <= 0:
-            return
-        try:
-            self.poll_once()
-        except Exception:
-            pass
-        self._thread = threading.Thread(target=self._loop,
-                                        name="dfkv-client-stats", daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-            self._thread = None
