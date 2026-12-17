@@ -9,6 +9,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -714,6 +715,7 @@ class _ExistLib:
 
 def _dummy_connector(writer, namespace=b"connector-prefix-test"):
     connector = object.__new__(dfkv_hicache.DfkvHiCache)
+    connector._renew_lock = threading.Lock()
     connector.tp_size = 2
     connector.tp_rank = 1
     connector.is_mla = True

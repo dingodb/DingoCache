@@ -26,6 +26,7 @@ import os
 import queue
 import sys
 import time
+import weakref
 from typing import List, Optional
 
 from sglang.srt.mem_cache.hicache_storage import HiCacheStorage, HiCacheStorageConfig
@@ -44,6 +45,7 @@ from dfkv_common import (
     shard_key_affixes,
 )
 from dfkv_common import cabi as dfkv_cabi
+from dfkv_common.background import SKIP_SNAPSHOT, ClientWorker
 from dfkv_common.client_metrics import read_native_snapshot
 from dfkv_common.block_size import get_max_block_bytes, validate_object_sizes
 from dfkv_common.config_check import validate_extra_config
@@ -872,6 +874,8 @@ class DfkvHiCache(HiCacheStorage):
     _replay_trace = None  # tests constructed without __init__ also stay disabled
     _retain_tls = threading.local()
     _pending_retain = None
+    _closed = False
+    _renew_thread = None
 
     # DCP L3 admission. SGLang builds that gate HiCache L3 under DCP accept a
     # 'dynamic' backend only when its class declares this (read before any
@@ -882,6 +886,7 @@ class DfkvHiCache(HiCacheStorage):
     supports_dcp_storage = True
 
     def __init__(self, storage_config: HiCacheStorageConfig, kwargs: Optional[dict] = None):
+        self._renew_lock = threading.Lock()
         cfg = (kwargs or {}) or (getattr(storage_config, "extra_config", None) or {})
         self.cfg = cfg
         # Enforce the zero-copy deploy contract. SGLang's cache_controller only
@@ -1241,9 +1246,18 @@ class DfkvHiCache(HiCacheStorage):
             poll_s = float(poll_s)
         except (TypeError, ValueError):
             poll_s = 10.0
+        # A sleeping poller (including the process-global peer poller) must
+        # not keep its connector alive. Pin it only for the native read.
+        owner = weakref.ref(self)
+
+        def snapshot():
+            client = owner()
+            if client is None or client._closed:
+                return SKIP_SNAPSHOT
+            return _read_snapshot(client._lib, client._h)
+
         if poll_s > 0:
-            self._poller = _ClientStatsPoller(
-                lambda: _read_snapshot(self._lib, self._h), self.tp_rank, poll_s)
+            self._poller = _ClientStatsPoller(snapshot, self.tp_rank, poll_s)
             self._poller.start()
         # Per-cache-node latency: parse the same snapshot and push avg/max per peer
         # over OTLP (no-op unless metrics enabled). Off the request path.
@@ -1251,7 +1265,7 @@ class DfkvHiCache(HiCacheStorage):
             cfg, "peer_latency_poll_s", _tcfg.ENV_PEER_POLL_S,
             poll_s if poll_s > 0 else 10.0))
         self._peer_lat_poller = _push_metrics.start_peer_latency_poller(
-            lambda: _read_snapshot(self._lib, self._h), peer_poll_s)
+            snapshot, peer_poll_s)
         # Optional prefix evidence is configured once, after all real physical
         # coordinates and the binary namespace are known. No request reads env.
         self._replay_trace = _ReplayTraceWriter.from_env(
@@ -1267,44 +1281,64 @@ class DfkvHiCache(HiCacheStorage):
                 "physical_rank": self.physical_rank,
             })
 
-    def __del__(self):
-        try:
+    def close(self) -> None:
+        """After foreground I/O drains, the first caller owns shutdown.
+        Repeated calls return immediately, including calls from a worker.
+        """
+        # A daemon suspended during interpreter teardown may still be in C.
+        if sys.is_finalizing() or self._closed:
+            return
+        with self._renew_lock:
+            if self._closed:
+                return
+            self._closed = True
+            q, self._renew_q = self._renew_q, None
+
+        # Never join under the submission lock. Ask both pollers to stop
+        # before waiting for any background user of the native client.
+        pollers = [p for p in (getattr(self, "_poller", None),
+                               getattr(self, "_peer_lat_poller", None)) if p is not None]
+        for poller in pollers:
+            poller.request_stop()
+        self._stop_renewals(q)
+        current = threading.current_thread()
+        defer = current is self._renew_thread
+        for poller in pollers:
+            if poller.is_current_thread():
+                defer = True
+            elif not poller.stop():
+                # Two seconds is a warning threshold. A slow native read
+                # must finish before dfkv_close, however long it takes.
+                if not poller.stop(timeout=None):
+                    raise RuntimeError("HiCache snapshot worker did not exit")
+        if defer:
+            # Dropping the last reference can run __del__ inside the callback.
+            current.on_exit = self._finish_close
+        else:
+            self._finish_close()
+
+    def _finish_close(self) -> None:
+        self._poller = self._peer_lat_poller = None
+        with contextlib.suppress(Exception):
             _hot_config.stop()
-        except Exception:
-            pass
-        try:
-            if getattr(self, "_poller", None):
-                self._poller.stop()
-                self._poller = None
-        except Exception:
-            pass
-        try:
-            if getattr(self, "_peer_lat_poller", None):
-                self._peer_lat_poller.stop()
-                self._peer_lat_poller = None
-        except Exception:
-            pass
-        try:
-            if getattr(self, "_replay_trace", None):
+        with contextlib.suppress(Exception):
+            if self._replay_trace:
                 self._replay_trace.close()
                 self._replay_trace = None
-        except Exception:
-            pass
         try:
-            self._stop_renewals()
-        except Exception:
-            pass
+            handle, self._h = getattr(self, "_h", None), None
+            if handle:
+                self._lib.dfkv_close(handle)
+        finally:
+            with contextlib.suppress(Exception):
+                if getattr(self, "_telemetry_acquired", False):
+                    self._telemetry_acquired = False
+                    _push_metrics.release()
+                    _tracing.release()
+
+    def __del__(self):
         try:
-            if getattr(self, "_h", None):
-                self._lib.dfkv_close(self._h)
-                self._h = None
-        except Exception:
-            pass
-        try:
-            if getattr(self, "_telemetry_acquired", False):
-                self._telemetry_acquired = False
-                _push_metrics.release()
-                _tracing.release()
+            self.close()
         except Exception:
             pass
 
@@ -2718,61 +2752,72 @@ class DfkvHiCache(HiCacheStorage):
     # instance, started on first use (class-level defaults until then).
     _RENEW_QUEUE_MAX = 8
     _renew_q: "Optional[queue.Queue]" = None
-    _renew_lock = threading.Lock()
 
     def _renew_async(self, keys) -> None:
         """REFRESH ``keys`` on a background thread: the caller (SGLang's
         prefetch decision) does not wait a round trip for a renewal. Best
-        effort: with the queue full the renewal is dropped; the next lookup
-        of the prefix renews it."""
+        effort: count rejected keys once, including submissions after close."""
         with self._renew_lock:
-            if getattr(self, "_renew_stopped", False):
-                return
-            if self._renew_q is None:
-                self._renew_q = queue.Queue(maxsize=self._RENEW_QUEUE_MAX)
-                self._renew_thread = threading.Thread(
-                    target=self._renew_loop, args=(self._renew_q,),
-                    name="dfkv-renew", daemon=True)
-                self._renew_thread.start()
-            q = self._renew_q
-        try:
-            q.put_nowait(keys)
-        except queue.Full:
-            self._metrics.on_renew_dropped(len(keys))
+            if not self._closed:
+                if self._renew_q is None:
+                    q = queue.Queue(maxsize=self._RENEW_QUEUE_MAX)
+                    worker = ClientWorker(
+                        target=self._renew_loop,
+                        args=(weakref.ref(self), q, self._metrics),
+                        name="dfkv-renew", daemon=True)
+                    worker.start()
+                    self._renew_q, self._renew_thread = q, worker
+                try:
+                    # Shutdown must not detach the queue between lookup and put.
+                    self._renew_q.put_nowait(keys)
+                    return
+                except queue.Full:
+                    pass
+        self._metrics.on_renew_dropped(len(keys))
 
-    def _renew_loop(self, q) -> None:
+    @staticmethod
+    def _renew_loop(owner, q, metrics) -> None:
         while True:
             keys = q.get()
             if keys is None:  # _stop_renewals: the handle is about to close
                 q.task_done()
                 return
+            client = owner()
             try:
-                self._batch_exist_flat(keys)
+                if client is None or client._closed:
+                    metrics.on_renew_dropped(len(keys))
+                    continue
+                client._batch_exist_flat(keys)
             except Exception as e:  # a renewal never stops the next ones
-                self._warn_retain("async renewal", e)
+                if client is not None:
+                    client._warn_retain("async renewal", e)
             finally:
+                del client  # never keep the connector alive across q.get()
                 q.task_done()
 
-    def _stop_renewals(self) -> None:
-        """Stop the renewal worker before the native handle is closed: drop
-        the queued renewals (best effort, as a full queue does) and wait for
-        the one in flight, which uses the handle."""
-        with self._renew_lock:
-            self._renew_stopped = True
-            q, self._renew_q = self._renew_q, None
-            thread = getattr(self, "_renew_thread", None)
+    def _stop_renewals(self, q) -> None:
+        """Discard queued work and wait for the renewal using the handle."""
         if q is None:
             return
+        dropped = 0
         while True:
             try:
                 keys = q.get_nowait()
             except queue.Empty:
                 break
             q.task_done()
-            self._metrics.on_renew_dropped(len(keys))
+            dropped += len(keys)
         q.put(None)
-        if thread is not threading.current_thread():
-            thread.join()
+        if dropped:
+            try:
+                self._metrics.on_renew_dropped(dropped)
+            except Exception:
+                _log.exception("dfkv: failed to report dropped renewals")
+        worker = self._renew_thread
+        if worker is threading.current_thread():
+            return
+        if worker is None or not worker.wait_for_exit():
+            raise RuntimeError("HiCache renewal worker did not exit")
 
     def _note_device_host_read_once(self):
         """One-time warning: a host read of device-direct KV loads nothing."""
