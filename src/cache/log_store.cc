@@ -1558,13 +1558,21 @@ std::vector<lse::JournalEntry> LogStore::LiveJournalEntries() {
 }
 
 // ---- write path --------------------------------------------------------------
-uint64_t LogStore::NextLsnLocked() {
-  const uint64_t lsn = next_lsn_++;
-  if (next_lsn_ >= sb_.lsn_reserved) {
-    sb_.lsn_reserved = next_lsn_ + kLsnRange;
-    if (!WriteSuperblock()) FailStore("cannot write lse_super", errno);
+bool LogStore::NextLsnLocked(uint64_t* lsn) {
+  if (failed_.load()) return false;
+  // Extend the range on its last number. Only hand it out if the bump
+  // succeeds, even though the number itself is below the old bound.
+  const uint64_t bound = sb_.lsn_reserved;
+  if (next_lsn_ + 1 >= bound) {
+    sb_.lsn_reserved = next_lsn_ + 1 + kLsnRange;
+    if (!WriteSuperblock()) {
+      sb_.lsn_reserved = bound;
+      FailStore("cannot write lse_super", errno);
+      return false;
+    }
   }
-  return lsn;
+  *lsn = next_lsn_++;
+  return true;
 }
 
 bool LogStore::TakeFreeSegment(Lock& lk, bool client, uint32_t* out) {
@@ -1946,12 +1954,14 @@ bool LogStore::BeginPutLocked(Lock& lk, const BlockKey& key, size_t len,
   if (ps->flight->cancelled) {
     // A REMOVE came while this PUT waited for space: nothing is written, so
     // nothing can come back after the REMOVE; answered kOk (it began first).
-    --seg.pins;
-    --seg.writers;
-    *st = FinishFlightLocked(ps, Status::kOk);
+    *st = AbortPutLocked(ps, Status::kOk);
     return false;
   }
-  const uint64_t generation = NextLsnLocked();
+  uint64_t generation = 0;
+  if (!NextLsnLocked(&generation)) {
+    *st = AbortPutLocked(ps, Status::kIOError);
+    return false;
+  }
   ps->flight->loc = {ps->segment, seg.incarnation,
                      static_cast<uint32_t>(ps->offset / kBlockBytes)};
   ps->flight->has_loc = true;
@@ -1967,6 +1977,14 @@ bool LogStore::BeginPutLocked(Lock& lk, const BlockKey& key, size_t len,
     window_relocated_bytes_ /= 2;
   }
   return true;
+}
+
+// No record was written. Leave the reserved space as a hole (§8.2, C3).
+Status LogStore::AbortPutLocked(PutState* ps, Status result) {
+  --segments_[ps->segment].pins;
+  --segments_[ps->segment].writers;
+  MaybeFreeLocked(ps->segment);
+  return FinishFlightLocked(ps, result);
 }
 
 Status LogStore::FinishFlightLocked(PutState* ps, Status result) {
@@ -2168,10 +2186,18 @@ std::vector<Status> LogStore::CacheDirectBatch(
         settled[j] = true;
         if (defer) single.push_back(j);
         else out[j] = st;
+        if (failed_.load()) break;
         continue;
       }
       settled[j] = true;
       chunk.emplace_back(j, std::move(ps));
+    }
+    if (failed_.load()) {
+      // A failed LSN reservation leaves a hole. Never append past it in
+      // the contiguous write, or submit the pending prefix after failure.
+      for (auto& c : chunk)
+        out[c.first] = AbortPutLocked(&c.second, Status::kIOError);
+      break;
     }
     const Segment& seg = segments_[segment];
     const bool direct = seg.dio_fd >= 0;
@@ -2418,7 +2444,13 @@ bool LogStore::RelocateOne(Lock& lk, const BlockKey& key, const Entry& e,
     state_cv_.notify_all();
     return true;
   }
-  const uint64_t lsn = NextLsnLocked();
+  uint64_t lsn = 0;
+  if (!NextLsnLocked(&lsn)) {
+    --segments_[dseg].pins;
+    --segments_[dseg].writers;
+    state_cv_.notify_all();
+    return false;
+  }
   const Location dest{dseg, segments_[dseg].incarnation,
                       static_cast<uint32_t>(doff / kBlockBytes)};
   relocs_[key] = Reloc{e.loc, dest, e.generation, false};
