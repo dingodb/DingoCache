@@ -1613,19 +1613,72 @@ void LogStore::PreopenLocked(Lock& lk) {
   state_cv_.notify_all();
 }
 
-void LogStore::HandToSealerLocked(Lock& lk, uint32_t segment) {
-  segments_[segment].state = SegState::kSealing;
-  // The queue is bounded (§6.3), which bounds what an unclean exit leaves
-  // unsealed.
-  auto full = [&] {
-    return seal_queue_.size() >= kSealerQueue && !stop_threads_ && !failed_.load();
+bool LogStore::WaitForSwitchLocked(Lock& lk, const PutState* put) {
+  enum class Wait { kReady, kRetry, kOpening, kPreopen, kSealer, kTurn };
+  auto seen = open_changes_;
+  auto next = [&] {
+    if (failed_.load() || stop_threads_) return Wait::kRetry;
+    if (put != nullptr) {
+      if (put->flight->cancelled) return Wait::kRetry;
+      // A newly published segment may satisfy several waiters even while
+      // the sealer queue is full. Only switches compete for a turn.
+      if (open_changes_ != seen) {
+        seen = open_changes_;
+        if (BestFitLocked(put->footprint) != UINT32_MAX) return Wait::kRetry;
+      }
+      // Clients need a slot for the replacement (§6.7.3) and prefer the
+      // pre-open in progress (§6.7.4). The cleaner has a dedicated slot.
+      if (open_.size() < k_open_ && open_.size() + client_openings_ >= k_open_)
+        return Wait::kOpening;
+      if (preopening_) return Wait::kPreopen;
+    }
+    if ((put == nullptr || open_.size() >= k_open_) &&
+        seal_queue_.size() >= kSealerQueue)
+      return Wait::kSealer;
+    // The switch could proceed except for an earlier waiter.
+    if (!switch_waiters_.empty() && switch_waiters_.front() != put)
+      return Wait::kTurn;
+    return Wait::kReady;
   };
-  if (full()) {  // counted: a writer (PUT or relocation) waits for the sealer
+  Wait reason = next();
+  if (reason == Wait::kReady || reason == Wait::kRetry) return reason == Wait::kReady;
+
+  // Leave the segment open while waiting: another PUT may still fit, and
+  // no unqueued kSealing segments can accumulate outside the bound (§6.3).
+  const auto me = switch_waiters_.insert(switch_waiters_.end(), put);
+  do {
+    // Count one interval per continuous wait reason. A wakeup that
+    // changes nothing leaves the timer and the FIFO position intact.
+    const Wait previous = reason;
     const auto t0 = std::chrono::steady_clock::now();
-    state_cv_.wait(lk, [&] { return !full(); });
-    ++stats_.sealer_queue_waits;
-    stats_.sealer_queue_wait_us += MicrosSince(t0);
-  }
+    state_cv_.wait(lk, [&] {
+      reason = next();
+      return reason != previous;
+    });
+    if (previous == Wait::kOpening) {
+      ++stats_.segment_open_waits;
+      stats_.segment_open_wait_us += MicrosSince(t0);
+    } else if (previous == Wait::kPreopen) {
+      ++stats_.preopen_waits;
+      stats_.preopen_wait_us += MicrosSince(t0);
+    } else if (previous == Wait::kSealer) {
+      ++stats_.sealer_queue_waits;
+      stats_.sealer_queue_wait_us += MicrosSince(t0);
+    } else {
+      ++stats_.switch_turn_waits;
+      stats_.switch_turn_wait_us += MicrosSince(t0);
+    }
+  } while (reason != Wait::kReady && reason != Wait::kRetry);
+  const bool head = me == switch_waiters_.begin();
+  switch_waiters_.erase(me);
+  // On kReady the caller still holds mu_ and notifies when it hands off
+  // the segment or claims an opening. A retry may do neither.
+  if (head && reason == Wait::kRetry) state_cv_.notify_all();
+  return reason == Wait::kReady;
+}
+
+void LogStore::HandToSealerLocked(uint32_t segment) {
+  segments_[segment].state = SegState::kSealing;
   seal_queue_.push_back(segment);
   state_cv_.notify_all();
 }
@@ -1645,35 +1698,46 @@ bool LogStore::PlaceLocked(uint32_t segment, uint64_t footprint,
   return true;
 }
 
-bool LogStore::ReserveLocked(Lock& lk, uint64_t footprint, uint32_t* segment,
-                             uint64_t* offset) {
-  // The bound counts attempts that found no room, not waits for another
-  // PUT's opening: those end with space or a failure (§6.7.3).
-  for (int attempt = 0; attempt < 64 && !failed_.load(); ++attempt) {
-    // Best fit (§6.1): the open segment with the least room that still
-    // takes the record and one more summary entry.
-    uint32_t best = UINT32_MAX;
-    uint64_t best_room = UINT64_MAX;
-    for (uint32_t i : open_) {
-      const Segment& s = segments_[i];
-      const uint64_t need = s.append_off + footprint + SummaryRoom(s.records + 1) +
-                            kBlockBytes;
-      if (need > sb_.segment_bytes) continue;
-      const uint64_t room = sb_.segment_bytes - need;
-      if (room < best_room) {
-        best_room = room;
-        best = i;
-      }
+// Best fit (§6.1): the open segment with the least room that still
+// takes the record and one more summary entry.
+uint32_t LogStore::BestFitLocked(uint64_t footprint) const {
+  uint32_t best = UINT32_MAX;
+  uint64_t best_room = UINT64_MAX;
+  for (uint32_t i : open_) {
+    const Segment& s = segments_[i];
+    const uint64_t need = s.append_off + footprint + SummaryRoom(s.records + 1) +
+                          kBlockBytes;
+    if (need > sb_.segment_bytes) continue;
+    const uint64_t room = sb_.segment_bytes - need;
+    if (room < best_room) {
+      best_room = room;
+      best = i;
     }
-    if (best != UINT32_MAX && PlaceLocked(best, footprint, offset)) {
-      *segment = best;
+  }
+  return best;
+}
+
+bool LogStore::ReserveLocked(Lock& lk, PutState* ps) {
+  auto interrupted = [&] {
+    return failed_.load() || stop_threads_ || ps->flight->cancelled;
+  };
+  // Count attempts to obtain a segment, not waits. Always try placement
+  // once more after a successful opening, even on the last attempt.
+  int attempts = 0;
+  while (!interrupted()) {
+    const uint32_t best = BestFitLocked(ps->footprint);
+    if (best != UINT32_MAX && PlaceLocked(best, ps->footprint, &ps->offset)) {
+      ps->segment = best;
       return true;
     }
+    if (attempts >= 64) return false;
     if (!cleaner_armed_) {  // clients need space from here on
       cleaner_armed_ = true;
       arm_grace_until_ = std::chrono::steady_clock::now() +
                          std::chrono::milliseconds(kArmGraceMs);
     }
+    if (!WaitForSwitchLocked(lk, ps)) continue;
+    ++attempts;
     if (open_.size() >= k_open_) {
       // None fits: the fullest goes to the sealer, a fresh one replaces it.
       auto fullest = std::max_element(
@@ -1682,36 +1746,9 @@ bool LogStore::ReserveLocked(Lock& lk, uint64_t footprint, uint32_t* segment,
           });
       const uint32_t full = *fullest;
       open_.erase(fullest);
-      HandToSealerLocked(lk, full);
-      continue;
+      HandToSealerLocked(full);
     }
-    // Every slot is open or being opened by another PUT: wait for that
-    // opening (one header write), which publishes or gives its slot back
-    // (§6.7.3).
-    if (open_.size() + client_openings_ >= k_open_) {
-      const uint64_t seen = open_changes_;
-      const auto wait_t0 = std::chrono::steady_clock::now();
-      state_cv_.wait(lk, [&] { return open_changes_ != seen || failed_.load(); });
-      ++stats_.segment_open_waits;
-      stats_.segment_open_wait_us += MicrosSince(wait_t0);
-      --attempt;  // a wait, not an attempt
-      continue;
-    }
-    // A segment being pre-opened left the free list but is not ready yet:
-    // wait for its header (one write) rather than open or reclaim another.
-    // The wait is that one write at most, however many segments are free:
-    // the pre-opened segment is then taken as usual.
-    // Taking a free segment instead would find one fewer than the cleaner
-    // keeps (it counts the pre-open among them), and reclaiming inline would
-    // evict values the cleaner would have relocated.
-    if (preopening_ && preopened_ == UINT32_MAX) {
-      const auto wait_t0 = std::chrono::steady_clock::now();
-      state_cv_.wait(lk, [&] { return !preopening_ || failed_.load(); });
-      ++stats_.preopen_waits;
-      stats_.preopen_wait_us += MicrosSince(wait_t0);
-      --attempt;  // a wait, not an attempt
-      continue;
-    }
+    // Still holding mu_: claim the slot before another writer can take it.
     if (preopened_ != UINT32_MAX) {  // no I/O: its header is durable
       const uint32_t ready = preopened_;
       preopened_ = UINT32_MAX;
@@ -1727,7 +1764,7 @@ bool LogStore::ReserveLocked(Lock& lk, uint64_t footprint, uint32_t* segment,
     ++client_openings_;
     uint32_t next = UINT32_MAX;
     bool got = TakeFreeSegment(lk, /*client=*/true, &next);
-    if (!got && !failed_.load()) {
+    if (!got && !interrupted()) {
       const auto inline_t0 = std::chrono::steady_clock::now();
       got = InlineReclaimLocked(lk, &next);
       if (got) stats_.inline_reclaim_us += MicrosSince(inline_t0);
@@ -1743,14 +1780,14 @@ bool LogStore::ReserveLocked(Lock& lk, uint64_t footprint, uint32_t* segment,
     // Nothing to reclaim inline (every sealed segment holds a protected
     // value or is pinned): right after the cleaner was armed, wait for it
     // instead of answering kCacheFull at once.
-    if (failed_.load() || !opt_.cleaner || stop_threads_ ||
+    if (interrupted() || !opt_.cleaner ||
         std::chrono::steady_clock::now() >= arm_grace_until_)
       return false;
     const uint64_t seen = open_changes_;
     const auto grace_t0 = std::chrono::steady_clock::now();
     state_cv_.wait_until(lk, arm_grace_until_, [&] {
       return FreeCountLocked() > kCleanerReserve || open_changes_ != seen ||
-             preopened_ != UINT32_MAX || failed_.load() || stop_threads_;
+             preopened_ != UINT32_MAX || interrupted();
     });
     ++stats_.cleaner_waits;
     stats_.cleaner_wait_us += MicrosSince(grace_t0);
@@ -1760,15 +1797,16 @@ bool LogStore::ReserveLocked(Lock& lk, uint64_t footprint, uint32_t* segment,
 
 bool LogStore::ReserveRelocationLocked(Lock& lk, uint64_t footprint,
                                        uint32_t* segment, uint64_t* offset) {
-  for (int attempt = 0; attempt < 8 && !failed_.load(); ++attempt) {
+  for (int attempt = 0; attempt < 8 && !failed_.load() && !stop_threads_; ++attempt) {
     if (reloc_segment_ != UINT32_MAX) {
       if (PlaceLocked(reloc_segment_, footprint, offset)) {
         *segment = reloc_segment_;
         return true;
       }
+      if (!WaitForSwitchLocked(lk, nullptr)) return false;
       const uint32_t full = reloc_segment_;
       reloc_segment_ = UINT32_MAX;
-      HandToSealerLocked(lk, full);
+      HandToSealerLocked(full);
       continue;
     }
     uint32_t next = 0;
@@ -1939,10 +1977,13 @@ bool LogStore::BeginPutLocked(Lock& lk, const BlockKey& key, size_t len,
   // sealer, or an inline reclaim): joiners and REMOVEs see it meanwhile.
   ps->flight = std::make_shared<Flight>();
   flights_[key] = ps->flight;
-  if (only_segment == UINT32_MAX &&
-      !ReserveLocked(lk, ps->footprint, &ps->segment, &ps->offset)) {
+  if (only_segment == UINT32_MAX && !ReserveLocked(lk, ps)) {
     if (!Serving()) {
       *st = FinishFlightLocked(ps, Status::kIOError);
+    } else if (ps->flight->cancelled) {
+      // A REMOVE cancelled the PUT before it reserved any space. The PUT
+      // began first, so it and its joiners still receive kOk.
+      *st = FinishFlightLocked(ps, Status::kOk);
     } else {
       ++stats_.cache_full;
       *st = FinishFlightLocked(ps, Status::kCacheFull);
@@ -1951,12 +1992,6 @@ bool LogStore::BeginPutLocked(Lock& lk, const BlockKey& key, size_t len,
   }
   if (opt_.on_reserve) opt_.on_reserve(key);
   Segment& seg = segments_[ps->segment];
-  if (ps->flight->cancelled) {
-    // A REMOVE came while this PUT waited for space: nothing is written, so
-    // nothing can come back after the REMOVE; answered kOk (it began first).
-    *st = AbortPutLocked(ps, Status::kOk);
-    return false;
-  }
   uint64_t generation = 0;
   if (!NextLsnLocked(&generation)) {
     *st = AbortPutLocked(ps, Status::kIOError);
@@ -2645,7 +2680,10 @@ bool LogStore::ReclaimVictim(Lock& lk, uint32_t victim) {
     const Entry copy = e;
     bool no_memory = false;
     if (!RelocateOne(lk, kv.first, copy, &no_memory)) {
-      if (failed_.load()) return false;
+      if (failed_.load() || stop_threads_) {
+        s.reclaiming = false;
+        return false;
+      }
       if (no_memory) {
         // Given up as for pins: the victim keeps what it still holds and is
         // tried again at a later pass; what was copied stays in `copies`.
@@ -2817,6 +2855,8 @@ Status LogStore::Remove(const BlockKey& key) {
       const Location loc = f->second->loc;
       const uint64_t generation = f->second->generation;
       AddShadowLocked(key, loc, generation, EnqueueKillLocked(key, loc, generation));
+    } else {
+      state_cv_.notify_all();  // cancel a reservation waiting for space
     }
     had = true;
   }
@@ -2833,6 +2873,7 @@ Status LogStore::Remove(const BlockKey& key) {
   lk.unlock();
   Hook("remove.after_enqueue");
   if (!journal_->WaitDurable(ticket)) {
+    lk.lock();
     FailStore("cannot write the journal", EIO);
     return Status::kIOError;
   }
@@ -3137,20 +3178,26 @@ void LogStore::EngineMetrics(std::vector<EngineMetric>* out) const {
   add("dfkv_lse_inline_reclaim_microseconds_total", "counter",
       "Time PUTs spent reclaiming segments themselves", st.inline_reclaim_us);
   add("dfkv_lse_sealer_queue_waits_total", "counter",
-      "Writers that waited for room in the sealer's queue", st.sealer_queue_waits);
+      "Wait intervals caused by a full sealer queue", st.sealer_queue_waits);
   add("dfkv_lse_sealer_queue_wait_microseconds_total", "counter",
       "Time writers waited for room in the sealer's queue", st.sealer_queue_wait_us);
+  add("dfkv_lse_switch_turn_waits_total", "counter",
+      "Wait intervals caused solely by an earlier segment switch waiter",
+      st.switch_turn_waits);
+  add("dfkv_lse_switch_turn_wait_microseconds_total", "counter",
+      "Time writers waited solely for their turn to switch segments",
+      st.switch_turn_wait_us);
   add("dfkv_lse_cleaner_waits_total", "counter",
       "PUTs that found no space and waited for the cleaner just armed",
       st.cleaner_waits);
   add("dfkv_lse_cleaner_wait_microseconds_total", "counter",
       "Time PUTs waited for the cleaner just armed", st.cleaner_wait_us);
   add("dfkv_lse_segment_open_waits_total", "counter",
-      "PUTs that waited for another PUT's segment opening", st.segment_open_waits);
+      "Wait intervals for another PUT's segment opening", st.segment_open_waits);
   add("dfkv_lse_segment_open_wait_microseconds_total", "counter",
       "Time PUTs waited for another PUT's segment opening", st.segment_open_wait_us);
   add("dfkv_lse_preopen_waits_total", "counter",
-      "PUTs that waited for the pre-opened segment's header", st.preopen_waits);
+      "Wait intervals for the pre-opened segment's header", st.preopen_waits);
   add("dfkv_lse_preopen_wait_microseconds_total", "counter",
       "Time PUTs waited for the pre-opened segment's header", st.preopen_wait_us);
   add("dfkv_lse_preopened_taken_total", "counter",
