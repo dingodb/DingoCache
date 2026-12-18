@@ -839,13 +839,15 @@ class RecordingIo : public lse::IoBackend {
     return ops_.size();
   }
 
- private:
+ protected:
   static std::string PathOf(int fd) {
     char link[64], target[4096];
     std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
     const ssize_t n = ::readlink(link, target, sizeof(target) - 1);
     return n > 0 ? std::string(target, static_cast<size_t>(n)) : std::string();
   }
+
+ private:
   void Record(Op op) {
     std::lock_guard<std::mutex> lk(mu_);
     ops_.push_back(std::move(op));
@@ -2207,8 +2209,264 @@ class LogStoreTestPeer {
  public:
   static size_t Hash(const BlockKey& k) { return LogStore::KeyHash()(k); }
   using KeyHash = LogStore::KeyHash;
+
+  // Reach the real, durable upper bound without writing a million records.
+  static uint64_t LeaveLsns(LogStore& s, uint64_t remaining) {
+    LogStore::Lock lk(s.mu_);
+    s.next_lsn_ = s.sb_.lsn_reserved - remaining;
+    return s.sb_.lsn_reserved;
+  }
+
+  static bool HasJoiner(LogStore& s, const BlockKey& key) {
+    LogStore::Lock lk(s.mu_);
+    // The map and the original PutState each own one reference. A joiner
+    // keeps a third while waiting on the flight's condition variable.
+    auto it = s.flights_.find(key);
+    return it != s.flights_.end() && it->second.use_count() > 2;
+  }
+
+  static void ExpectNoReservations(LogStore& s) {
+    LogStore::Lock lk(s.mu_);
+    EXPECT_TRUE(s.flights_.empty());
+    EXPECT_TRUE(s.relocs_.empty());
+    for (const auto& seg : s.segments_) {
+      EXPECT_EQ(seg.pins, 0u);
+      EXPECT_EQ(seg.writers, 0u);
+    }
+  }
+
+  static void ExpectRelocationFailure(LogStore& s, const BlockKey& key) {
+    LogStore::Lock lk(s.mu_);
+    const auto source = s.index_.at(key);
+    bool no_memory = false;
+    EXPECT_FALSE(s.RelocateOne(lk, key, source, &no_memory));
+    EXPECT_FALSE(no_memory);
+    EXPECT_TRUE(s.index_.at(key).loc == source.loc);
+  }
+
+  static void ExpectNextLsnRejected(LogStore& s) {
+    LogStore::Lock lk(s.mu_);
+    uint64_t lsn = 12345;
+    EXPECT_FALSE(s.NextLsnLocked(&lsn));
+    EXPECT_EQ(lsn, 12345u);
+  }
 };
 }  // namespace dfkv
+
+namespace {
+// Fail only the reservation write. Segment writes must still work, or a
+// subsequent record write could mask a lost superblock error.
+class FailingSuperIo : public RecordingIo {
+ public:
+  ssize_t Pwritev(int fd, const struct iovec* iov, int n, off_t offset,
+                  bool dsync) override {
+    if (dsync && fs::path(PathOf(fd)).filename() == "lse_super" &&
+        fail_next.exchange(false)) {
+      if (write_first) {
+        const auto written = RecordingIo::Pwritev(fd, iov, n, offset, dsync);
+        EXPECT_EQ(written, static_cast<ssize_t>(lse::kBlockBytes));
+      }
+      errno = EIO;
+      return -1;
+    }
+    return RecordingIo::Pwritev(fd, iov, n, offset, dsync);
+  }
+
+  std::atomic<bool> fail_next{false};
+  bool write_first = false;
+};
+}  // namespace
+
+TEST(LogStore, LsnReservationCrossesTheBoundAndSurvivesRestart) {
+  const auto dir = TestDir("lsn_bump");
+  bool ok = false;
+  uint64_t bound = 0;
+  ValueMetadata meta;
+  {
+    LogStore s(Opts(dir), &ok);
+    ASSERT_TRUE(ok) << s.StartupError();
+    bound = LogStoreTestPeer::LeaveLsns(s, 1);
+    ASSERT_EQ(s.Cache(Key(1), "a", 1), Status::kOk);
+    ASSERT_EQ(s.Lookup(Key(1), &meta), Status::kOk);
+    EXPECT_EQ(meta.generation, bound - 1);
+    ASSERT_EQ(s.Cache(Key(2), "b", 1), Status::kOk);
+    ASSERT_EQ(s.Lookup(Key(2), &meta), Status::kOk);
+    EXPECT_EQ(meta.generation, bound);
+    ASSERT_TRUE(s.Close());
+  }
+  {
+    LogStore s(Opts(dir), &ok);
+    ASSERT_TRUE(ok) << s.StartupError();
+    ASSERT_EQ(s.Cache(Key(3), "c", 1), Status::kOk);
+    ASSERT_EQ(s.Lookup(Key(3), &meta), Status::kOk);
+    EXPECT_GT(meta.generation, bound);
+  }
+  fs::remove_all(dir);
+}
+
+TEST(LogStore, FailedLsnReservationStopsThePutBeforeWriting) {
+  for (bool write_first : {false, true}) {
+    SCOPED_TRACE(write_first);
+    const auto dir = TestDir("lsn_put");
+    auto io = std::make_shared<FailingSuperIo>();
+    io->write_first = write_first;
+    auto o = Opts(dir);
+    o.io = io;
+    o.preopen = false;
+    bool ok = false;
+    uint64_t bound = 0;
+    {
+      LogStore s(o, &ok);
+      ASSERT_TRUE(ok) << s.StartupError();
+      bound = LogStoreTestPeer::LeaveLsns(s, 1);
+      io->fail_next = true;
+      char data[] = "x";
+      const Status st = write_first ? s.CacheDirect(Key(1), data, 1, 1)
+                                    : s.Cache(Key(1), data, 1);
+      EXPECT_EQ(st, Status::kIOError);
+      EXPECT_FALSE(io->fail_next.load());
+      EXPECT_FALSE(s.Healthy());
+      io->fail_next = true;
+      LogStoreTestPeer::ExpectNextLsnRejected(s);
+      EXPECT_TRUE(io->fail_next.load());
+      io->fail_next = false;
+      EXPECT_EQ(s.Count(), 0u);
+      EXPECT_EQ(s.Cache(Key(2), data, 1), Status::kIOError);
+      LogStoreTestPeer::ExpectNoReservations(s);
+      EXPECT_FALSE(s.Close());
+    }
+    EXPECT_EQ(CleanFlag(dir), 0u);
+    {
+      LogStore s(Opts(dir), &ok);
+      ASSERT_TRUE(ok) << s.StartupError();
+      EXPECT_EQ(s.Count(), 0u) << "the failed PUT reached the segment";
+      ASSERT_EQ(s.Cache(Key(3), "z", 1), Status::kOk);
+      ValueMetadata meta;
+      ASSERT_EQ(s.Lookup(Key(3), &meta), Status::kOk);
+      if (write_first) {
+        EXPECT_GT(meta.generation, bound);
+      } else {
+        EXPECT_EQ(meta.generation, bound);
+      }
+    }
+    fs::remove_all(dir);
+  }
+}
+
+TEST(LogStore, FailedLsnReservationWakesTheSameKeyJoiner) {
+  const auto dir = TestDir("lsn_join");
+  auto io = std::make_shared<FailingSuperIo>();
+  auto o = Opts(dir);
+  o.io = io;
+  o.open_segments = 1;
+  o.preopen = false;
+  o.cleaner = false;
+  LogStore* store = nullptr;
+  std::thread joiner;
+  o.crash_hook = [&](const char* point) {
+    // A segment opening drops the mutex with the flight already registered.
+    if (std::strcmp(point, "open.before_header") != 0 || !store) return;
+    joiner = std::thread([&] {
+      EXPECT_EQ(store->Cache(Key(1), "b", 1), Status::kIOError);
+    });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!LogStoreTestPeer::HasJoiner(*store, Key(1))) {
+      ASSERT_LT(std::chrono::steady_clock::now(), until);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  {
+    bool ok = false;
+    LogStore s(o, &ok);
+    ASSERT_TRUE(ok) << s.StartupError();
+    std::string full(s.MaxValueBytes(), 'x');
+    ASSERT_EQ(s.Cache(Key(0), full.data(), full.size()), Status::kOk);
+    LogStoreTestPeer::LeaveLsns(s, 1);
+    store = &s;
+    io->fail_next = true;
+    EXPECT_EQ(s.Cache(Key(1), "a", 1), Status::kIOError);
+    ASSERT_TRUE(joiner.joinable());
+    joiner.join();
+    LogStoreTestPeer::ExpectNoReservations(s);
+    EXPECT_FALSE(s.Close());
+  }
+  fs::remove_all(dir);
+}
+
+TEST(LogStore, FailedLsnReservationAbortsTheUnwrittenBatchChunk) {
+  for (unsigned remaining : {1u, 2u}) {
+    SCOPED_TRACE(remaining);
+    const auto dir = TestDir("lsn_batch");
+    auto io = std::make_shared<FailingSuperIo>();
+    auto o = Opts(dir);
+    o.io = io;
+    o.open_segments = 1;
+    o.preopen = false;
+    unsigned reserved = 0;
+    o.on_reserve = [&](const BlockKey&) { ++reserved; };
+    bool ok = false;
+    {
+      LogStore s(o, &ok);
+      ASSERT_TRUE(ok) << s.StartupError();
+      // The first chunk fills its segment. Fail on the first or second
+      // record of the next chunk, leaving at least one item unprocessed.
+      std::string full(s.MaxValueBytes(), 'x');
+      const auto bound = LogStoreTestPeer::LeaveLsns(s, 1 + remaining);
+      io->fail_next = true;
+      char data[] = "abc";
+      uint64_t first = 0, generations[] = {1, 1, 1, 1, 1};
+      const auto result = s.CacheDirectBatch({
+          {Key(0), full.data(), full.size(), full.size(), &first},
+          {Key(1), data, 1, 1, &generations[0]},
+          {Key(1), data, 1, 1, &generations[4]},
+          {Key(2), data + 1, 1, 1, &generations[1]},
+          {Key(3), data + 2, 1, 1, &generations[2]},
+          {Key(4), nullptr, 0, 0, &generations[3]}});
+      EXPECT_EQ(result, (std::vector<Status>{Status::kOk, Status::kIOError,
+                                             Status::kIOError, Status::kIOError,
+                                             Status::kIOError, Status::kInvalid}));
+      EXPECT_EQ(reserved, 1 + remaining);
+      EXPECT_EQ(first, bound - 1 - remaining);
+      for (uint64_t g : generations) EXPECT_EQ(g, 0u);
+      EXPECT_FALSE(io->fail_next.load());
+      EXPECT_FALSE(s.Healthy());
+      EXPECT_EQ(s.Count(), 1u);
+      LogStoreTestPeer::ExpectNoReservations(s);
+      EXPECT_FALSE(s.Close());
+    }
+    {
+      LogStore s(Opts(dir), &ok);
+      ASSERT_TRUE(ok) << s.StartupError();
+      EXPECT_EQ(s.Count(), 1u);
+      EXPECT_TRUE(s.IsCached(Key(0)));
+    }
+    fs::remove_all(dir);
+  }
+}
+
+TEST(LogStore, FailedLsnReservationLeavesTheRelocationSourceIntact) {
+  const auto dir = TestDir("lsn_reloc");
+  auto io = std::make_shared<FailingSuperIo>();
+  auto o = Opts(dir);
+  o.io = io;
+  o.cleaner = false;
+  o.preopen = false;
+  bool ok = false;
+  {
+    LogStore s(o, &ok);
+    ASSERT_TRUE(ok) << s.StartupError();
+    ASSERT_EQ(s.Cache(Key(1), "a", 1), Status::kOk);
+    LogStoreTestPeer::LeaveLsns(s, 1);
+    io->fail_next = true;
+    LogStoreTestPeer::ExpectRelocationFailure(s, Key(1));
+    EXPECT_FALSE(io->fail_next.load());
+    EXPECT_FALSE(s.Healthy());
+    EXPECT_EQ(s.GetStats().records_relocated, 0u);
+    LogStoreTestPeer::ExpectNoReservations(s);
+    EXPECT_FALSE(s.Close());
+  }
+  fs::remove_all(dir);
+}
 
 // Keys whose fields are related must not collide in the index: the old
 // hash, digest_hi ^ digest_lo * C, put every key {id * C + 1, id} into a

@@ -432,6 +432,7 @@ class LogStore : public StoreEngine {
                       uint64_t* out_generation = nullptr);
   Status FinishPutLocked(Lock& lk, PutState* ps, WriteResult outcome, int err,
                          uint64_t* out_generation = nullptr);
+  Status AbortPutLocked(PutState* ps, Status result);
   Status FinishFlightLocked(PutState* ps, Status result);
   bool AppendRecordIov(const lse::RecordHeader& h, const char* payload,
                        size_t len, char* direct_buf, size_t direct_cap,
@@ -449,7 +450,7 @@ class LogStore : public StoreEngine {
   void PreopenLocked(Lock& lk);
   // Hands an open segment to the sealer; waits while its queue is full.
   void HandToSealerLocked(Lock& lk, uint32_t segment);
-  uint64_t NextLsnLocked();
+  bool NextLsnLocked(uint64_t* lsn);
   WriteResult WriteRecord(uint32_t segment, uint64_t offset,
                           const lse::RecordHeader& h, const char* payload,
                           size_t len, char* direct_buf, size_t direct_cap);
