@@ -569,6 +569,18 @@ class EngineImpl final : public Engine {
         }
       }
       if (mr == nullptr) {
+        // Device memory the NIC can only reach through the runtime's host
+        // mapping (Kunlun P800): register that mapping, addressed by the
+        // device pointer so work requests and peers keep using it.
+        if (const uint64_t host = RuntimeHostMapping(ptr)) {
+          mr = ibv_reg_mr_iova2(r.pd, reinterpret_cast<void*>(host), len, ptr,
+                                base_access | IBV_ACCESS_RELAXED_ORDERING);
+          if (mr == nullptr) {
+            mr = ibv_reg_mr_iova2(r.pd, reinterpret_cast<void*>(host), len, ptr, base_access);
+          }
+        }
+      }
+      if (mr == nullptr) {
         DFKV_LOG_ERROR("xfer: ibv_reg_mr(" + r.name + ", " + std::to_string(len) +
                        " B, device=" + std::to_string(region->cuda.device) +
                        ") failed: " + std::strerror(errno));
