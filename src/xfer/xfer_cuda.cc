@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <mutex>
 
 namespace dfkv {
@@ -132,6 +133,31 @@ bool QueryCudaPointer(uint64_t ptr, CudaPointerInfo* out) {
   out->alloc_size = size;
   out->ipc_capable = ipc != 0;
   return true;
+}
+
+uint64_t RuntimeHostMapping(uint64_t ptr) {
+  // cudaPointerAttributes since CUDA 11: type, device, devicePointer, hostPointer.
+  struct Attributes {
+    int type;
+    int device;
+    void* device_pointer;
+    void* host_pointer;
+  };
+  using GetAttributes = int (*)(Attributes*, const void*);
+  static const GetAttributes get = []() -> GetAttributes {
+    for (const char* name :
+         {"libcudart.so.11.0", "libcudart.so.12", "libcudart.so.13", "libcudart.so"}) {
+      void* h = dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
+      if (h == nullptr) continue;
+      if (void* f = dlsym(h, "cudaPointerGetAttributes")) return reinterpret_cast<GetAttributes>(f);
+    }
+    return nullptr;
+  }();
+  if (get == nullptr) return 0;
+  Attributes a{};
+  constexpr int kDeviceMemory = 2;
+  if (get(&a, reinterpret_cast<const void*>(ptr)) != 0 || a.type != kDeviceMemory) return 0;
+  return reinterpret_cast<uint64_t>(a.host_pointer);
 }
 
 int CudaExportDmabuf(uint64_t alloc_base, uint64_t alloc_size) {

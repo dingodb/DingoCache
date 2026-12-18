@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Peer transfer: Kunlunxin P800 XPU memory can be registered. Its peer
+  memory driver rejects `ibv_reg_mr` on the device address; when the regular
+  and dma-buf registrations fail, the engine registers the host mapping that
+  the Kunlun runtime reports (`cudaPointerGetAttributes().hostPointer`) with
+  `ibv_reg_mr_iova2`, keeping the device address as the IOVA.
 - HiCache releases idle renewal and statistics workers when the connector
   is collected. After draining foreground requests, callers can also use
   `close()` to wait for background I/O before freeing the native client.

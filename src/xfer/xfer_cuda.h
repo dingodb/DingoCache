@@ -76,6 +76,11 @@ bool QueryCudaPointer(uint64_t ptr, CudaPointerInfo* out);
 // memory, or -1. The caller closes it.
 int CudaExportDmabuf(uint64_t alloc_base, uint64_t alloc_size);
 
+// Host mapping of device memory reported by an already-loaded CUDA runtime
+// (cudaPointerGetAttributes().hostPointer), or 0. Kunlun P800 peer memory can
+// only be registered through this mapping, with iova = the device address.
+uint64_t RuntimeHostMapping(uint64_t ptr);
+
 // Copies `count` (dst, src, len) triples on `stream`. Uses one batched
 // submission when the driver offers it, otherwise one cuMemcpyAsync each.
 // Returns the first CUDA error, or 0.
