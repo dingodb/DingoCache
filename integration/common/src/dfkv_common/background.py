@@ -4,6 +4,7 @@ import logging
 import sys
 import threading
 import time
+from typing import Callable, Optional
 
 
 # The owner is shutting down. An empty string still means a failed read.
@@ -13,7 +14,7 @@ SKIP_SNAPSHOT = object()
 class ClientWorker(threading.Thread):
     """A worker may release the last owner while executing a callback."""
 
-    on_exit = None
+    on_exit: Optional[Callable[[], None]] = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
