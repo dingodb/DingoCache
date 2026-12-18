@@ -5,12 +5,16 @@ Every value buffer is a raw integer GPU pointer pre-registered through
 stored lengths separately; it never dereferences device memory on the CPU.
 """
 import ctypes
+import logging
 import os
+import sys
 import threading
-from typing import Optional, Sequence
+import weakref
+from typing import Callable, Optional, Sequence, cast
+
 from dfkv_common import make_client_options_v2, make_key_array
 from dfkv_common import cabi as dfkv_cabi
-
+from dfkv_common.background import SKIP_SNAPSHOT, ClientWorker
 from dfkv_common.block_size import get_max_block_bytes, validate_object_sizes
 
 from ._cabi import bind_anchored, load_lib, native_version
@@ -26,6 +30,7 @@ c_void_p = ctypes.c_void_p
 c_uint64 = ctypes.c_uint64
 c_int = ctypes.c_int
 
+_log = logging.getLogger(__name__)
 _hot_config_lock = threading.Lock()
 _hot_config_users = 0
 
@@ -47,6 +52,12 @@ def _release_hot_config() -> None:
             _hot_config.stop()
 
 
+def _release_auxiliary(name: str, release: Callable[[], None]) -> None:
+    """Keep cleanup failures from skipping other releases or masking dfkv_close."""
+    try:
+        release()
+    except Exception:
+        _log.exception("dfkv: failed to release %s during vLLM client shutdown", name)
 
 
 class _FlatSgVectorView(Sequence[int]):
@@ -321,6 +332,8 @@ def _validate_sg_vectors(
 class DfkvDeviceClient:
     """Thin device-pointer wrapper over libdfkv.so for the vLLM connector."""
 
+    _closed = False
+
     def __init__(
         self,
         members: str = "",
@@ -440,18 +453,24 @@ class DfkvDeviceClient:
         _alog.configure({}, tp_rank=rank)
         _acquire_hot_config(rank)
         self._hot_config_acquired = True
-        # Mirror native operation, peer-health, MDS, RDMA rail, MR, and timeout
-        # state onto Prometheus. The sleeping poller stays off the request path;
-        # DFKV_CLIENT_STATS_POLL_S=0 disables it.
+        # A sleeping poller must not own the client. Pin it for the entire
+        # native snapshot, including any retries to resize the buffer.
+        owner = weakref.ref(self)
+
+        def snapshot():
+            client = owner()
+            if client is None or client._closed:
+                return SKIP_SNAPSHOT
+            return read_snapshot(client._lib, client._h)
+
+        # DFKV_CLIENT_STATS_POLL_S=0 disables the Prometheus mirror.
         self._stats_poller = None
         try:
             poll_s = float(os.environ.get("DFKV_CLIENT_STATS_POLL_S", 15))
         except (TypeError, ValueError):
             poll_s = 15.0
         if poll_s > 0:
-            self._stats_poller = ClientStatsPoller(
-                lambda: read_snapshot(self._lib, self._h), rank,
-                interval_s=poll_s)
+            self._stats_poller = ClientStatsPoller(snapshot, rank, interval_s=poll_s)
             self._stats_poller.start()
         self._peer_lat_poller = None
         try:
@@ -459,8 +478,7 @@ class DfkvDeviceClient:
                 {}, "peer_latency_poll_s", _tcfg.ENV_PEER_POLL_S, 10.0))
         except (TypeError, ValueError):
             peer_poll_s = 10.0
-        self._peer_lat_poller = _push_metrics.start_peer_latency_poller(
-            lambda: read_snapshot(self._lib, self._h), peer_poll_s)
+        self._peer_lat_poller = _push_metrics.start_peer_latency_poller(snapshot, peer_poll_s)
 
     @property
     def transport_mode(self) -> str:
@@ -863,34 +881,49 @@ class DfkvDeviceClient:
             route_keys=route_keys)
 
     def close(self) -> None:
-        try:
-            if getattr(self, "_peer_lat_poller", None):
-                self._peer_lat_poller.stop()
-                self._peer_lat_poller = None
-        except Exception:
-            pass
-        try:
-            if getattr(self, "_stats_poller", None):
-                self._stats_poller.stop()
-                self._stats_poller = None
-        except Exception:
-            pass
+        """After foreground I/O drains, stop both readers before freeing the handle."""
+        if sys.is_finalizing():
+            # Daemon threads suspended in native code may never return.
+            return
         with self._close_lock:
-            handle = getattr(self, "_h", None)
-            self._h = None
-            telemetry_acquired = getattr(
-                self, "_telemetry_acquired", False)
-            self._telemetry_acquired = False
-            hot_config_acquired = getattr(self, "_hot_config_acquired", False)
-            self._hot_config_acquired = False
-        if handle:
-            with access_log("close", lambda: ""):
-                self._lib.dfkv_close(handle)
-        if telemetry_acquired:
-            _push_metrics.release()
-            _push_tracing.release()
-        if hot_config_acquired:
-            _release_hot_config()
+            if self._closed:
+                return
+            self._closed = True
+
+        pollers = [p for p in (getattr(self, "_stats_poller", None),
+                               getattr(self, "_peer_lat_poller", None)) if p is not None]
+        for poller in pollers:
+            poller.request_stop()
+        defer = False
+        for poller in pollers:
+            if poller.is_current_thread():
+                defer = True
+            elif not poller.stop():
+                # The two-second timeout only warns. Never free a busy handle.
+                if not poller.stop(timeout=None):
+                    raise RuntimeError("vLLM snapshot worker did not exit")
+        if defer:
+            # The last reference can disappear inside a snapshot callback.
+            worker = cast(ClientWorker, threading.current_thread())
+            worker.on_exit = self._finish_close
+        else:
+            self._finish_close()
+
+    def _finish_close(self) -> None:
+        self._stats_poller = self._peer_lat_poller = None
+        handle, self._h = getattr(self, "_h", None), None
+        try:
+            if handle:
+                with access_log("close", lambda: ""):
+                    self._lib.dfkv_close(handle)
+        finally:
+            if getattr(self, "_telemetry_acquired", False):
+                self._telemetry_acquired = False
+                _release_auxiliary("metrics", _push_metrics.release)
+                _release_auxiliary("tracing", _push_tracing.release)
+            if getattr(self, "_hot_config_acquired", False):
+                self._hot_config_acquired = False
+                _release_auxiliary("hot config", _release_hot_config)
 
     def __del__(self):
         try:

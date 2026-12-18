@@ -7,9 +7,10 @@ from ``dfkv_stats_snapshot``. Polling runs on one sleeping daemon thread and
 never touches the KV transfer request path.
 """
 
-import threading
 import time
+import warnings
 
+from dfkv_common.background import SKIP_SNAPSHOT, SnapshotPoller
 from dfkv_common.client_metrics import (
     CLIENT_METRIC_SPECS,
     SnapshotDelta,
@@ -59,21 +60,19 @@ def read_snapshot(lib, h) -> str:
     return read_native_snapshot(lib, h)
 
 
-class ClientStatsPoller:
+class ClientStatsPoller(SnapshotPoller):
     """Mirror every allow-listed native client metric off the request path."""
 
     def __init__(self, get_text, tp_rank, interval_s=15.0):
+        super().__init__("dfkv-client-stats", interval_s)
         self._get_text = get_text
         self._rank = str(int(tp_rank))
-        self._interval = float(interval_s)
         self._mirror = SnapshotDelta()
         self._health = {
             "success": 0,
             "timestamp_seconds": 0.0,
             "errors_total": 0,
         }
-        self._stop = threading.Event()
-        self._thread = None
         self._warned = False
 
     def _record_failure(self):
@@ -85,7 +84,9 @@ class ClientStatsPoller:
 
     def poll_once(self):
         try:
-            text = self._get_text() or ""
+            text = self._get_text()
+            if text is SKIP_SNAPSHOT:
+                return
             if not text:
                 raise RuntimeError("empty dfkv client metrics snapshot")
             updates = self._mirror.prepare(text)
@@ -119,31 +120,14 @@ class ClientStatsPoller:
     def health(self):
         return dict(self._health)
 
-    def _loop(self):
-        while not self._stop.wait(self._interval):
-            try:
-                self.poll_once()
-            except Exception:
-                if not self._warned:
-                    self._warned = True
-                    import warnings
-                    warnings.warn(
-                        "dfkv client stats poll failed; metric marks it failed "
-                        "(further warnings suppressed)", stacklevel=2)
-
-    def start(self):
-        if self._interval <= 0:
-            return
+    def _poll(self):
         try:
             self.poll_once()
         except Exception:
-            pass
-        self._thread = threading.Thread(target=self._loop,
-                                        name="dfkv-client-stats", daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-            self._thread = None
+            # The synchronous startup sample only updates health. Warn once
+            # if a subsequent background read fails.
+            if self._thread is not None and not self._warned:
+                self._warned = True
+                warnings.warn(
+                    "dfkv client stats poll failed; metric marks it failed "
+                    "(further warnings suppressed)", stacklevel=2)
