@@ -7,10 +7,13 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -50,6 +53,10 @@ class CountingIo : public lse::IoBackend {
   int Close(int fd) override { return sys_->Close(fd); }
   ssize_t Pwritev(int fd, const struct iovec* iov, int n, off_t off,
                   bool dsync) override {
+    if (fail_writes.load()) {
+      errno = EIO;
+      return -1;
+    }
     if (n > 3) multi_record_writes.fetch_add(1);
     return sys_->Pwritev(fd, iov, n, off, dsync);
   }
@@ -66,12 +73,78 @@ class CountingIo : public lse::IoBackend {
   int Mkdir(const std::string& p, mode_t m) override { return sys_->Mkdir(p, m); }
   int Unlink(const std::string& p) override { return sys_->Unlink(p); }
   std::atomic<int> multi_record_writes{0};
+  std::atomic<bool> fail_writes{false};
 
  private:
   std::unique_ptr<lse::IoBackend> sys_;
 };
 
 }  // namespace
+
+namespace dfkv {
+class LogStoreTestPeer {
+ public:
+  // Distinct keys, no cleaner. Count a PUT whether it is still waiting or
+  // already committed, but don't kill the process halfway through an opening.
+  static bool AllPutsAdmitted(LogStore& s, size_t count) {
+    std::lock_guard<std::mutex> lk(s.mu_);
+    return s.client_openings_ == 0 && s.index_.size() + s.flights_.size() == count;
+  }
+
+  static bool Waiting(LogStore& s, uint64_t id, bool joined = false) {
+    std::lock_guard<std::mutex> lk(s.mu_);
+    auto it = s.flights_.find(Key(id));
+    // The map and the writer each hold a reference. A joiner holds a third.
+    return it != s.flights_.end() && !it->second->has_loc &&
+           (!joined || it->second.use_count() > 2);
+  }
+
+  static bool CleanerWaiting(LogStore& s) {
+    std::lock_guard<std::mutex> lk(s.mu_);
+    return !s.switch_waiters_.empty() && s.switch_waiters_.front() == nullptr;
+  }
+
+  // Simulate the interval after a sealer slot becomes available but before
+  // the cleaner at the front of the FIFO gets the mutex back.
+  static void SetCleanerTurn(LogStore& s, bool pending) {
+    std::lock_guard<std::mutex> lk(s.mu_);
+    if (pending) {
+      s.switch_waiters_.push_back(nullptr);
+    } else {
+      s.switch_waiters_.pop_front();
+      s.state_cv_.notify_all();
+    }
+  }
+
+  // Withhold the free list while the only used segment is still sealing.
+  // Each failed opening returns its slot and advances open_changes_. Signal
+  // another slot return, as a competing writer would, to drive the retry.
+  static Status PutAfterFailedOpenings(LogStore& s, const std::string& value,
+                                       int failures) {
+    LogStore::Lock lk(s.mu_);
+    std::vector<uint32_t> held;
+    held.swap(s.free_);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    s.cleaner_armed_ = true;
+    s.arm_grace_until_ = deadline;
+    auto seen = s.open_changes_;
+    Status result = Status::kIOError;
+    std::thread writer([&] { result = s.Cache(Key(1), value.data(), value.size()); });
+    for (int i = 0; i < failures; ++i) {
+      if (!s.state_cv_.wait_until(lk, deadline, [&] { return s.open_changes_ != seen; })) {
+        ADD_FAILURE() << "No slot returned on attempt " << i + 1;
+        break;
+      }
+      seen = ++s.open_changes_;
+      s.state_cv_.notify_all();
+    }
+    held.swap(s.free_);
+    lk.unlock();
+    writer.join();
+    return result;
+  }
+};
+}  // namespace dfkv
 
 // ---- several open segments (§6.1, §4.7) --------------------------------------------
 TEST(LogStoreStage4, SeveralOpenSegmentsTakeConcurrentWrites) {
@@ -110,6 +183,50 @@ TEST(LogStoreStage4, SeveralOpenSegmentsTakeConcurrentWrites) {
   fs::remove_all(dir);
 }
 
+TEST(LogStoreStage4, SingleOpenSegmentTakes64ConcurrentMixedSizeWrites) {
+  const fs::path dir = TestDir("mixed64");
+  constexpr int kWriters = 64, kRounds = 3;
+  // 45 MiB forces repeated switches of the single 4 MiB segment. Leave
+  // ample room for unused tails regardless of the writers' arrival order.
+  const auto len = [](int id) { return (64u << 10) << ((id + id / kWriters) % 4); };
+  {
+    auto o = Quiet(dir, 96ull << 20);
+    o.open_segments = 1;
+    bool ok = false;
+    LogStore s(o, &ok);
+    ASSERT_TRUE(ok) << s.StartupError();
+    std::mutex mu;
+    std::condition_variable start;
+    int ready = 0;
+    std::vector<std::thread> writers;
+    std::vector<Status> results(kWriters * kRounds, Status::kIOError);
+    for (int t = 0; t < kWriters; ++t)
+      writers.emplace_back([&, t] {
+        std::string v = Val(t, len(t));
+        {
+          std::unique_lock<std::mutex> lock(mu);
+          if (++ready == kWriters)
+            start.notify_all();
+          else
+            start.wait(lock, [&] { return ready == kWriters; });
+        }
+        for (int r = 0; r < kRounds; ++r) {
+          const int id = t + r * kWriters;
+          if (r > 0) v = Val(id, len(id));
+          results[id] = s.Cache(Key(id), v.data(), v.size());
+        }
+      });
+    for (auto& w : writers) w.join();
+    EXPECT_EQ(s.GetStats().cache_full, 0u);
+    EXPECT_GT(s.GetStats().segments_sealed, 1u);
+    for (int id = 0; id < kWriters * kRounds; ++id) {
+      EXPECT_EQ(results[id], Status::kOk) << id;
+      EXPECT_TRUE(Has(s, id, len(id))) << id;
+    }
+  }
+  fs::remove_all(dir);
+}
+
 // After a kill, the open segments are among the walked ones: K of them, the
 // relocation segment, the sealer queue and the pre-opened segment at most
 // (§8.4).
@@ -135,6 +252,296 @@ TEST(LogStoreStage4, AKillWalksAtMostTheOpenSegmentsAndTheQueue) {
   EXPECT_LE(s.GetRecoveryStats().segments_walked, 3u + 1u + 2u + 1u);
   EXPECT_EQ(s.Count(), 100u);
   for (uint64_t id = 0; id < 100; id += 3) EXPECT_TRUE(Has(s, id, kLen)) << id;
+  fs::remove_all(dir);
+}
+
+namespace {
+
+template <typename Predicate>
+bool WaitUntil(Predicate ready) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!ready()) {
+    if (std::chrono::steady_clock::now() >= until) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
+
+// Stop just before each trailer so the test controls exactly how many
+// sealer slots become available.
+struct SealGate {
+  std::atomic<int> allowed{0};
+  int seals = 0;  // only the sealer calls the hook until Close joins it
+
+  void operator()(const char* point) {
+    if (std::strcmp(point, "seal.after_summary") != 0) return;
+    ++seals;
+    EXPECT_TRUE(WaitUntil([&] { return allowed.load() >= seals; }));
+  }
+};
+
+}  // namespace
+
+TEST(LogStoreStage4, SealWaiterOnlyWaitingForItsTurnDoesNotCountAsQueueFull) {
+  const fs::path dir = TestDir("sealturn");
+  auto o = Quiet(dir);
+  o.preopen = false;
+  LogStore s(o);
+  const std::string big(2u << 20, 'x');
+  ASSERT_EQ(s.Cache(Key(0), big.data(), big.size()), Status::kOk);
+  LogStoreTestPeer::SetCleanerTurn(s, true);
+  std::thread writer([&] {
+    EXPECT_EQ(s.Cache(Key(1), big.data(), big.size()), Status::kOk);
+  });
+  EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::Waiting(s, 1); }));
+  EXPECT_EQ(s.GetStats().sealer_queue, 0u);
+  LogStoreTestPeer::SetCleanerTurn(s, false);
+  writer.join();
+  EXPECT_EQ(s.GetStats().switch_turn_waits, 1u);
+  EXPECT_EQ(s.GetStats().sealer_queue_waits, 0u);
+  EXPECT_EQ(s.GetStats().sealer_queue_wait_us, 0u);
+  EXPECT_TRUE(s.Close());
+  fs::remove_all(dir);
+}
+
+TEST(LogStoreStage4, LastOpeningAttemptCanPlaceButThereIsNo65thAttempt) {
+  for (int failures : {63, 64}) {
+    SCOPED_TRACE(failures);
+    const fs::path dir = TestDir("lastopening");
+    SealGate gate;
+    auto o = Opts(dir);
+    o.preopen = false;
+    o.crash_hook = std::ref(gate);
+    LogStore s(o);
+    const auto value = Val(1, 2u << 20);
+    ASSERT_EQ(s.Cache(Key(0), value.data(), value.size()), Status::kOk);
+    const Status result = LogStoreTestPeer::PutAfterFailedOpenings(s, value, failures);
+    gate.allowed = 100;
+    EXPECT_EQ(s.GetStats().cleaner_waits, failures);
+    EXPECT_EQ(result, failures == 63 ? Status::kOk : Status::kCacheFull);
+    EXPECT_EQ(s.GetStats().cache_full, failures == 63 ? 0u : 1u);
+    EXPECT_EQ(s.IsCached(Key(1)), failures == 63);
+    if (failures == 63) {
+      EXPECT_TRUE(Has(s, 1, value.size()));
+    }
+    EXPECT_TRUE(s.Close());
+    fs::remove_all(dir);
+  }
+}
+
+TEST(LogStoreStage4, SealWaitersKeepTheirTurnAndReuseNewSpace) {
+  const fs::path dir = TestDir("sealorder");
+  SealGate gate;
+  std::vector<BlockKey> reserved;
+  auto o = Quiet(dir, 64ull << 20);
+  o.preopen = false;
+  o.crash_hook = std::ref(gate);
+  o.on_reserve = [&](const BlockKey& key) { reserved.push_back(key); };
+  LogStore s(o);
+  const std::string big(3u << 20, 'x');
+  for (uint64_t i = 0; i < 3; ++i)
+    ASSERT_EQ(s.Cache(Key(i), big.data(), big.size()), Status::kOk);
+  ASSERT_EQ(s.GetStats().sealer_queue, 2u);
+
+  // All three need a switch. Once A opens a segment, B fits alongside A
+  // without waiting for a second seal. C needs another turn.
+  auto put = [&](uint64_t id, size_t len) {
+    EXPECT_EQ(s.Cache(Key(id), big.data(), len), Status::kOk);
+  };
+  std::thread a(put, 3, 2u << 20);
+  EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::Waiting(s, 3); }));
+  EXPECT_EQ(s.GetStats().open_segments, 1u);
+  std::thread b(put, 4, 1u << 20);
+  EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::Waiting(s, 4); }));
+  std::thread c(put, 5, big.size());
+  EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::Waiting(s, 5); }));
+  put(6, 4096);  // still fits in the old open segment
+  EXPECT_EQ(s.Count(), 4u);
+  gate.allowed = 1;
+  EXPECT_TRUE(WaitUntil([&] { return s.IsCached(Key(3)) && s.IsCached(Key(4)); }));
+  EXPECT_FALSE(s.IsCached(Key(5)));
+  EXPECT_EQ(s.GetStats().sealer_queue, 2u);
+  gate.allowed = 100;
+  a.join();
+  b.join();
+  c.join();
+  EXPECT_EQ(reserved, (std::vector<BlockKey>{Key(0), Key(1), Key(2), Key(6),
+                                             Key(3), Key(4), Key(5)}));
+  // C may wait for the sealer twice, either side of A's header write.
+  EXPECT_GE(s.GetStats().sealer_queue_waits, 3u);
+  EXPECT_TRUE(s.Close());
+  fs::remove_all(dir);
+}
+
+TEST(LogStoreStage4, RemoveCancelsASealWaiterAndItsJoiner) {
+  const fs::path dir = TestDir("sealremove");
+  SealGate gate;
+  auto o = Quiet(dir, 64ull << 20);
+  o.preopen = false;
+  o.crash_hook = std::ref(gate);
+  LogStore s(o);
+  const std::string big(2u << 20, 'x');
+  for (uint64_t i = 0; i < 3; ++i)
+    ASSERT_EQ(s.Cache(Key(i), big.data(), big.size()), Status::kOk);
+  auto put = [&](uint64_t id) {
+    EXPECT_EQ(s.Cache(Key(id), big.data(), big.size()), Status::kOk);
+  };
+  std::thread a(put, 3);
+  EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::Waiting(s, 3); }));
+  std::thread joiner(put, 3);
+  EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::Waiting(s, 3, true); }));
+  std::thread b(put, 4);
+  EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::Waiting(s, 4); }));
+  EXPECT_EQ(s.Remove(Key(3)), Status::kOk);
+  EXPECT_TRUE(WaitUntil([&] { return !LogStoreTestPeer::Waiting(s, 3); }));
+  EXPECT_EQ(s.GetStats().sealer_queue, 2u);
+  gate.allowed = 100;
+  a.join();
+  joiner.join();
+  b.join();
+  EXPECT_FALSE(s.IsCached(Key(3)));
+  EXPECT_TRUE(s.IsCached(Key(4)));
+  EXPECT_TRUE(s.Close());
+  fs::remove_all(dir);
+}
+
+TEST(LogStoreStage4, SealWaitersKeepTheirTurnAcrossAPreopen) {
+  const fs::path dir = TestDir("sealpreopen");
+  std::atomic<bool> opening{false}, release{false};
+  std::vector<BlockKey> reserved;
+  auto o = Quiet(dir);
+  o.crash_hook = [&](const char* point) {
+    if (std::strcmp(point, "preopen.before_header") != 0) return;
+    opening = true;
+    EXPECT_TRUE(WaitUntil([&] { return release.load(); }));
+  };
+  o.on_reserve = [&](const BlockKey& key) { reserved.push_back(key); };
+  LogStore s(o);
+  ASSERT_TRUE(WaitUntil([&] { return opening.load(); }));
+  const std::string big(2u << 20, 'x');
+  auto put = [&](uint64_t id) {
+    EXPECT_EQ(s.Cache(Key(id), big.data(), big.size()), Status::kOk);
+  };
+  put(0);
+  std::thread a(put, 1);
+  EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::Waiting(s, 1); }));
+  std::thread b(put, 2);
+  EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::Waiting(s, 2); }));
+  EXPECT_EQ(s.GetStats().open_segments, 1u);
+  EXPECT_EQ(s.GetStats().sealer_queue, 0u);
+  release = true;
+  a.join();
+  b.join();
+  EXPECT_EQ(reserved, (std::vector<BlockKey>{Key(0), Key(1), Key(2)}));
+  EXPECT_EQ(s.GetStats().sealer_queue_waits, 0u);
+  EXPECT_TRUE(s.Close());
+  fs::remove_all(dir);
+}
+
+TEST(LogStoreStage4, FailedTrailerWakesSealWaiters) {
+  const fs::path dir = TestDir("sealerror");
+  auto io = std::make_shared<CountingIo>();
+  SealGate gate;
+  auto o = Quiet(dir);
+  o.io = io;
+  o.preopen = false;
+  o.crash_hook = std::ref(gate);
+  LogStore s(o);
+  const std::string big(2u << 20, 'x');
+  for (uint64_t i = 0; i < 3; ++i)
+    ASSERT_EQ(s.Cache(Key(i), big.data(), big.size()), Status::kOk);
+  std::vector<std::thread> writers;
+  for (uint64_t i = 3; i < 6; ++i) {
+    writers.emplace_back([&, i] {
+      EXPECT_EQ(s.Cache(Key(i), big.data(), big.size()), Status::kIOError);
+    });
+    EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::Waiting(s, i); }));
+  }
+  io->fail_writes = true;
+  gate.allowed = 100;
+  for (auto& writer : writers) writer.join();
+  EXPECT_FALSE(s.Healthy());
+  EXPECT_EQ(s.Count(), 3u);
+  EXPECT_FALSE(s.Close());
+  fs::remove_all(dir);
+}
+
+TEST(LogStoreStage4, CloseReleasesCleanerSealWaiterWithoutEviction) {
+  const fs::path dir = TestDir("sealclose");
+  SealGate gate;
+  gate.allowed = 3;
+  constexpr size_t kLen = 2u << 20;
+  {
+    auto o = Opts(dir);  // eight segments
+    o.preopen = false;
+    o.relocate_pct = 100;
+    o.crash_hook = std::ref(gate);
+    LogStore s(o);
+    // Three sealed, two queued, one open. The remaining two segments
+    // trigger cleaning. Each hot record fills a relocation segment.
+    for (uint64_t i = 0; i < 6; ++i) {
+      const auto v = Val(i, kLen);
+      ASSERT_EQ(s.Cache(Key(i), v.data(), v.size()), Status::kOk);
+      if (i < 2) {
+        ASSERT_TRUE(Has(s, i, kLen));
+      }
+    }
+    ASSERT_TRUE(WaitUntil([&] { return LogStoreTestPeer::CleanerWaiting(s); }));
+    EXPECT_EQ(s.GetStats().records_relocated, 1u);
+    EXPECT_EQ(s.GetStats().sealer_queue, 2u);
+    std::thread closing([&] { EXPECT_TRUE(s.Close()); });
+    EXPECT_TRUE(WaitUntil([&] { return !LogStoreTestPeer::CleanerWaiting(s); }));
+    gate.allowed = 100;
+    closing.join();
+    EXPECT_EQ(s.Evictions(), 0u);
+  }
+  LogStore reopened(Quiet(dir));
+  EXPECT_EQ(reopened.GetRecoveryStats().segments_walked, 0u);
+  for (uint64_t i = 0; i < 6; ++i) EXPECT_TRUE(Has(reopened, i, kLen));
+  EXPECT_TRUE(reopened.Close());
+  fs::remove_all(dir);
+}
+
+// One record per segment. With the first trailer held back, the first
+// three PUTs fill the sealer queue and the only open segment. Further PUTs
+// must not detach more segments while waiting for room in that queue.
+TEST(LogStoreStage4, AKillWithConcurrentSealWaitersWalksOnlyThreeSegments) {
+  const fs::path dir = TestDir("sealwaitkill");
+  constexpr size_t kLen = 2u << 20;
+  constexpr size_t kWaiters = 8;
+  const int code = InChild([&]() -> int {
+    ::alarm(30);  // Bound the child even if a PUT hangs before the kill.
+    auto o = Quiet(dir, 64ull << 20);
+    o.preopen = false;
+    o.crash_hook = [](const char* point) {
+      if (std::strcmp(point, "seal.after_summary") == 0)
+        for (;;) ::pause();
+    };
+    bool ok = false;
+    LogStore s(o, &ok);
+    if (!ok) Kill(2);
+    for (uint64_t id = 0; id < 3; ++id) {
+      const std::string v = Val(id, kLen);
+      if (s.Cache(Key(id), v.data(), v.size()) != Status::kOk) Kill(3);
+    }
+    if (s.GetStats().sealer_queue != 2) Kill(4);
+    std::vector<std::thread> writers;
+    const std::string v(kLen, 'x');
+    for (size_t i = 0; i < kWaiters; ++i)
+      writers.emplace_back([&, i] {
+        if (s.Cache(Key(3 + i), v.data(), v.size()) != Status::kOk) Kill(5);
+      });
+    while (!LogStoreTestPeer::AllPutsAdmitted(s, 3 + kWaiters))
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Kill(0);
+  });
+  ASSERT_EQ(code, 0);
+  bool ok = false;
+  LogStore s(Quiet(dir, 64ull << 20), &ok);
+  ASSERT_TRUE(ok) << s.StartupError();
+  EXPECT_EQ(s.GetRecoveryStats().segments_walked, 3u);
+  EXPECT_EQ(s.Count(), 3u);
+  for (uint64_t id = 0; id < 3; ++id) EXPECT_TRUE(Has(s, id, kLen));
   fs::remove_all(dir);
 }
 

@@ -21,6 +21,7 @@
 #include <deque>
 #include <sys/uio.h>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -214,13 +215,17 @@ class LogStore : public StoreEngine {
     uint64_t segments_reclaimed = 0;
     uint64_t inline_reclaims = 0;
     uint64_t inline_reclaim_us = 0;     // time PUTs spent reclaiming inline
-    uint64_t sealer_queue_waits = 0;    // writers that waited for the sealer
+    // Switch waits count continuous intervals per reason. The intervals
+    // for a given writer do not overlap.
+    uint64_t sealer_queue_waits = 0;    // the sealer queue was full
     uint64_t sealer_queue_wait_us = 0;
+    uint64_t switch_turn_waits = 0;     // only FIFO order blocked the switch
+    uint64_t switch_turn_wait_us = 0;
     uint64_t cleaner_waits = 0;         // PUTs that waited for the armed cleaner
     uint64_t cleaner_wait_us = 0;
-    uint64_t segment_open_waits = 0;    // PUTs that waited for another's opening
+    uint64_t segment_open_waits = 0;    // waiting for another PUT's opening
     uint64_t segment_open_wait_us = 0;
-    uint64_t preopen_waits = 0;  // PUTs that waited for a pre-open's header
+    uint64_t preopen_waits = 0;         // waiting for a pre-open's header
     uint64_t preopen_wait_us = 0;
     uint64_t preopened_taken = 0;       // openings served by the pre-opened segment
     uint64_t records_relocated = 0;
@@ -438,8 +443,8 @@ class LogStore : public StoreEngine {
                        size_t len, char* direct_buf, size_t direct_cap,
                        bool direct, bool pad, std::vector<struct iovec>* iov,
                        std::vector<AlignedPtr>* keep);
-  bool ReserveLocked(Lock& lk, uint64_t footprint, uint32_t* segment,
-                     uint64_t* offset);
+  uint32_t BestFitLocked(uint64_t footprint) const;
+  bool ReserveLocked(Lock& lk, PutState* ps);
   bool ReserveRelocationLocked(Lock& lk, uint64_t footprint,
                                uint32_t* segment, uint64_t* offset);
   bool PlaceLocked(uint32_t segment, uint64_t footprint, uint64_t* offset);
@@ -448,8 +453,9 @@ class LogStore : public StoreEngine {
   bool TakeFreeSegment(Lock& lk, bool client, uint32_t* out);
   // The sealer's pre-opened client segment (§6.7.4).
   void PreopenLocked(Lock& lk);
-  // Hands an open segment to the sealer; waits while its queue is full.
-  void HandToSealerLocked(Lock& lk, uint32_t segment);
+  // Wait before detaching a segment. False means retry placement or exit.
+  bool WaitForSwitchLocked(Lock& lk, const PutState* put);
+  void HandToSealerLocked(uint32_t segment);
   bool NextLsnLocked(uint64_t* lsn);
   WriteResult WriteRecord(uint32_t segment, uint64_t offset,
                           const lse::RecordHeader& h, const char* payload,
@@ -535,6 +541,9 @@ class LogStore : public StoreEngine {
   std::vector<uint32_t> free_;   // free segments, in the order they are taken
   std::deque<uint32_t> fifo_;    // sealed segments, oldest first (§7.2)
   std::deque<uint32_t> seal_queue_;
+  // FIFO for switches, including the cleaner (nullptr). A waiting PUT can
+  // leave anywhere in the list if it finds room or a REMOVE cancels it.
+  std::list<const PutState*> switch_waiters_;
 
   mutable std::mutex mu_;
   std::condition_variable state_cv_;  // writers, sealer queue, free segments

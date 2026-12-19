@@ -955,6 +955,8 @@ TEST(LogStoreMetrics, TheEngineReportsTheLseFamily) {
                            "dfkv_lse_inline_reclaim_microseconds_total",
                            "dfkv_lse_sealer_queue_waits_total",
                            "dfkv_lse_sealer_queue_wait_microseconds_total",
+                           "dfkv_lse_switch_turn_waits_total",
+                           "dfkv_lse_switch_turn_wait_microseconds_total",
                            "dfkv_lse_cleaner_waits_total",
                            "dfkv_lse_cleaner_wait_microseconds_total",
                            "dfkv_lse_protected_evictions_total",
