@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Peer transfer (fix): an engine with several local rails could stall a
+  lane: RDMA completions were matched to their QP by QP number, which is
+  unique per device only, so when two QPs of a lane on different devices
+  shared a number, one QP's completions were credited to the other. The
+  uncredited QP's send queue filled up over the calls, and every later
+  `BatchWrite` on that lane failed with `timed out after <timeout_ms> ms`
+  (seen from a Kunlunxin P800 with 4 rails to a B300 with 1 rail per GPU).
+  Completions now name their QP by index.
 - Peer transfer: Kunlunxin P800 XPU memory can be registered. Its peer
   memory driver rejects `ibv_reg_mr` on the device address; when the regular
   and dma-buf registrations fail, the engine registers the host mapping that

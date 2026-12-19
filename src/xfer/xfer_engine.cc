@@ -354,7 +354,6 @@ struct Lane {
   struct Qp {
     ibv_qp* qp = nullptr;
     size_t pair = 0;
-    uint32_t qpn = 0;
     size_t outstanding = 0;  // WRs not yet covered by a signaled completion
     size_t chains = 0;       // signaled chains in flight
   };
@@ -370,6 +369,14 @@ struct Lane {
     }
   }
 };
+
+// wr_id of a chain's signaled WR: the lane QP index and the chain length
+// (1..kChain, so never 0, which marks unsignaled WRs).
+inline uint64_t ChainWrId(size_t qp, size_t len) {
+  return (static_cast<uint64_t>(qp) << 32) | len;
+}
+inline size_t ChainQp(uint64_t wr_id) { return static_cast<size_t>(wr_id >> 32); }
+inline size_t ChainLen(uint64_t wr_id) { return static_cast<size_t>(wr_id & 0xFFFFFFFFu); }
 
 // Work for one QP in one BatchWrite.
 struct SliceWr {
@@ -1048,7 +1055,6 @@ class EngineImpl final : public Engine {
         Lane::Qp slot;
         slot.qp = qp;
         slot.pair = p;
-        slot.qpn = qp->qp_num;
         lane->qps.push_back(slot);
         const uint32_t psn = RandomPsn();
         psns.push_back(psn);
@@ -1255,7 +1261,10 @@ class EngineImpl final : public Engine {
             wrs[j].next = j + 1 < n ? &wrs[j + 1] : nullptr;
           }
           wrs[n - 1].send_flags = IBV_SEND_SIGNALED;
-          wrs[n - 1].wr_id = n;
+          // QP numbers are unique per device only: with several local rails
+          // two QPs of a lane can share one, so the completion names its QP
+          // by index.
+          wrs[n - 1].wr_id = ChainWrId(q, n);
           ibv_send_wr* bad = nullptr;
           const int prc = ibv_post_send(slot.qp, wrs, &bad);
           if (prc != 0) {
@@ -1288,13 +1297,9 @@ class EngineImpl final : public Engine {
             ok = false;
           }
           if (wcs[i].wr_id == 0) continue;
-          for (Lane::Qp& slot : lane->qps) {
-            if (slot.qpn == wcs[i].qp_num) {
-              slot.outstanding -= std::min<size_t>(slot.outstanding, wcs[i].wr_id);
-              if (slot.chains > 0) --slot.chains;
-              break;
-            }
-          }
+          Lane::Qp& slot = lane->qps[ChainQp(wcs[i].wr_id)];
+          slot.outstanding -= std::min<size_t>(slot.outstanding, ChainLen(wcs[i].wr_id));
+          if (slot.chains > 0) --slot.chains;
           if (chains_left > 0) --chains_left;
         }
       }
@@ -1324,9 +1329,8 @@ class EngineImpl final : public Engine {
           const int got = ibv_poll_cq(lane->cqs[p], kPollBatch, wcs);
           for (int i = 0; i < got; ++i) {
             if (wcs[i].wr_id == 0) continue;
-            for (Lane::Qp& slot : lane->qps) {
-              if (slot.qpn == wcs[i].qp_num && slot.chains > 0) --slot.chains;
-            }
+            Lane::Qp& slot = lane->qps[ChainQp(wcs[i].wr_id)];
+            if (slot.chains > 0) --slot.chains;
           }
         }
         for (const Lane::Qp& slot : lane->qps) pending |= slot.chains > 0;
