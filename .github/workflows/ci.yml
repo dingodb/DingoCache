@@ -504,7 +504,7 @@ jobs:
           python3 -c 'import xml.etree.ElementTree as E; roots=[E.parse(p).getroot() for p in ("lease-sync.xml","lease-uring.xml","lease-client.xml")]; assert all(int(r.attrib["tests"]) > 0 and not list(r.iter("skipped")) and not list(r.iter("failure")) for r in roots)'
           # Peer transfer engine (PD disaggregation): one rail here, two below.
           DFKV_RDMA_DEV=rxe0 ./build/xfer_engine_rdma_test --gtest_output=xml:xfer.xml
-          SKIP_XFER_ONE_RAIL="XferEngineRdma.TwoRailsStripeEveryRail" python3 .github/scripts/check_skips.py xfer.xml SKIP_XFER_ONE_RAIL
+          SKIP_XFER_ONE_RAIL="XferEngineRdma.TwoRailsStripeEveryRail XferEngineRdma.SharedQpNumbersAcrossRailsKeepTheLaneHealthy" python3 .github/scripts/check_skips.py xfer.xml SKIP_XFER_ONE_RAIL
       # The loopback tests that skipped on one device (they need two rails),
       # again with DFKV_RDMA_DEV=rxe0,rxe1. Tests that still skip (GPU,
       # opt-in benchmarks) are listed; a two-rail test that skips fails.
